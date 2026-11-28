@@ -243,6 +243,8 @@ export const azureAccessGrant = pgTable("azure_access_grant", {
   id: text("id").primaryKey(),
   machineSubject: text("machine_subject").notNull(),
   deviceName: text("device_name").notNull(),
+  // The Claude session the grant is for (AHT-225), or null when the request named none.
+  session: text("session"),
   reason: text("reason").notNull(),
   minutes: integer("minutes").notNull(),
   status: text("status").notNull().default("pending"),

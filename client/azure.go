@@ -25,6 +25,7 @@ type AzureRequest struct {
 	ID               string `json:"id"`
 	Status           string `json:"status"` // pending, approved, denied, expired or revoked
 	Device           string `json:"device"`
+	Session          string `json:"session"` // the Claude session it is for, or ""
 	Reason           string `json:"reason"`
 	Minutes          int    `json:"minutes"`
 	ApproveURL       string `json:"approve_url"`
@@ -47,14 +48,20 @@ type AzureToken struct {
 // auth answers the moment the request is decided.
 const AzureWaitSeconds = 10
 
-// RequestAzureAccess files a request with this machine's token.
-func RequestAzureAccess(ctx context.Context, reason string, minutes int) (AzureRequest, error) {
+// RequestAzureAccess files a request with this machine's token. A session, when given, is
+// the Claude session the grant is for: owner-guard lets it run az and kubectl by hand while
+// the grant lasts (AHT-225).
+func RequestAzureAccess(ctx context.Context, reason, session string, minutes int) (AzureRequest, error) {
 	var out AzureRequest
 	token, err := ReadMachineToken(ConfigDir())
 	if err != nil {
 		return out, err
 	}
-	err = azureCall(ctx, "POST", BaseURL+"/api/azure-access/requests", token, map[string]any{"reason": reason, "minutes": minutes}, &out)
+	body := map[string]any{"reason": reason, "minutes": minutes}
+	if session != "" {
+		body["session"] = session
+	}
+	err = azureCall(ctx, "POST", BaseURL+"/api/azure-access/requests", token, body, &out)
 	return out, err
 }
 

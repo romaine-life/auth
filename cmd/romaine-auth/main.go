@@ -32,7 +32,7 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("use enroll NAME, user-login, whoami [--human], token --out FILE [--audience openproject], home-token --role ROLE --out FILE, bao get|list|post|patch|delete PATH, ssh [-t] --user USER HOST [COMMAND...], azure request --reason TEXT [--minutes N] | azure login, break-glass request --reason TEXT --session ID [--minutes N] | break-glass status --session ID [--json], cluster token, tailnet join [--force], or version")
+		return errors.New("use enroll NAME, user-login, whoami [--human], token --out FILE [--audience openproject], home-token --role ROLE --out FILE, bao get|list|post|patch|delete PATH, ssh [-t] --user USER HOST [COMMAND...], azure request --reason TEXT [--session ID] [--minutes N] | azure login, break-glass request --reason TEXT --session ID [--minutes N] | break-glass status --session ID [--json] [--azure], cluster token, tailnet join [--force], or version")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

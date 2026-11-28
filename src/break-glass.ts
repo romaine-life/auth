@@ -14,7 +14,7 @@
 // It runs on Azure access's grant machinery (src/azure-access.ts): the same request rules
 // (a reason, 15 to 480 minutes, 60 by default), statuses, held status requests and refusals.
 
-import { AzureAccessError, parseAzureAccessRequest } from "./azure-access.js";
+import { AzureAccessError, parseAzureAccessRequest, SESSION_ID } from "./azure-access.js";
 
 /** The audience of the cluster's break-glass token, which its API server requires. */
 export const BREAK_GLASS_AUDIENCE = "home-cluster-break-glass";
@@ -22,7 +22,6 @@ export const BREAK_GLASS_AUDIENCE = "home-cluster-break-glass";
 export const BREAK_GLASS_TOKEN_TTL_SECONDS = 10 * 60;
 
 /** A Claude session id: a UUID today; kept to characters safe in a log line and a page. */
-const SESSION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export interface BreakGlassRequest {
   reason: string;
@@ -33,10 +32,10 @@ export interface BreakGlassRequest {
 /** The request a machine files: a reason, a duration in minutes, and the Claude session the
  *  grant is for. Refusals are AzureAccessError, as for every grant route. */
 export function parseBreakGlassRequest(body: Record<string, unknown>): BreakGlassRequest {
-  const { reason, minutes } = parseAzureAccessRequest(body);
+  const { reason, minutes } = parseAzureAccessRequest({ ...body, session: undefined });
   const session = typeof body.session === "string" ? body.session.trim() : "";
   if (!session) throw new AzureAccessError("invalid_request", 400, "session is required: the Claude session id the grant is for");
-  if (!SESSION.test(session)) throw new AzureAccessError("invalid_request", 400, "session isn't a Claude session id");
+  if (!SESSION_ID.test(session)) throw new AzureAccessError("invalid_request", 400, "session isn't a Claude session id");
   return { reason, minutes, session };
 }
 

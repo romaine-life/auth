@@ -42,16 +42,52 @@ func TestBreakGlassWaitAsksAgainUntilDecided(t *testing.T) {
 func TestSessionBreakGlassFindsOnlyThatSession(t *testing.T) {
 	answer := `[{"id":"bg_1","session":"s-1","grantExpiresAt":100},{"id":"bg_2","session":"s-2","grantExpiresAt":300},{"id":"bg_3","session":"s-1","grantExpiresAt":200}]`
 	seen := azureFixture(t, answer, answer)
-	got, err := SessionBreakGlass(context.Background(), "s-1")
-	if err != nil || got == nil || got.ID != "bg_3" {
+	got, err := SessionBreakGlass(context.Background(), "s-1", false)
+	if err != nil || got == nil || got.ID != "bg_3" || got.Kind != "break-glass" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 	if (*seen)[0].URL.String() != BaseURL+"/api/break-glass/active" {
 		t.Fatalf("asked %s", (*seen)[0].URL)
 	}
-	none, err := SessionBreakGlass(context.Background(), "s-9")
+	none, err := SessionBreakGlass(context.Background(), "s-9", false)
 	if err != nil || none != nil {
 		t.Fatalf("a session with no grant got %+v, %v", none, err)
+	}
+}
+
+func TestSessionBreakGlassAsksForAzureGrantsAndPrefersBreakGlass(t *testing.T) {
+	both := `[{"id":"aza_1","kind":"azure","session":"s-1","grantExpiresAt":900},{"id":"bg_1","kind":"break-glass","session":"s-1","grantExpiresAt":100}]`
+	azureOnly := `[{"id":"aza_1","kind":"azure","session":"s-1","grantExpiresAt":900}]`
+	seen := azureFixture(t, both, azureOnly)
+	got, err := SessionBreakGlass(context.Background(), "s-1", true)
+	if err != nil || got == nil || got.ID != "bg_1" {
+		t.Fatalf("with both kinds got %+v, %v", got, err)
+	}
+	if u := (*seen)[0].URL; u.Path != "/api/break-glass/active" || u.Query().Get("include") != "azure" {
+		t.Fatalf("asked %s", u)
+	}
+	got, err = SessionBreakGlass(context.Background(), "s-1", true)
+	if err != nil || got == nil || got.ID != "aza_1" || got.Kind != "azure" {
+		t.Fatalf("with an Azure grant alone got %+v, %v", got, err)
+	}
+}
+
+func TestAzureRequestSendsSessionOnlyWhenGiven(t *testing.T) {
+	seen := azureFixture(t, `{"id":"aza_1","status":"pending","session":"s-1"}`, `{"id":"aza_2","status":"pending"}`)
+	if _, err := RequestAzureAccess(context.Background(), "read the cluster", "s-1", 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RequestAzureAccess(context.Background(), "read the cluster", "", 30); err != nil {
+		t.Fatal(err)
+	}
+	var with, without map[string]any
+	json.NewDecoder((*seen)[0].Body).Decode(&with)
+	json.NewDecoder((*seen)[1].Body).Decode(&without)
+	if with["session"] != "s-1" {
+		t.Fatalf("with a session sent %v", with)
+	}
+	if _, ok := without["session"]; ok {
+		t.Fatalf("without a session sent %v", without)
 	}
 }
 

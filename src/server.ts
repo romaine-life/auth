@@ -787,9 +787,11 @@ if (process.env.TEST_MODE !== "true") {
 
   // ── Azure access on approval (src/azure-access.ts, AUT-9) ─────────────
   // POST /api/azure-access/requests   Bearer: the machine's own token
-  //   body { reason, minutes? }  →  { id, status, approve_url, request_expires_at }
+  //   body { reason, minutes?, session? }  →  { id, status, session, approve_url, request_expires_at };
+  //   session is the Claude session the grant is for, whom owner-guard then lets run az and
+  //   kubectl by hand (AHT-225)
   // GET  /api/azure-access/requests/:id?wait=N   Bearer: the same machine's token
-  //   →  { id, status, minutes, grant_expires_at, decided_by }; with wait (seconds, at most
+  //   →  { id, status, session, minutes, grant_expires_at, decided_by }; with wait (seconds, at most
   //   AZURE_WAIT_MAX_SECONDS) a pending request is held open until it's decided or the wait
   //   ends, so the machine hears of the decision the moment it's made.
   // Errors are { error, reason }.
@@ -802,13 +804,13 @@ if (process.env.TEST_MODE !== "true") {
       const id = `aza_${randomUrlToken(12)}`;
       const requestExpiresAt = new Date(Date.now() + AZURE_REQUEST_PENDING_SECONDS * 1000);
       await db.insert(azureAccessGrant).values({
-        id, machineSubject: machine.subject, deviceName: machine.device,
+        id, machineSubject: machine.subject, deviceName: machine.device, session: req.session,
         reason: req.reason, minutes: req.minutes, requestExpiresAt,
       });
-      log.info("azure access requested", { id, device: machine.device, minutes: req.minutes, reason: outside(req.reason) });
+      log.info("azure access requested", { id, device: machine.device, session: req.session ?? "", minutes: req.minutes, reason: outside(req.reason) });
       recordAzureAccess("request", "success");
       return c.json({
-        id, status: "pending", minutes: req.minutes,
+        id, status: "pending", session: req.session, minutes: req.minutes,
         approve_url: `${ADMIN_BEARER_ISSUER}/azure-access/${id}`,
         request_expires_at: Math.floor(requestExpiresAt.getTime() / 1000),
       });
@@ -843,8 +845,12 @@ if (process.env.TEST_MODE !== "true") {
   // GET  /api/break-glass/requests/:id?wait=N   Bearer: the same machine's token
   //   →  { id, status, device, session, reason, minutes, requestExpiresAt, grantExpiresAt, decidedBy },
   //   held open like Azure access's until the request is decided or the wait ends.
-  // GET  /api/break-glass/active   Bearer: the machine's own token
-  //   →  [{ id, session, grantExpiresAt }]: its approved, unexpired, unrevoked grants.
+  // GET  /api/break-glass/active[?include=azure]   Bearer: the machine's own token
+  //   →  [{ id, kind, session, grantExpiresAt }]: its approved, unexpired, unrevoked grants,
+  //   kind "break-glass". With include=azure, its Azure grants that name a session follow, kind
+  //   "azure": owner-guard lets that session run az and kubectl by hand (AHT-225). Only a
+  //   caller that asks gets them, so an owner-guard that reads every grant as break-glass
+  //   never sees one.
   // Times are Unix seconds. Errors are { error, reason }.
   app.post("/api/break-glass/requests", async (c) => {
     try {
@@ -893,11 +899,18 @@ if (process.env.TEST_MODE !== "true") {
   app.get("/api/break-glass/active", async (c) => {
     try {
       const machine = await verifyMachineBearer(c);
-      const grants = await activeBreakGlassGrants(machine.subject, new Date());
+      const now = new Date();
+      const unix = (d: Date | null) => Math.floor((d as Date).getTime() / 1000);
+      const grants = (await activeBreakGlassGrants(machine.subject, now)).map((g) => ({
+        id: g.id, kind: "break-glass", session: g.session, grantExpiresAt: unix(g.grantExpiresAt),
+      }));
+      if (c.req.query("include") === "azure") {
+        for (const g of await activeAzureGrants(machine.subject, now)) {
+          if (g.session) grants.push({ id: g.id, kind: "azure", session: g.session, grantExpiresAt: unix(g.grantExpiresAt) });
+        }
+      }
       recordBreakGlass("active", "success");
-      return c.json(grants.map((g) => ({
-        id: g.id, session: g.session, grantExpiresAt: Math.floor((g.grantExpiresAt as Date).getTime() / 1000),
-      })));
+      return c.json(grants);
     } catch (e) {
       return breakGlassErrorResponse(c, "active", e);
     }
@@ -949,6 +962,7 @@ function azureGrantJson(row: AzureGrantRow) {
     id: row.id,
     status: effectiveStatus(row, new Date()),
     device: row.deviceName,
+    session: row.session,
     reason: row.reason,
     minutes: row.minutes,
     request_expires_at: toUnix(row.requestExpiresAt),
@@ -996,12 +1010,7 @@ async function mintAzureAccessToken(c: Context, subject: string, deviceName: str
     const tenantId = process.env.AZURE_ACCESS_TENANT_ID ?? "";
     if (!clientId || !tenantId) throw new AzureAccessError("not_configured", 503, "Azure access isn't configured on this server");
     const now = new Date();
-    const [grant] = await db.select().from(azureAccessGrant).where(and(
-      eq(azureAccessGrant.machineSubject, subject),
-      eq(azureAccessGrant.status, "approved"),
-      isNull(azureAccessGrant.revokedAt),
-      gt(azureAccessGrant.grantExpiresAt, now),
-    )).orderBy(desc(azureAccessGrant.grantExpiresAt)).limit(1);
+    const [grant] = await activeAzureGrants(subject, now);
     if (!grant || !grant.grantExpiresAt) {
       throw new AzureAccessError("no_grant", 403, "this machine has no approved Azure access: request it with romaine-auth azure request");
     }
@@ -1034,6 +1043,16 @@ async function findBreakGlassGrant(id: string): Promise<BreakGlassGrantRow | nul
 }
 
 // A machine's approved, unexpired, unrevoked grants, the longest-lasting first.
+// A machine's approved, unexpired, unrevoked Azure grants, the longest-lasting first.
+async function activeAzureGrants(subject: string, now: Date): Promise<AzureGrantRow[]> {
+  return db.select().from(azureAccessGrant).where(and(
+    eq(azureAccessGrant.machineSubject, subject),
+    eq(azureAccessGrant.status, "approved"),
+    isNull(azureAccessGrant.revokedAt),
+    gt(azureAccessGrant.grantExpiresAt, now),
+  )).orderBy(desc(azureAccessGrant.grantExpiresAt));
+}
+
 async function activeBreakGlassGrants(subject: string, now: Date): Promise<BreakGlassGrantRow[]> {
   return db.select().from(breakGlassGrant).where(and(
     eq(breakGlassGrant.machineSubject, subject),
@@ -3854,7 +3873,9 @@ function azureAccessMessage(row: AzureGrantRow): string {
   const status = effectiveStatus(row, new Date());
   const until = row.grantExpiresAt ? `${row.grantExpiresAt.toISOString().slice(11, 16)} UTC` : "";
   switch (status) {
-    case "pending": return `${row.deviceName} is asking for Azure access for ${row.minutes} minutes.`;
+    case "pending": return row.session
+      ? `A Claude session on ${row.deviceName} is asking for Azure access for ${row.minutes} minutes, and to run az and kubectl itself while it lasts.`
+      : `${row.deviceName} is asking for Azure access for ${row.minutes} minutes.`;
     case "approved": return `Approved by ${row.decidedByEmail}: ${row.deviceName} has Azure access until ${until}.`;
     case "denied": return `Denied by ${row.decidedByEmail}.`;
     case "revoked": return `Revoked by ${row.decidedByEmail}: no new Azure sign-ins. One already made lasts until its token ends, within the hour.`;
@@ -3877,6 +3898,10 @@ function azureAccessPage(row: AzureGrantRow | null, message: string) {
             <div class="admin-grid">
               <label>Machine</label>
               <input readonly value="${row.deviceName}" />
+              ${row.session ? html`
+                <label>Session</label>
+                <input readonly value="${row.session}" />
+              ` : html``}
               <label>Reason</label>
               <textarea readonly rows="4">${row.reason}</textarea>
               <label>Duration</label>
@@ -3884,7 +3909,7 @@ function azureAccessPage(row: AzureGrantRow | null, message: string) {
               <label>Status</label>
               <input readonly value="${status}" />
               <label>Access</label>
-              <input readonly value="the azure-access identity: Contributor, Key Vault secrets, Cosmos data and AKS" />
+              <input readonly value="the azure-access identity: Contributor, Key Vault secrets, Cosmos data and AKS${row.session ? "; az and kubectl past owner-guard for this session" : ""}" />
             </div>
           </div>
         ` : html``}

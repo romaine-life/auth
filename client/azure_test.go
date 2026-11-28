@@ -35,7 +35,7 @@ func azureFixture(t *testing.T, answers ...string) *[]*http.Request {
 
 func TestAzureRequestSendsReasonWithMachineToken(t *testing.T) {
 	seen := azureFixture(t, `{"id":"aza_1","status":"pending","minutes":30,"approve_url":"https://auth.romaine.life/azure-access/aza_1"}`)
-	req, err := RequestAzureAccess(context.Background(), "read the cluster", 30)
+	req, err := RequestAzureAccess(context.Background(), "read the cluster", "", 30)
 	if err != nil || req.ID != "aza_1" || req.ApproveURL == "" {
 		t.Fatalf("got %+v, %v", req, err)
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/romaine-life/auth/client"
 )
 
-const azureUsage = "use azure request --reason TEXT [--minutes N] (ask for Azure access, wait for approval, then sign in) or azure login (sign in again while a grant lasts)"
+const azureUsage = "use azure request --reason TEXT [--session ID] [--minutes N] (ask for Azure access, wait for approval, then sign in) or azure login (sign in again while a grant lasts)"
 
 // runAzure is `romaine-auth azure`: Azure access on an administrator's approval (AUT-9).
 func runAzure(ctx context.Context, args []string) error {
@@ -22,6 +22,7 @@ func runAzure(ctx context.Context, args []string) error {
 	case "request":
 		flags := flag.NewFlagSet("azure request", flag.ContinueOnError)
 		reason := flags.String("reason", "", "what the access is for, shown to the approver (required)")
+		session := flags.String("session", "", "the Claude session the access is for: owner-guard lets it run az and kubectl while the grant lasts (AHT-225)")
 		minutes := flags.Int("minutes", 60, "how long the access lasts, 15 to 480")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -29,7 +30,7 @@ func runAzure(ctx context.Context, args []string) error {
 		if strings.TrimSpace(*reason) == "" || flags.NArg() != 0 {
 			return errors.New("azure request requires --reason TEXT")
 		}
-		req, err := client.RequestAzureAccess(ctx, *reason, *minutes)
+		req, err := client.RequestAzureAccess(ctx, *reason, strings.TrimSpace(*session), *minutes)
 		if err != nil {
 			return err
 		}

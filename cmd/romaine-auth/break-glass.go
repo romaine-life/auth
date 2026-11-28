@@ -12,7 +12,7 @@ import (
 	"github.com/romaine-life/auth/client"
 )
 
-const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] (ask for a grant and wait for the decision) or break-glass status --session ID [--json] (exit 0 with the session's active grant, 1 with none)"
+const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] (ask for a grant and wait for the decision) or break-glass status --session ID [--json] [--azure] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session)"
 
 // runBreakGlass is `romaine-auth break-glass`: a Claude session's grant past owner-guard, as
 // cluster-admin on the home cluster, on an administrator's approval (AHT-209).
@@ -51,14 +51,15 @@ func runBreakGlass(ctx context.Context, args []string) error {
 	case "status":
 		flags := flag.NewFlagSet("break-glass status", flag.ContinueOnError)
 		session := flags.String("session", "", "the Claude session id (required)")
-		asJSON := flags.Bool("json", false, "print the grant as JSON: {id, session, grantExpiresAt}")
+		asJSON := flags.Bool("json", false, "print the grant as JSON: {id, kind, session, grantExpiresAt}")
+		azure := flags.Bool("azure", false, "count an Azure grant naming the session, kind \"azure\" (AHT-225)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		if strings.TrimSpace(*session) == "" || flags.NArg() != 0 {
 			return errors.New("break-glass status requires --session ID")
 		}
-		grant, err := client.SessionBreakGlass(ctx, strings.TrimSpace(*session))
+		grant, err := client.SessionBreakGlass(ctx, strings.TrimSpace(*session), *azure)
 		if err != nil {
 			return err
 		}
@@ -69,7 +70,11 @@ func runBreakGlass(ctx context.Context, args []string) error {
 			b, _ := json.Marshal(grant)
 			fmt.Println(string(b))
 		} else {
-			fmt.Printf("Break-glass grant %s for session %s until %s.\n", grant.ID, grant.Session, client.FormatUnix(grant.GrantExpiresAt))
+			what := "Break-glass grant"
+			if grant.Kind == "azure" {
+				what = "Azure grant"
+			}
+			fmt.Printf("%s %s for session %s until %s.\n", what, grant.ID, grant.Session, client.FormatUnix(grant.GrantExpiresAt))
 		}
 		return nil
 	default:

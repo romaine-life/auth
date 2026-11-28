@@ -13,6 +13,11 @@
 //
 // This replaces tank-operator's `request_azure_break_glass` and mcp-azure-personal, which
 // gave Tank sessions the same access the same way.
+//
+// A request may name the Claude session it is for (AHT-225). While that grant lasts,
+// owner-guard lets that session alone run the Azure clients by hand (az, kubectl), so the one
+// approval covers both the sign-in and the guard; GET /api/break-glass/active?include=azure
+// lists it beside the machine's break-glass grants, as kind "azure".
 
 import { EventEmitter } from "node:events";
 
@@ -38,9 +43,14 @@ export const AZURE_REASON_MAX_LENGTH = 500;
 
 export type AzureGrantStatus = "pending" | "approved" | "denied" | "expired" | "revoked";
 
+/** What a Claude session id looks like; break-glass requests check it the same way. */
+export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
 export interface AzureAccessRequest {
   reason: string;
   minutes: number;
+  /** The Claude session the grant is for, or null when the request names none. */
+  session: string | null;
 }
 
 export class AzureAccessError extends Error {
@@ -53,7 +63,8 @@ export class AzureAccessError extends Error {
   }
 }
 
-/** The request a machine files: a reason in its own words and a duration in minutes. */
+/** The request a machine files: a reason in its own words, a duration in minutes, and
+ *  optionally the Claude session it is for. */
 export function parseAzureAccessRequest(body: Record<string, unknown>): AzureAccessRequest {
   const reason = typeof body.reason === "string" ? body.reason.replace(/\s+/g, " ").trim() : "";
   if (!reason) throw new AzureAccessError("invalid_request", 400, "reason is required: say what the access is for");
@@ -71,7 +82,12 @@ export function parseAzureAccessRequest(body: Record<string, unknown>): AzureAcc
     throw new AzureAccessError("invalid_request", 400,
       `minutes must be ${AZURE_GRANT_MIN_MINUTES} to ${AZURE_GRANT_MAX_MINUTES}`);
   }
-  return { reason, minutes };
+  let session: string | null = null;
+  if (body.session !== undefined) {
+    session = typeof body.session === "string" ? body.session.trim() : "";
+    if (!SESSION_ID.test(session)) throw new AzureAccessError("invalid_request", 400, "session isn't a Claude session id");
+  }
+  return { reason, minutes, session };
 }
 
 export interface AzureGrantTimes {
@@ -149,4 +165,5 @@ CREATE TABLE IF NOT EXISTS "azure_access_grant" (
   "token_count" integer NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS "azure_access_grant_machine" ON "azure_access_grant" ("machine_subject", "status");
+ALTER TABLE "azure_access_grant" ADD COLUMN IF NOT EXISTS "session" text;
 `;

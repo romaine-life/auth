@@ -36,7 +36,11 @@ type BreakGlassRequest struct {
 
 // BreakGlassGrant is one of this machine's active grants.
 type BreakGlassGrant struct {
-	ID             string `json:"id"`
+	ID string `json:"id"`
+	// Kind is "break-glass", which waives every one of owner-guard's service rules for the
+	// session, or "azure", an Azure grant naming the session, which waives them for the Azure
+	// clients alone (AHT-225).
+	Kind           string `json:"kind"`
 	Session        string `json:"session"`
 	GrantExpiresAt int64  `json:"grantExpiresAt"`
 }
@@ -84,27 +88,44 @@ func WaitBreakGlass(ctx context.Context, id string) (BreakGlassRequest, error) {
 	}
 }
 
-// ActiveBreakGlass lists this machine's approved, unexpired, unrevoked grants.
-func ActiveBreakGlass(ctx context.Context) ([]BreakGlassGrant, error) {
+// ActiveBreakGlass lists this machine's approved, unexpired, unrevoked grants; with azure,
+// its Azure grants that name a session too.
+func ActiveBreakGlass(ctx context.Context, azure bool) ([]BreakGlassGrant, error) {
 	var out []BreakGlassGrant
 	token, err := ReadMachineToken(ConfigDir())
 	if err != nil {
 		return nil, err
 	}
-	err = azureCall(ctx, "GET", BaseURL+"/api/break-glass/active", token, nil, &out)
+	u := BaseURL + "/api/break-glass/active"
+	if azure {
+		u += "?include=azure"
+	}
+	err = azureCall(ctx, "GET", u, token, nil, &out)
+	for i := range out {
+		if out[i].Kind == "" {
+			out[i].Kind = "break-glass"
+		}
+	}
 	return out, err
 }
 
-// SessionBreakGlass is the session's active grant, the longest-lasting if it has several,
-// or nil when it has none.
-func SessionBreakGlass(ctx context.Context, session string) (*BreakGlassGrant, error) {
-	grants, err := ActiveBreakGlass(ctx)
+// SessionBreakGlass is the session's active grant, or nil when it has none. A break-glass
+// grant comes before an Azure one, since it waives more; among the same kind, the
+// longest-lasting.
+func SessionBreakGlass(ctx context.Context, session string, azure bool) (*BreakGlassGrant, error) {
+	grants, err := ActiveBreakGlass(ctx, azure)
 	if err != nil {
 		return nil, err
 	}
 	var found *BreakGlassGrant
+	better := func(g, than *BreakGlassGrant) bool {
+		if (g.Kind == "break-glass") != (than.Kind == "break-glass") {
+			return g.Kind == "break-glass"
+		}
+		return g.GrantExpiresAt > than.GrantExpiresAt
+	}
 	for i := range grants {
-		if grants[i].Session == session && (found == nil || grants[i].GrantExpiresAt > found.GrantExpiresAt) {
+		if grants[i].Session == session && (found == nil || better(&grants[i], found)) {
 			found = &grants[i]
 		}
 	}

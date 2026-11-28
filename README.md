@@ -322,14 +322,16 @@ as tank-operator sessions did with `request_azure_break_glass` (AUT-9). No one's
 Azure sign-in is involved.
 
 ```sh
-romaine-auth azure request --reason "read infra-aks's Argo CD and pods" --minutes 60
+romaine-auth azure request --reason "read infra-aks's Argo CD and pods" --session <claude-session-id> --minutes 60
 ```
 
 1. The machine files the request with its own machine token
-   (`POST /api/azure-access/requests`, `{reason, minutes}`; 15 to 480 minutes, 60 by default)
-   and prints the approval link, `https://auth.romaine.life/azure-access/<id>`.
-2. An administrator opens the link, signed in, and approves or denies. An undecided request
-   lapses after 30 minutes.
+   (`POST /api/azure-access/requests`, `{reason, minutes, session?}`; 15 to 480 minutes, 60 by
+   default; `session` is the Claude session the access is for, optional) and prints the
+   approval link, `https://auth.romaine.life/azure-access/<id>`.
+2. An administrator opens the link, signed in, sees the machine, the session if one is named,
+   the reason and the duration, and approves or denies. An undecided request lapses after 30
+   minutes.
 3. The machine waits on `GET /api/azure-access/requests/<id>?wait=10`, which auth holds open
    until the decision lands (at most 10 seconds a call, under the gateway's 15-second limit).
 4. Approved, the machine asks its device-token exchange for audience `azure`. While the grant
@@ -346,9 +348,17 @@ Vault Secrets Officer on the workload subscription, Key Vault Secrets Officer on
 subscription, data access to `infra-cosmos-serverless`, and the AKS Contributor and Cluster
 User roles on `infra-aks`.
 
+**The session's Azure clients.** owner-guard refuses `az` and `kubectl` run by hand unless the
+session holds a grant (AHT-209). An Azure grant that names a session is one for those two
+clients, so the one approval covers both the sign-in and the guard (AHT-225):
+`GET /api/break-glass/active?include=azure` lists it after the break-glass grants as
+`{id, kind: "azure", session, grantExpiresAt}`, and `break-glass status --session ID --azure`
+reports it when the session holds no break-glass grant. Without `include=azure` the list holds
+break-glass grants alone, so an owner-guard that reads every grant as break-glass never sees one.
+
 **Revoking.** The approval page of an active grant has **Revoke now**: auth signs no more
-tokens for it. An Azure sign-in already made keeps its access token until that ends, within
-the hour.
+tokens for it, and owner-guard stops letting its session run the Azure clients. An Azure
+sign-in already made keeps its access token until that ends, within the hour.
 
 **Record.** Every request and decision is a row in `azure_access_grant` (created at startup),
 logged as `azure access ...` lines, and counted in `auth_azure_access_total{action,result}`.
@@ -380,10 +390,12 @@ romaine-auth cluster token
 3. The machine waits on `GET /api/break-glass/requests/<id>?wait=10`, held open as Azure
    access's is, answered `{id, status, device, session, reason, minutes, requestExpiresAt,
    grantExpiresAt, decidedBy}`. `break-glass request` exits 0 only when approved.
-4. owner-guard asks `GET /api/break-glass/active` with the machine token: the machine's
-   approved, unexpired, unrevoked grants, `[{id, session, grantExpiresAt}]`.
-   `break-glass status --session ID` exits 0 and prints the session's grant (`--json`: one
-   such object), or exits 1 when it has none.
+4. owner-guard asks `GET /api/break-glass/active?include=azure` with the machine token: the
+   machine's approved, unexpired, unrevoked grants, `[{id, kind, session, grantExpiresAt}]`,
+   kind `break-glass`, then its Azure grants that name a session, kind `azure` (Azure access,
+   above). `break-glass status --session ID [--azure]` exits 0 and prints the session's grant,
+   a break-glass one before an Azure one (`--json`: one such object), or exits 1 when it has
+   none.
 5. While a grant lasts, the machine's device-token exchange with audience
    `home-cluster-break-glass` signs a JWT (iss `https://auth.romaine.life`, aud
    `home-cluster-break-glass`, sub the machine's subject, `device` the machine's name as its

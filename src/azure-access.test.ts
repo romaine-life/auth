@@ -15,11 +15,19 @@ import { resolveAudience } from "./device-helpers.js";
 
 test("a request needs a reason and takes a duration within bounds", () => {
   assert.deepEqual(parseAzureAccessRequest({ reason: "  read  the  cluster " }),
-    { reason: "read the cluster", minutes: AZURE_GRANT_DEFAULT_MINUTES });
-  assert.deepEqual(parseAzureAccessRequest({ reason: "x", minutes: 30 }), { reason: "x", minutes: 30 });
+    { reason: "read the cluster", minutes: AZURE_GRANT_DEFAULT_MINUTES, session: null });
+  assert.deepEqual(parseAzureAccessRequest({ reason: "x", minutes: 30 }), { reason: "x", minutes: 30, session: null });
   for (const body of [{}, { reason: "   " }, { reason: "x", minutes: 5 }, { reason: "x", minutes: AZURE_GRANT_MAX_MINUTES + 1 },
     { reason: "x", minutes: 30.5 }, { reason: "x", minutes: "60" }, { reason: "x".repeat(501) }]) {
     assert.throws(() => parseAzureAccessRequest(body as Record<string, unknown>), AzureAccessError, JSON.stringify(body));
+  }
+});
+
+test("a request may name the Claude session it is for", () => {
+  assert.equal(parseAzureAccessRequest({ reason: "x", session: " 2c0deb57-69a3-4bfe-b918-61316e462666 " }).session,
+    "2c0deb57-69a3-4bfe-b918-61316e462666");
+  for (const session of ["", "   ", "has space", "-leading", "x".repeat(129), 7]) {
+    assert.throws(() => parseAzureAccessRequest({ reason: "x", session }), AzureAccessError, JSON.stringify(session));
   }
 });
 
