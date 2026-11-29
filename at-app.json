@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "apps": {
+    "romaine-auth": {
+      "assets": {
+        "romaine-auth-windows-amd64.exe": "romaine-auth.exe"
+      },
+      "entry": "romaine-auth.exe"
+    }
+  }
+}
