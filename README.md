@@ -83,7 +83,7 @@ gets through fails naming the host and how long it was tried. A request is resen
 when that cannot repeat an action: a failure before any byte of it was written is resent
 whatever the method, and a later one only for GET, HEAD, PUT, DELETE or OpenBao's LIST, or a request the
 code marks `netclient.RetrySafe` (only the OpenProject client-credentials grant, which
-just issues another token). So `op post`/`op patch` (`wp set`, `wp comment`), OpenBao
+just issues another token). So `op post`/`op patch` (`work-item-management set`, `work-item-management comment`), OpenBao
 logins and writes, and auth's token exchanges are never resent once sent, nor on a 5xx.
 Redirect policy is each client's own: auth, OpenBao and OpenProject calls never follow one.
 
