@@ -9,11 +9,11 @@ test("adminLoginRedirectPath preserves the full admin approval URL as the sign-i
 
   assert.equal(
     redirect,
-    "/sign-in/microsoft?callbackURL=%2Fadmin%3Fintent%3Dtest-slot-model%26session_id%3D76%26model%3Dclaude-opus-4-8",
+    "/pc-sign-in?callbackURL=%2Fadmin%3Fintent%3Dtest-slot-model%26session_id%3D76%26model%3Dclaude-opus-4-8",
   );
 });
 
 test("adminLoginRedirectPath does not leak the origin into the callback", () => {
   const redirect = adminLoginRedirectPath("https://auth.romaine.life/admin");
-  assert.equal(redirect, "/sign-in/microsoft?callbackURL=%2Fadmin");
+  assert.equal(redirect, "/pc-sign-in?callbackURL=%2Fadmin");
 });

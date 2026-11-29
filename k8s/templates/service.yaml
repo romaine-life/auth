@@ -14,3 +14,9 @@ spec:
       port: 80
       targetPort: http
       protocol: TCP
+    # PC sign-in (src/pc-sign-in.ts): the pc.auth.romaine.life route's backend alone; the
+    # NetworkPolicy in pc-sign-in.yaml lets only the gateway's Envoy pods reach it.
+    - name: pc
+      port: 8081
+      targetPort: pc
+      protocol: TCP

@@ -1,14 +1,24 @@
-import { serve } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { html, raw } from "hono/html";
 import { errorText, log, outside, requestLog } from "./log.js";
 import { setCookie, deleteCookie, getCookie } from "hono/cookie";
 import { and, eq, desc, gt, isNull, sql } from "drizzle-orm";
-import { auth, resolveAllTrustedOrigins } from "./auth.js";
+import { auth, pcSignInCodes, resolveAllTrustedOrigins } from "./auth.js";
 import { OAUTH_CLIENT_IDS, reconcileOAuthClients, type AuthWithAdapter } from "./oauth-clients.js";
 import { adminLoginRedirectPath } from "./admin-redirect.js";
-import { landingSignInRedirect, signedOAuthQuery } from "./oidc-login-provider.js";
+import { landingSignInRedirect, signedOAuthQuery, singleProviderSignInPath } from "./oidc-login-provider.js";
+import {
+  PC_SIGN_IN_CODE_PATH,
+  PC_SIGN_IN_PAUSED_COOKIE,
+  PC_SIGN_IN_REDEEM_PATH,
+  PC_SIGN_IN_PORT,
+  createPcHostApp,
+  microsoftSignInPath,
+  pcCodeOffMainPort,
+  pcSignInPath,
+  serveMainAndPc,
+} from "./pc-sign-in.js";
 import { db } from "./db/client.js";
 import { account, azureAccessGrant, breakGlassGrant, cliDeviceGrant, device, session, user } from "./db/schema.js";
 import {
@@ -136,6 +146,35 @@ async function corsOriginMatcher(origin: string): Promise<string | null> {
 
 const app = new Hono();
 app.use("*", requestLog());
+
+// ── PC sign-in's port (src/pc-sign-in.ts, AUT-13) ──────────────────────────────────────────
+// pc.auth.romaine.life is this pod behind its own gateway listener, which asks the browser for
+// the PC's client certificate and forwards it in X-Forwarded-Client-Cert. Its route targets the
+// PC port, which serves the one-time-code endpoint and nothing else, and which only the
+// gateway's Envoy pods may reach (k8s/templates/pc-sign-in.yaml). This port never serves that
+// endpoint, whatever the Host: first, so no other route or middleware sees it.
+const PC_SIGN_IN_HOST = (process.env.PC_SIGN_IN_HOST ?? "pc.auth.romaine.life").toLowerCase();
+const AUTH_ORIGIN = new URL(process.env.BASE_URL ?? "https://auth.romaine.life").origin;
+app.use("*", pcCodeOffMainPort());
+const pcApp = createPcHostApp({
+  allowedOrigin: AUTH_ORIGIN,
+  codes: pcSignInCodes,
+  // Test slots have no database and no PC host: nothing matches.
+  liveDevices: async () => process.env.TEST_MODE === "true" ? [] : db
+    .select({ id: device.id, userId: device.userId, name: device.name, publicKeyJwk: device.publicKeyJwk })
+    .from(device).where(isNull(device.revokedAt)),
+  userRole: async (id) => {
+    const [row] = await db.select({ role: user.role }).from(user).where(eq(user.id, id)).limit(1);
+    return row?.role ?? null;
+  },
+  touchDevice: async (id) => {
+    await db.update(device).set({ lastUsedAt: new Date() }).where(eq(device.id, id));
+  },
+});
+// The PC app's own requests get the same request line as the main app's.
+const pcServed = new Hono();
+pcServed.use("*", requestLog());
+pcServed.route("/", pcApp);
 
 // Apply CORS only to the Better Auth surface — the dashboard at "/" is a
 // same-origin HTML page and doesn't need ACA headers, and limiting scope
@@ -534,8 +573,8 @@ if (process.env.TEST_MODE !== "true") {
       return c.text((e as Error).message, 400);
     }
 
-    // If not signed in, bounce through Microsoft sign-in and come back here
-    // with the same params so the signed-in branch fires on the next pass.
+    // If not signed in, try PC sign-in, then Microsoft (src/pc-sign-in.ts), and come back
+    // here with the same params so the signed-in branch fires on the next pass.
     // Google works too — Microsoft is the default to match the dashboard.
     const sessionResult = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!sessionResult) {
@@ -544,7 +583,7 @@ if (process.env.TEST_MODE !== "true") {
       self.searchParams.set("code_challenge", codeChallenge);
       self.searchParams.set("code_challenge_method", "S256");
       if (state) self.searchParams.set("state", state);
-      return c.redirect(`/sign-in/microsoft?callbackURL=${encodeURIComponent(self.toString())}`);
+      return c.redirect(pcSignInPath(self.toString()));
     }
 
     // Refuse role=pending — downstream apps reject pending users anyway, so
@@ -1717,6 +1756,21 @@ code, kbd, samp {
   letter-spacing: 0.04em;
 }
 
+/* PC sign-in (src/pc-sign-in.ts): while the page tries this PC's key the chooser is held back,
+   so it doesn't show for the moment before the page moves on; a failure shows it at once. */
+.pc-status {
+  display: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+  margin: 8px 0 0;
+}
+.pc-status a { color: inherit; }
+.pc-trying .pc-status, .pc-status.is-shown { display: block; }
+.pc-trying .signin-stack { visibility: hidden; }
+
 /* ── Empathy prompt (signed-out) ─────────────────────────────────── */
 
 .empathy-prompt {
@@ -2713,6 +2767,107 @@ async function getAuthState(c: Context): Promise<AuthState | null> {
   return { session: result.session, user: result.user, accounts, sessions };
 }
 
+// ── PC sign-in pages (src/pc-sign-in.ts, AUT-13) ───────────────────────────────────────────
+// A signed-out visitor first tries this PC's key: the page fetches a one-time code from the PC
+// host (the browser presents the PC's client certificate there), redeems it here, and goes on
+// to where the redeem says, which for a pending OIDC authorization is the relying party. Any
+// failure (no certificate, not a home PC, a pending account, the PC host unreachable) goes at
+// once to what the visitor got before: the chooser, or Microsoft sign-in.
+
+const PC_SIGN_IN_SCRIPT = raw(`
+(function () {
+  var el = document.getElementById('pc-sign-in');
+  if (!el || !window.fetch) return;
+  var d = el.dataset, root = document.documentElement, done = false;
+  function fail() {
+    if (done) return;
+    done = true;
+    if (d.fallback) location.replace(d.fallback);
+    else root.classList.remove('pc-trying');
+  }
+  root.classList.add('pc-trying');
+  // A refusal comes back at once; this only caps a PC host that never answers.
+  var ctl = window.AbortController ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function () { ctl.abort(); }, 5000) : 0;
+  fetch(d.codeUrl, { credentials: 'include', cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+    .then(function (r) { if (!r.ok) throw new Error('no code'); return r.json(); })
+    .then(function (b) {
+      clearTimeout(timer);
+      var body = { code: b.code, callbackURL: d.callbackUrl };
+      if (d.oauthQuery) body.oauth_query = d.oauthQuery;
+      return fetch(d.redeemUrl, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      });
+    })
+    .then(function (r) { if (!r.ok) throw new Error('not redeemed'); return r.json(); })
+    .then(function (b) {
+      if (!b || typeof b.url !== 'string') throw new Error('nowhere to go');
+      done = true;
+      location.replace(b.url);
+    })
+    .catch(fail);
+})();
+`);
+
+/** The element and script that try PC sign-in. With `fallback`, a failure goes there;
+ *  without, it reveals the chooser the page already holds. Put before the chooser, so the
+ *  chooser is hidden before it is first drawn. */
+function pcSignInAttempt(opts: { callbackURL: string; oauthQuery: string | null; fallback?: string }) {
+  return html`<div id="pc-sign-in" hidden
+      data-code-url="${`https://${PC_SIGN_IN_HOST}${PC_SIGN_IN_CODE_PATH}`}"
+      data-redeem-url="${PC_SIGN_IN_REDEEM_PATH}"
+      data-callback-url="${opts.callbackURL}"
+      data-oauth-query="${opts.oauthQuery ?? ""}"
+      data-fallback="${opts.fallback ?? ""}"></div>
+    <script>${PC_SIGN_IN_SCRIPT}</script>`;
+}
+
+/** Signed out on purpose: sign-out sets this for the browser session. */
+function pcSignInPaused(c: Context): boolean {
+  return getCookie(c, PC_SIGN_IN_PAUSED_COOKIE) === "1";
+}
+
+/** A callback for PC sign-in: a path here, this origin, or a trusted origin; else "/". */
+async function pcSignInCallbackURL(callbackURL: string | undefined): Promise<string> {
+  if (callbackURL) {
+    try {
+      if (new URL(callbackURL).origin === AUTH_ORIGIN) return callbackURL;
+    } catch {
+      // A relative path; trustedCallbackURL below takes it.
+    }
+  }
+  return trustedCallbackURL(callbackURL, "/");
+}
+
+/** The page a signed-out visitor waits on while PC sign-in is tried. */
+function pcSignInPage(opts: { callbackURL: string; oauthQuery: string | null; fallback: string }) {
+  return SHELL("Voight-Kampff — auth.romaine.life", html`
+    ${topbar("online")}
+    <main class="main">
+      ${pcSignInAttempt(opts)}
+      <div class="vk-card">
+        <div class="iris-wrap">${IRIS}</div>
+        <h1>Voight-Kampff</h1>
+        <p class="subtitle">Subject Verification · This PC</p>
+        <p class="lede">Identifying you by this PC's key.</p>
+        <p class="pc-status is-shown"><a href="${opts.fallback}">sign in with Microsoft instead</a></p>
+      </div>
+    </main>
+    ${footer()}
+  `);
+}
+
+// GET /pc-sign-in?callbackURL=&oauth_query=  where every signed-out entry point sends a
+// visitor first; it falls back to /sign-in/microsoft with the same arguments.
+app.get("/pc-sign-in", async (c) => {
+  const callbackURL = await pcSignInCallbackURL(c.req.query("callbackURL"));
+  const oauthQuery = c.req.query("oauth_query") || null;
+  const fallback = microsoftSignInPath(callbackURL, oauthQuery);
+  if (TEST_MODE || pcSignInPaused(c)) return c.redirect(fallback);
+  return c.html(pcSignInPage({ callbackURL, oauthQuery, fallback }));
+});
+
 // ── Routes ────────────────────────────────────────────────────────────────
 
 app.get("/", async (c) => {
@@ -2724,16 +2879,26 @@ app.get("/", async (c) => {
     // hand that query on as `oauth_query` or the relying party is dropped:
     // a single-provider client goes straight into its provider's sign-in, and
     // the chooser's buttons submit it. See src/oidc-login-provider.ts.
+    //
+    // Either way, this PC's key is tried first (src/pc-sign-in.ts): a Microsoft-only client
+    // waits on the PC sign-in page, and the chooser is held back while its page tries.
     const search = new URL(c.req.url).search;
     const forcedSignIn = landingSignInRedirect(search, c.req.query("client_id"));
-    if (forcedSignIn) return c.redirect(forcedSignIn);
     const oauthQuery = signedOAuthQuery(search);
+    const tryPc = !TEST_MODE && !pcSignInPaused(c);
+    if (forcedSignIn) {
+      // PC sign-in lands on the PC's sponsor, a Microsoft account: only for Microsoft-only clients.
+      const microsoftOnly = singleProviderSignInPath(c.req.query("client_id")) === "/sign-in/microsoft";
+      if (!tryPc || !microsoftOnly) return c.redirect(forcedSignIn);
+      return c.html(pcSignInPage({ callbackURL: "/", oauthQuery, fallback: forcedSignIn }));
+    }
     const pendingAuthorization = oauthQuery
       ? html`<input type="hidden" name="oauth_query" value="${oauthQuery}">`
       : "";
     return c.html(SHELL("Voight-Kampff — auth.romaine.life", html`
       ${topbar("online")}
       <main class="main">
+        ${tryPc ? pcSignInAttempt({ callbackURL: "/", oauthQuery }) : ""}
         <div class="vk-card">
           <div class="iris-wrap">${IRIS}</div>
           <h1>Voight-Kampff</h1>
@@ -2751,6 +2916,7 @@ app.get("/", async (c) => {
             <p class="empathy-body">${EMPATHY_PROMPTS[0]}</p>
           </div>
 
+          <p class="pc-status">identifying this PC</p>
           <div class="signin-stack">
             <form class="signin-form" method="POST" action="/sign-in/microsoft">
               ${pendingAuthorization}
@@ -3922,7 +4088,7 @@ app.get("/azure-access/:id", async (c) => {
   const gate = await requireAdmin(c);
   if ("status" in gate) {
     if (gate.status === 403) return c.text("forbidden", 403);
-    return c.redirect(`/sign-in/microsoft?callbackURL=${encodeURIComponent(`/azure-access/${id}`)}`);
+    return c.redirect(pcSignInPath(`/azure-access/${id}`));
   }
   const row = await findAzureGrant(id);
   if (!row) return c.html(azureAccessPage(null, "No Azure access request has that link."), 404);
@@ -4041,7 +4207,7 @@ app.get("/break-glass/:id", async (c) => {
   const gate = await requireAdmin(c);
   if ("status" in gate) {
     if (gate.status === 403) return c.text("forbidden", 403);
-    return c.redirect(`/sign-in/microsoft?callbackURL=${encodeURIComponent(`/break-glass/${id}`)}`);
+    return c.redirect(pcSignInPath(`/break-glass/${id}`));
   }
   const row = await findBreakGlassGrant(id);
   if (!row) return c.html(breakGlassPage(null, "No break-glass request has that link."), 404);
@@ -4162,7 +4328,7 @@ app.get("/cli", async (c) => {
   const gate = await requireAdmin(c);
   if ("status" in gate) {
     if (gate.status === 403) return c.text("forbidden", 403);
-    return c.redirect(`/sign-in/microsoft?callbackURL=${encodeURIComponent(`/cli?user_code=${userCode}`)}`);
+    return c.redirect(pcSignInPath(`/cli?user_code=${userCode}`));
   }
 
   const grant = await findCliGrantByUserCode(userCode);
@@ -4388,7 +4554,7 @@ app.post("/api/cli/token", async (c) => {
 //   1. Desktop opens listener at 127.0.0.1:<ephemeral>/callback
 //   2. Desktop opens browser at /api/auth/cli/user-login with
 //      redirect_uri, state, code_challenge, code_challenge_method=S256
-//   3. If no session → bounce through /sign-in/microsoft, return here
+//   3. If no session → bounce through PC sign-in, else /sign-in/microsoft, return here
 //      after sign-in. If session → mint one-time code, redirect browser
 //      to redirect_uri?code=...&state=...
 //   4. Desktop POSTs to /api/auth/cli/user-token with code + code_verifier
@@ -4552,8 +4718,14 @@ app.get("/sign-in/google", (c) => signInRoute(c, "google", c.req.query("callback
 
 app.post("/sign-out", async (c) => {
   const callbackURL = await signOutCallbackURL(c);
+  // A browser that signs out stays out: its PC doesn't sign it straight back in until the
+  // browser session ends (src/pc-sign-in.ts). Host-only, like the pages that read it. Appended
+  // to each response by hand: setting it on `c` and returning our own Response would have Hono
+  // swap the Response's cookies (Better Auth's session clear) for c's.
+  const paused = `${PC_SIGN_IN_PAUSED_COOKIE}=1; Path=/; HttpOnly;${TEST_MODE ? "" : " Secure;"} SameSite=Lax`;
   if (TEST_MODE) {
     clearTestCookie(c);
+    c.header("set-cookie", paused, { append: true });
     return c.redirect(callbackURL);
   }
   try {
@@ -4563,9 +4735,11 @@ app.post("/sign-out", async (c) => {
     });
     const redirect = new Response(null, { status: 302, headers: { Location: callbackURL } });
     copySetCookies(authRes, redirect);
+    redirect.headers.append("set-cookie", paused);
     return redirect;
   } catch (err) {
     log.error("sign-out failed", { error: errorText(err) });
+    c.header("set-cookie", paused, { append: true });
     return c.redirect(callbackURL);
   }
 });
@@ -4581,6 +4755,7 @@ app.post("/sign-out", async (c) => {
 //
 // Idempotent, because every pod start and every rollout runs it.
 const port = Number(process.env.PORT ?? 3000);
+const pcPort = Number(process.env.PC_SIGN_IN_PORT ?? PC_SIGN_IN_PORT);
 
 async function start(): Promise<void> {
   if (process.env.TEST_MODE !== "true") {
@@ -4597,8 +4772,9 @@ async function start(): Promise<void> {
     await db.execute(sql.raw(BREAK_GLASS_SCHEMA_SQL));
     log.info("[break-glass] schema ready");
   }
-  serve({ fetch: app.fetch, port }, (info) => {
-    log.info("auth listening", { port: info.port });
+  // The PC app on its own port and nowhere else (src/pc-sign-in.ts).
+  serveMainAndPc({ main: app, pc: pcServed }, { main: port, pc: pcPort }, (which, listening) => {
+    log.info(which === "main" ? "auth listening" : "pc sign-in listening", { port: listening });
   });
 }
 

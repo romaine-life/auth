@@ -3,12 +3,17 @@ import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "./db/client.js";
-import { eq } from "drizzle-orm";
-import { user as userTable } from "./db/schema.js";
+import { and, eq, isNull } from "drizzle-orm";
+import { device as deviceTable, user as userTable } from "./db/schema.js";
 import { getManagedOrigins } from "./managed-origins.js";
 import { betterAuthLogger } from "./log.js";
 import { isReservedServiceEmail } from "./synthetic-email.js";
 import { OAUTH_CLIENT_IDS, hashClientSecret } from "./oauth-clients.js";
+import { createPcCodeStore, pcSignInPlugin } from "./pc-sign-in.js";
+
+/** PC sign-in's one-time codes (src/pc-sign-in.ts): issued on the PC host by src/server.ts,
+ *  redeemed by the plugin below. One replica, so one in-memory store. */
+export const pcSignInCodes = createPcCodeStore();
 
 /**
  * The platform claims every relying party authorizes from.
@@ -296,6 +301,21 @@ export const auth = betterAuth({
       // would match no rule at all. Nothing errors in either case.
       customIdTokenClaims: ({ user }) => platformClaims(user),
       customUserInfoClaims: ({ user }) => platformClaims(user),
+    }),
+
+    // PC sign-in (src/pc-sign-in.ts, AUT-13): POST /api/auth/pc/redeem turns a code the PC
+    // host issued into an ordinary session for the device's sponsor. A Better Auth endpoint so
+    // the oauth-provider hooks above resume a pending authorization off it.
+    pcSignInPlugin({
+      codes: pcSignInCodes,
+      liveDevice: async (id) => {
+        const [row] = await db
+          .select({ id: deviceTable.id, userId: deviceTable.userId, name: deviceTable.name })
+          .from(deviceTable)
+          .where(and(eq(deviceTable.id, id), isNull(deviceTable.revokedAt)))
+          .limit(1);
+        return row ?? null;
+      },
     }),
   ],
 });

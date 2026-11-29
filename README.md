@@ -10,13 +10,41 @@ investing, house-hunt, and fzt-frontend.
 
 Machine authentication uses a distinct `role=service, purpose=machine` account per
 registered machine, with a 15-minute first-party token. The human who enrolls its
-public key is the sponsor, not the identity the machine later presents. Machine
-accounts cannot become browser sessions or human accounts; their grants live on
-their own account's `apps` object. The one exception: a device on `APPROVER_DEVICES`
+public key is the sponsor, not the identity the machine later presents. A machine
+account never becomes a human account itself; its grants live on its own account's
+`apps` object. The one exception: a device on `APPROVER_DEVICES`
 (`src/device-helpers.ts`) may approve or deny a pending break-glass or Azure access
 request as its sponsor, who must be an administrator (Deciding from an approver device,
 below). It decides that one request; it mints nothing and signs in as no one. `apps.fzt.owner_sub` grants writes to that owner's
 menu and bookmark trees, and `apps.ssh` is an explicit array of `{target,user}`.
+
+## PC sign-in
+
+A home PC's browser is signed in as the PC's sponsor with no prompt, because being
+signed in to the PC's Windows account is the proof (AUT-13). `romaine-auth pc-cert`
+puts a self-signed certificate over the PC's TPM device key in the Windows user's
+personal certificate store; its subject and issuer are `CN=romaine.life PC sign-in` on
+every PC, and it lasts ten years, since nothing checks its dates. home-sync runs it,
+and sets Chrome's `AutoSelectCertificateForUrls` and Firefox's client-certificate
+preferences so neither browser asks which certificate to send.
+
+When a sign-in finds no session, the page asks `https://pc.auth.romaine.life` first.
+The gateway requests the certificate there, naming only that issuer, and forwards it
+to the pod's own port 8081, which serves that one endpoint and which a NetworkPolicy
+lets only the gateway's proxies reach, so no one inside the cluster can forge the
+forwarded certificate (`k8s/templates/pc-sign-in.yaml`);
+auth trusts it only when its public key is a device's enrolled key that isn't revoked,
+and the TLS handshake has already proven the browser holds that key. auth answers
+with a one-time code, which the page redeems on auth.romaine.life for an ordinary
+session of the device's sponsor, the same user, role and apps as a Microsoft or
+Google sign-in, then carries on where the sign-in was going. Without the certificate
+the page shows the Microsoft and Google choices at once. Revoking the device ends PC
+sign-in from it; sessions it already made last their normal time.
+
+Any process running as that Windows user can use the key, so whatever runs as the
+user (Claude sessions included) can be signed in as the sponsor, admin role included.
+Nelson accepted that (AUT-13); a separate Windows account for agents is the fix if it
+matters.
 
 The Go `client` package and CI-released `romaine-auth` executable share the Windows
 TPM key, macOS Keychain or Linux KWallet/Secret Service credential. There is no
@@ -27,6 +55,7 @@ machine refresh uses `machine-token.json`. Neither reads the old mixed
 
 ```
 romaine-auth enroll nelson-laptop
+romaine-auth pc-cert
 romaine-auth whoami
 romaine-auth user-login
 romaine-auth whoami --human

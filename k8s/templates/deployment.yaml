@@ -28,9 +28,16 @@ spec:
           ports:
             - name: http
               containerPort: 3000
+            # PC sign-in's code endpoint and nothing else (src/pc-sign-in.ts): only the
+            # pc.auth.romaine.life route targets it, and only the gateway's Envoy pods may
+            # reach it (k8s/templates/pc-sign-in.yaml). The probes stay on http.
+            - name: pc
+              containerPort: 8081
           env:
             - name: PORT
               value: "3000"
+            - name: PC_SIGN_IN_PORT
+              value: "8081"
             - name: BASE_URL
               value: https://auth.romaine.life
             # CNPG-managed: `auth-db-app` Secret is created automatically by the

@@ -1,10 +1,12 @@
 // A human enrolls a machine credential once. Device assertions mint credentials
-// for that machine's own account; they never renew a human sign-in. The one exception
-// is APPROVER_DEVICES: an assertion from a device on that list may approve or deny a
-// pending break-glass or Azure access request as the device's sponsor, who must be an
-// administrator (POST /api/approvals/decide, AGT-74). It decides that one request and
-// mints nothing. SSH exchanges and approvals require the assertion to bind the exact
-// request. Route handlers supply the lookup and clock.
+// for that machine's own account. The same key also signs its sponsor's browser in:
+// presented as the PC's TLS client certificate at pc.auth.romaine.life, it starts a
+// session as the human who enrolled it (src/pc-sign-in.ts, AUT-13). And an assertion
+// from a device on APPROVER_DEVICES may approve or deny a pending break-glass or Azure
+// access request as the device's sponsor, who must be an administrator
+// (POST /api/approvals/decide, AGT-74); it decides that one request and mints nothing.
+// SSH exchanges and approvals require the assertion to bind the exact request. Route
+// handlers supply the lookup and clock.
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from "jose";
 
 /** Where a device posts its assertion; the assertion's `aud` must be exactly this. */
