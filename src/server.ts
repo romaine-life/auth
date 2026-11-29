@@ -30,6 +30,7 @@ import {
   breakGlassTokenTtlSeconds,
   parseBreakGlassRequest,
 } from "./break-glass.js";
+import { ApprovalError, approvalRequestHash, parseApprovalRequest, type ApprovalRequest } from "./approvals.js";
 import {
   appendCallbackParams,
   buildRequesterGuidance,
@@ -80,8 +81,10 @@ import { parseUserEd25519PublicKey, SSH_CERT_SKEW_SECONDS } from "./ssh-cert.js"
 import { machineIdentity, machineTokenInput, machineRequestHash, machineSshPrincipal } from "./machine-helpers.js";
 import { mintAuthJwt, mintFederationJwt } from "./mint-jwt.js";
 import {
+  APPROVAL_DECIDE_URL,
   DEVICE_TOKEN_URL,
   DeviceError,
+  checkApproverDevice,
   checkEnrollToken,
   createJtiStore,
   parseEnrollRequest,
@@ -725,11 +728,7 @@ if (process.env.TEST_MODE !== "true") {
       const target = resolveAudience(body.audience);
       if (!target) throw new DeviceError("invalid_request", 400, "update the machine client: an explicit machine audience is required");
       const dev = await verifyDeviceAssertion(body.assertion, {
-        findDevice: async (id) => {
-          const rows = await db.select().from(device).where(eq(device.id, id)).limit(1);
-          const r = rows[0];
-          return r ? { id: r.id, userId: r.userId, name: r.name, publicKeyJwk: r.publicKeyJwk as JWK, revokedAt: r.revokedAt } : null;
-        },
+        findDevice: findStoredDevice,
         claimJti: deviceAssertionJtis,
         now: () => Math.floor(Date.now() / 1000),
         requestHash: target?.audience === "ssh" ? machineRequestHash(body) : undefined,
@@ -787,7 +786,7 @@ if (process.env.TEST_MODE !== "true") {
 
   // ── Azure access on approval (src/azure-access.ts, AUT-9) ─────────────
   // POST /api/azure-access/requests   Bearer: the machine's own token
-  //   body { reason, minutes?, session? }  →  { id, status, session, approve_url, request_expires_at };
+  //   body { reason, minutes?, session? }  →  { id, status, session, minutes, reason, approve_url, request_expires_at };
   //   session is the Claude session the grant is for, whom owner-guard then lets run az and
   //   kubectl by hand (AHT-225)
   // GET  /api/azure-access/requests/:id?wait=N   Bearer: the same machine's token
@@ -810,7 +809,7 @@ if (process.env.TEST_MODE !== "true") {
       log.info("azure access requested", { id, device: machine.device, session: req.session ?? "", minutes: req.minutes, reason: outside(req.reason) });
       recordAzureAccess("request", "success");
       return c.json({
-        id, status: "pending", session: req.session, minutes: req.minutes,
+        id, status: "pending", session: req.session, minutes: req.minutes, reason: req.reason,
         approve_url: `${ADMIN_BEARER_ISSUER}/azure-access/${id}`,
         request_expires_at: Math.floor(requestExpiresAt.getTime() / 1000),
       });
@@ -841,7 +840,7 @@ if (process.env.TEST_MODE !== "true") {
 
   // ── Break-glass on approval (src/break-glass.ts, AHT-209) ─────────────
   // POST /api/break-glass/requests   Bearer: the machine's own token
-  //   body { reason, minutes?, session }  →  { id, status, session, minutes, approveUrl, requestExpiresAt }
+  //   body { reason, minutes?, session }  →  { id, status, session, minutes, reason, approveUrl, requestExpiresAt }
   // GET  /api/break-glass/requests/:id?wait=N   Bearer: the same machine's token
   //   →  { id, status, device, session, reason, minutes, requestExpiresAt, grantExpiresAt, decidedBy },
   //   held open like Azure access's until the request is decided or the wait ends.
@@ -867,7 +866,7 @@ if (process.env.TEST_MODE !== "true") {
       log.info("[break-glass] requested", { id, device: machine.device, session: req.session, minutes: req.minutes, reason: outside(req.reason) });
       recordBreakGlass("request", "success");
       return c.json({
-        id, status: "pending", session: req.session, minutes: req.minutes,
+        id, status: "pending", session: req.session, minutes: req.minutes, reason: req.reason,
         approveUrl: `${ADMIN_BEARER_ISSUER}/break-glass/${id}`,
         requestExpiresAt: Math.floor(requestExpiresAt.getTime() / 1000),
       });
@@ -916,6 +915,76 @@ if (process.env.TEST_MODE !== "true") {
     }
   });
 
+  // ── Deciding a request from an approver device (src/approvals.ts, AGT-74) ──
+  // POST /api/approvals/decide
+  //   body { kind: "break-glass"|"azure-access", id, decision: "approve"|"deny", assertion }
+  //   →  { kind, id, status, decidedBy, grantExpiresAt }
+  //   `assertion` is the device's ES256 JWT as for the token exchange, but aud =
+  //   APPROVAL_DECIDE_URL and request_hash = approvalRequestHash({kind, id, decision}). Only a
+  //   device on APPROVER_DEVICES whose sponsor is an administrator may decide; the decision is
+  //   recorded as the sponsor's, with the same effect as the request's approval page, and wakes
+  //   a status request held open on it. A request no longer pending answers 409, not_pending,
+  //   with its status. Times are Unix seconds. Errors are { error, reason }.
+  app.post("/api/approvals/decide", async (c) => {
+    let req: ApprovalRequest | undefined;
+    const attempt: Record<string, string> = {};
+    try {
+      const body = await readJsonObject(c).catch((e: Error) => {
+        throw new ApprovalError("invalid_request", 400, e.message);
+      });
+      req = parseApprovalRequest(body);
+      const dev = await verifyDeviceAssertion(body.assertion, {
+        findDevice: findStoredDevice,
+        claimJti: deviceAssertionJtis,
+        now: () => Math.floor(Date.now() / 1000),
+        requestHash: approvalRequestHash(req),
+        audience: APPROVAL_DECIDE_URL,
+      });
+      attempt.device = dev.name;
+      checkApproverDevice(dev);
+      // The sponsor's role is read now, so a demoted administrator's devices stop deciding.
+      const [sponsor] = await db.select().from(user).where(eq(user.id, dev.userId)).limit(1);
+      if (!sponsor || sponsor.role !== "admin") {
+        throw new ApprovalError("not_approver", 403, `${dev.name}'s sponsor isn't an administrator`);
+      }
+      const decided = req.kind === "break-glass"
+        ? await decideBreakGlass(req.id, req.decision, sponsor.email)
+        : await decideAzureAccess(req.id, req.decision, sponsor.email);
+      if (!decided.updated) {
+        recordDecision(req.kind, "conflict");
+        const status = effectiveStatus(decided.row, new Date());
+        return c.json({ error: `nothing changed: the request is ${status}`, reason: "not_pending", status }, 409);
+      }
+      (req.kind === "break-glass" ? breakGlassDecisions : azureDecisions).notify(req.id);
+      log.info(req.kind === "break-glass" ? `[break-glass] ${req.decision === "approve" ? "approved" : "denied"}` : "azure access decided",
+        { id: req.id, decision: req.decision, device: decided.row.deviceName, session: decided.row.session ?? "",
+          administrator: sponsor.email, approver: dev.name });
+      recordDecision(req.kind, req.decision);
+      const grantExpiresAt = decided.row.grantExpiresAt ? Math.floor(decided.row.grantExpiresAt.getTime() / 1000) : null;
+      return c.json({ kind: req.kind, id: req.id, status: decided.row.status, decidedBy: decided.row.decidedByEmail, grantExpiresAt });
+    } catch (e) {
+      if (e instanceof ApprovalError || e instanceof DeviceError) {
+        log.warn("approval decision refused", { kind: req?.kind ?? "", id: outside(req?.id ?? ""), ...attemptFields(attempt), reason: e.reason, error: outside(e.message) });
+        if (req) recordDecision(req.kind, e.reason);
+        return c.json({ error: e.message, reason: e.reason }, e.status);
+      }
+      log.error("approval decision failed", { kind: req?.kind ?? "", ...attemptFields(attempt), error: errorText(e) });
+      if (req) recordDecision(req.kind, "internal");
+      return c.json({ error: "internal error", reason: "internal" }, 500);
+    }
+  });
+
+}
+
+function recordDecision(kind: ApprovalRequest["kind"], result: string): void {
+  if (kind === "break-glass") recordBreakGlass("decide", result);
+  else recordAzureAccess("decide", result);
+}
+
+async function findStoredDevice(id: string) {
+  const rows = await db.select().from(device).where(eq(device.id, id)).limit(1);
+  const r = rows[0];
+  return r ? { id: r.id, userId: r.userId, name: r.name, publicKeyJwk: r.publicKeyJwk as JWK, revokedAt: r.revokedAt } : null;
 }
 
 // Replay guard for device assertions (one replica; see createJtiStore).
@@ -1040,6 +1109,33 @@ type BreakGlassGrantRow = typeof breakGlassGrant.$inferSelect;
 async function findBreakGlassGrant(id: string): Promise<BreakGlassGrantRow | null> {
   const rows = await db.select().from(breakGlassGrant).where(eq(breakGlassGrant.id, id)).limit(1);
   return rows[0] ?? null;
+}
+
+// Approving or denying a pending request, as its approval page and POST /api/approvals/decide
+// both do: `updated` says whether it was still pending, `row` is the request as it now stands.
+// The caller wakes a held status request, logs and counts.
+async function decideAzureAccess(id: string, decision: "approve" | "deny", email: string): Promise<{ updated: boolean; row: AzureGrantRow }> {
+  const row = await findAzureGrant(id);
+  if (!row) throw new ApprovalError("not_found", 404, "no Azure access request has that id");
+  const now = new Date();
+  if (effectiveStatus(row, now) !== "pending") return { updated: false, row };
+  const [updated] = await db.update(azureAccessGrant).set(decision === "approve"
+    ? { status: "approved", decidedAt: now, decidedByEmail: email, grantExpiresAt: new Date(now.getTime() + row.minutes * 60 * 1000) }
+    : { status: "denied", decidedAt: now, decidedByEmail: email })
+    .where(and(eq(azureAccessGrant.id, id), eq(azureAccessGrant.status, "pending"))).returning();
+  return updated ? { updated: true, row: updated } : { updated: false, row: (await findAzureGrant(id)) ?? row };
+}
+
+async function decideBreakGlass(id: string, decision: "approve" | "deny", email: string): Promise<{ updated: boolean; row: BreakGlassGrantRow }> {
+  const row = await findBreakGlassGrant(id);
+  if (!row) throw new ApprovalError("not_found", 404, "no break-glass request has that id");
+  const now = new Date();
+  if (effectiveStatus(row, now) !== "pending") return { updated: false, row };
+  const [updated] = await db.update(breakGlassGrant).set(decision === "approve"
+    ? { status: "approved", decidedAt: now, decidedByEmail: email, grantExpiresAt: new Date(now.getTime() + row.minutes * 60 * 1000) }
+    : { status: "denied", decidedAt: now, decidedByEmail: email })
+    .where(and(eq(breakGlassGrant.id, id), eq(breakGlassGrant.status, "pending"))).returning();
+  return updated ? { updated: true, row: updated } : { updated: false, row: (await findBreakGlassGrant(id)) ?? row };
 }
 
 // A machine's approved, unexpired, unrevoked grants, the longest-lasting first.
@@ -3846,12 +3942,9 @@ app.post("/azure-access/:id", async (c) => {
   const now = new Date();
   const status = effectiveStatus(row, now);
   let updated: AzureGrantRow[] = [];
-  if ((decision === "approve" || decision === "deny") && status === "pending") {
-    updated = await db.update(azureAccessGrant).set(decision === "approve"
-      ? { status: "approved", decidedAt: now, decidedByEmail: admin.email ?? "",
-          grantExpiresAt: new Date(now.getTime() + row.minutes * 60 * 1000) }
-      : { status: "denied", decidedAt: now, decidedByEmail: admin.email ?? "" })
-      .where(and(eq(azureAccessGrant.id, id), eq(azureAccessGrant.status, "pending"))).returning();
+  if (decision === "approve" || decision === "deny") {
+    const decided = await decideAzureAccess(id, decision, admin.email ?? "");
+    if (decided.updated) updated = [decided.row];
   } else if (decision === "revoke" && status === "approved") {
     updated = await db.update(azureAccessGrant).set({ status: "revoked", revokedAt: now, decidedByEmail: admin.email ?? "" })
       .where(and(eq(azureAccessGrant.id, id), eq(azureAccessGrant.status, "approved"))).returning();
@@ -3968,12 +4061,9 @@ app.post("/break-glass/:id", async (c) => {
   const now = new Date();
   const status = effectiveStatus(row, now);
   let updated: BreakGlassGrantRow[] = [];
-  if ((decision === "approve" || decision === "deny") && status === "pending") {
-    updated = await db.update(breakGlassGrant).set(decision === "approve"
-      ? { status: "approved", decidedAt: now, decidedByEmail: admin.email ?? "",
-          grantExpiresAt: new Date(now.getTime() + row.minutes * 60 * 1000) }
-      : { status: "denied", decidedAt: now, decidedByEmail: admin.email ?? "" })
-      .where(and(eq(breakGlassGrant.id, id), eq(breakGlassGrant.status, "pending"))).returning();
+  if (decision === "approve" || decision === "deny") {
+    const decided = await decideBreakGlass(id, decision, admin.email ?? "");
+    if (decided.updated) updated = [decided.row];
   } else if (decision === "revoke" && status === "approved") {
     updated = await db.update(breakGlassGrant).set({ status: "revoked", revokedAt: now, decidedByEmail: admin.email ?? "" })
       .where(and(eq(breakGlassGrant.id, id), eq(breakGlassGrant.status, "approved"))).returning();

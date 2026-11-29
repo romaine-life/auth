@@ -220,6 +220,12 @@ func (s softwareSigner) SignDigest(d []byte) ([]byte, error) {
 	return out, nil
 }
 func signAssertion(reg Registration, s signer, fields map[string]string) (string, error) {
+	return signAssertionTo(reg, s, TokenURL, fields)
+}
+
+// signAssertionTo signs a device assertion addressed to aud whose request_hash is the
+// SHA-256 of the fields' sorted-key JSON.
+func signAssertionTo(reg Registration, s signer, aud string, fields map[string]string) (string, error) {
 	nonce := make([]byte, 16)
 	if _, e := rand.Read(nonce); e != nil {
 		return "", e
@@ -228,7 +234,7 @@ func signAssertion(reg Registration, s signer, fields map[string]string) (string
 	h, _ := json.Marshal(map[string]string{"alg": "ES256", "kid": reg.DeviceID, "typ": "JWT"})
 	canonical, _ := json.Marshal(fields)
 	digest := sha256.Sum256(canonical)
-	p, _ := json.Marshal(map[string]any{"iss": reg.DeviceID, "sub": reg.DeviceID, "aud": TokenURL, "iat": now, "exp": now + 120, "jti": hex.EncodeToString(nonce), "request_hash": hex.EncodeToString(digest[:])})
+	p, _ := json.Marshal(map[string]any{"iss": reg.DeviceID, "sub": reg.DeviceID, "aud": aud, "iat": now, "exp": now + 120, "jti": hex.EncodeToString(nonce), "request_hash": hex.EncodeToString(digest[:])})
 	b64 := base64.RawURLEncoding.EncodeToString
 	input := b64(h) + "." + b64(p)
 	hash := sha256.Sum256([]byte(input))

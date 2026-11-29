@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/romaine-life/auth/client"
+)
+
+func capture(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var b bytes.Buffer
+	old := out
+	out = &b
+	t.Cleanup(func() { out = old })
+	return &b
+}
+
+func keys(t *testing.T, line string) []string {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(line), &m); err != nil {
+		t.Fatalf("%q isn't one JSON object: %v", line, err)
+	}
+	var k []string
+	for key := range m {
+		k = append(k, key)
+	}
+	sort.Strings(k)
+	return k
+}
+
+func TestNoWaitPrintsOneLineOfTheContractsShape(t *testing.T) {
+	b := capture(t)
+	printJSON(Pending{Kind: "break-glass", ID: "bg_1", ApproveURL: "https://auth.romaine.life/break-glass/bg_1", RequestExpiresAt: 1900000000, Reason: "x", Minutes: 60})
+	if strings.Count(b.String(), "\n") != 1 {
+		t.Fatalf("printed %q", b.String())
+	}
+	want := []string{"approveUrl", "id", "kind", "minutes", "reason", "requestExpiresAt"}
+	if got := keys(t, b.String()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("keys %v, want %v", got, want)
+	}
+	if requestReason("", "  two\n words ") != "two words" || requestReason("auth's", "sent") != "auth's" {
+		t.Fatal("reason isn't auth's, or the sent one normalized as auth does")
+	}
+}
+
+func TestWaitPrintsTheDecisionAndExitsZeroWhateverItIs(t *testing.T) {
+	for _, args := range [][]string{{"bg_1", "--json"}, {"--json", "bg_1"}} {
+		b := capture(t)
+		err := runWait(context.Background(), client.KindBreakGlass, args, func(_ context.Context, id string) (Decided, error) {
+			return Decided{Kind: client.KindBreakGlass, ID: id, Status: "expired", RequestExpiresAt: 1900000000}, nil
+		})
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		var d Decided
+		json.Unmarshal(b.Bytes(), &d)
+		if d.ID != "bg_1" || d.Status != "expired" {
+			t.Fatalf("%v printed %q", args, b.String())
+		}
+	}
+	if err := runWait(context.Background(), client.KindAzureAccess, nil, nil); err == nil {
+		t.Fatal("wait with no id accepted")
+	}
+}
+
+func TestApproveAndDenyTakeAKindAndAnID(t *testing.T) {
+	old := decide
+	t.Cleanup(func() { decide = old })
+	var asked []string
+	decide = func(_ context.Context, kind, id, decision string) (client.Decision, error) {
+		asked = append(asked, kind+" "+id+" "+decision)
+		status := map[string]string{"approve": "approved", "deny": "denied"}[decision]
+		return client.Decision{Kind: kind, ID: id, Status: status, DecidedBy: "nelson@romaine.life", GrantExpiresAt: 1900000000}, nil
+	}
+	b := capture(t)
+	if err := runDecide(context.Background(), "approve", []string{"--kind", "break-glass", "bg_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDecide(context.Background(), "deny", []string{"aza_1", "--kind", "azure-access"}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(asked, []string{"break-glass bg_1 approve", "azure-access aza_1 deny"}) {
+		t.Fatalf("asked %v", asked)
+	}
+	if lines := strings.Split(strings.TrimSpace(b.String()), "\n"); len(lines) != 2 ||
+		!strings.HasPrefix(lines[0], "Approved break-glass bg_1 as nelson@romaine.life") || lines[1] != "Denied azure-access aza_1 as nelson@romaine.life." {
+		t.Fatalf("printed %q", b.String())
+	}
+	for _, bad := range [][]string{{"bg_1"}, {"--kind", "azure", "aza_1"}, {"--kind", "break-glass"}, {"--kind", "break-glass", "a", "b"}} {
+		if err := runDecide(context.Background(), "approve", bad); err == nil {
+			t.Fatalf("%v accepted", bad)
+		}
+	}
+	if len(asked) != 2 {
+		t.Fatalf("a refused command reached auth: %v", asked)
+	}
+}

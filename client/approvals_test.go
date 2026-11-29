@@ -1,0 +1,81 @@
+package client
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// decideFixture answers the decide endpoint with status and answer, and records the request.
+func decideFixture(t *testing.T, status int, answer string) **http.Request {
+	t.Helper()
+	var seen *http.Request
+	oldReg, oldKey, oldClient := machineRegistration, machineKey, requestClient
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	machineRegistration = func() (Registration, error) {
+		return Registration{DeviceID: "dev_test", Name: "nelsonpc", TokenURL: TokenURL}, nil
+	}
+	machineKey = func(bool) (signer, error) { return softwareSigner{key}, nil }
+	requestClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if seen != nil {
+			t.Fatalf("a second request %s", r.URL)
+		}
+		seen = r
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(answer)), Request: r}, nil
+	})}
+	t.Cleanup(func() { machineRegistration, machineKey, requestClient = oldReg, oldKey, oldClient })
+	return &seen
+}
+
+func TestDecideSignsTheDecisionForTheDecideEndpoint(t *testing.T) {
+	seen := decideFixture(t, 200, `{"kind":"break-glass","id":"bg_abc-_1","status":"approved","decidedBy":"nelson@romaine.life","grantExpiresAt":1900000000}`)
+	got, err := Decide(context.Background(), KindBreakGlass, "bg_abc-_1", "approve")
+	if err != nil || got.Status != "approved" || got.DecidedBy != "nelson@romaine.life" || got.GrantExpiresAt != 1900000000 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	r := *seen
+	if r.Method != "POST" || r.URL.String() != DecideURL || r.Header.Get("Authorization") != "" {
+		t.Fatalf("sent %s %s with Authorization %q", r.Method, r.URL, r.Header.Get("Authorization"))
+	}
+	var body map[string]string
+	json.NewDecoder(r.Body).Decode(&body)
+	if body["kind"] != "break-glass" || body["id"] != "bg_abc-_1" || body["decision"] != "approve" {
+		t.Fatalf("body %v", body)
+	}
+	payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(body["assertion"], ".")[1])
+	var claims map[string]any
+	json.Unmarshal(payload, &claims)
+	// The same vector is in src/approvals.test.ts: both sides must hash the same bytes.
+	if claims["aud"] != DecideURL || claims["iss"] != "dev_test" ||
+		claims["request_hash"] != "6914edbc5e138bd8ac1442e68f279aeec0fec515b38aa1e567c1befbc5cf02a8" {
+		t.Fatalf("claims %v", claims)
+	}
+}
+
+func TestDecideRefusalCarriesAuthsMessage(t *testing.T) {
+	decideFixture(t, 409, `{"error":"nothing changed: the request is expired","reason":"not_pending"}`)
+	_, err := Decide(context.Background(), KindAzureAccess, "aza_1", "deny")
+	if err == nil || !strings.Contains(err.Error(), "the request is expired") || !strings.Contains(err.Error(), "not_pending") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestDecideRefusesAnUnknownKindOrDecisionUnsent(t *testing.T) {
+	seen := decideFixture(t, 200, `{}`)
+	if _, err := Decide(context.Background(), "azure", "aza_1", "approve"); err == nil {
+		t.Fatal("kind azure accepted")
+	}
+	if _, err := Decide(context.Background(), KindBreakGlass, "bg_1", "revoke"); err == nil {
+		t.Fatal("decision revoke accepted")
+	}
+	if *seen != nil {
+		t.Fatal("a refused decision was sent")
+	}
+}

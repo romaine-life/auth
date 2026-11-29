@@ -12,7 +12,7 @@ import (
 	"github.com/romaine-life/auth/client"
 )
 
-const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] (ask for a grant and wait for the decision) or break-glass status --session ID [--json] [--azure] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session)"
+const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] [--no-wait] (ask for a grant and wait for the decision; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session)"
 
 // runBreakGlass is `romaine-auth break-glass`: a Claude session's grant past owner-guard, as
 // cluster-admin on the home cluster, on an administrator's approval (AHT-209).
@@ -26,6 +26,7 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		reason := flags.String("reason", "", "what the grant is for, shown to the approver (required)")
 		session := flags.String("session", "", "the Claude session id the grant is for (required)")
 		minutes := flags.Int("minutes", 60, "how long the grant lasts, 15 to 480")
+		noWait := flags.Bool("no-wait", false, "file the request, print it as one JSON line and return (AGT-74)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -35,6 +36,10 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		req, err := client.RequestBreakGlass(ctx, *reason, *session, *minutes)
 		if err != nil {
 			return err
+		}
+		if *noWait {
+			return printJSON(Pending{Kind: client.KindBreakGlass, ID: req.ID, ApproveURL: req.ApproveURL,
+				RequestExpiresAt: req.RequestExpiresAt, Reason: requestReason(req.Reason, *reason), Minutes: req.Minutes})
 		}
 		fmt.Fprintf(os.Stderr, "Requested break-glass for %d minutes. Approve it at %s (the request lapses at %s).\n",
 			req.Minutes, req.ApproveURL, client.FormatUnix(req.RequestExpiresAt))
@@ -48,6 +53,8 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "Approved by %s until %s.\n", decided.DecidedBy, client.FormatUnix(decided.GrantExpiresAt))
 		return nil
+	case "wait":
+		return runWait(ctx, client.KindBreakGlass, args[1:], waitBreakGlass)
 	case "status":
 		flags := flag.NewFlagSet("break-glass status", flag.ContinueOnError)
 		session := flags.String("session", "", "the Claude session id (required)")

@@ -113,7 +113,8 @@ func AzureLogin(ctx context.Context, t AzureToken) error {
 	return nil
 }
 
-// azureCall sends a JSON request with the machine token and decodes a 200 answer; a refusal
+// azureCall sends a JSON request with the bearer token (none when empty: a decision carries
+// its own device assertion) and decodes a 200 answer; a refusal
 // comes back as auth's own message.
 func azureCall(ctx context.Context, method, u, bearer string, body any, out any) error {
 	var reader io.Reader
@@ -131,7 +132,9 @@ func azureCall(ctx context.Context, method, u, bearer string, body any, out any)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	res, err := requestClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

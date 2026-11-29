@@ -1,7 +1,10 @@
 // A human enrolls a machine credential once. Device assertions mint credentials
-// for that machine's own account; they never renew a human sign-in. SSH exchanges
-// require the assertion to bind the exact request. Route handlers supply the
-// lookup and clock.
+// for that machine's own account; they never renew a human sign-in. The one exception
+// is APPROVER_DEVICES: an assertion from a device on that list may approve or deny a
+// pending break-glass or Azure access request as the device's sponsor, who must be an
+// administrator (POST /api/approvals/decide, AGT-74). It decides that one request and
+// mints nothing. SSH exchanges and approvals require the assertion to bind the exact
+// request. Route handlers supply the lookup and clock.
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from "jose";
 
 /** Where a device posts its assertion; the assertion's `aud` must be exactly this. */
@@ -32,6 +35,32 @@ export const DEVICE_AUDIENCES: Record<string, { ttlSeconds: number }> = {
   tailscale: { ttlSeconds: 5 * 60 },
 };
 
+/** Where an approver device posts a decision; its assertion's `aud` must be exactly this. */
+export const APPROVAL_DECIDE_URL = "https://auth.romaine.life/api/approvals/decide";
+
+/** The devices whose assertion may approve or deny a break-glass or Azure access request as
+ *  their sponsor (AGT-74): Nelson's home Windows PCs, by device id, so the list names the
+ *  exact registered key. Each was checked on 2026-11-28 to hold its key, romaine-device, in
+ *  the Microsoft Platform Crypto Provider (the TPM, not exportable) under the PC's Windows
+ *  user, and to be sponsored by nelson@romaine.life, an administrator. A key re-enrolled
+ *  under the same name gets a new id and isn't an approver until it is added here.
+ *
+ *  This is no security boundary while agents run in his Windows session: anything there can
+ *  sign with the key (SES-291 moves them to their own account). */
+export const APPROVER_DEVICES: Record<string, string> = {
+  "dev_n3y-a-e_RUGAGOLG0HxwVA": "nelsonpc",
+  "dev_6SMv6mpBwVu18HO0pwOkZQ": "upstairspc",
+  "dev_ZaVH4OZEADazfSYRQzQZDw": "treadmill",
+  "dev_1th9vDD7dVDOd8gUzAPlwQ": "nelsonlaptop",
+};
+
+/** Refuses a verified device that isn't on APPROVER_DEVICES under its own name. */
+export function checkApproverDevice(device: Pick<StoredDevice, "id" | "name">): void {
+  if (!Object.hasOwn(APPROVER_DEVICES, device.id) || APPROVER_DEVICES[device.id] !== device.name) {
+    throw new DeviceError("not_approver", 403, `${device.name} isn't a device that may decide approval requests`);
+  }
+}
+
 /** The subject a machine's Tailscale federation token carries: what Tailscale's trust
  *  credential matches (machine:*) and which tags it lets the machine join with. */
 export function machineTailnetSubject(deviceName: string): string {
@@ -57,6 +86,7 @@ export type DeviceErrorReason =
   | "assertion_replayed"
   | "audience_not_allowed"
   | "account_not_approved"
+  | "not_approver"
   | "access_denied";
 
 /** A refusal the client can act on: `reason` is machine-readable and distinct for "not
@@ -129,10 +159,13 @@ export interface VerifyDeps {
   claimJti(jti: string, expiresAt: number): boolean;
   now(): number;
   requestHash?: string;
+  /** The URL the assertion must be addressed to; DEVICE_TOKEN_URL when unset. */
+  audience?: string;
 }
 
 /** Verify a device's assertion: an ES256 JWT whose header `kid` is the device id, with
- *  iss = sub = that id, aud = DEVICE_TOKEN_URL, a short lifetime and a fresh jti. */
+ *  iss = sub = that id, aud = DEVICE_TOKEN_URL (or deps.audience), a short lifetime and a
+ *  fresh jti. */
 export async function verifyDeviceAssertion(assertion: unknown, deps: VerifyDeps): Promise<StoredDevice> {
   if (typeof assertion !== "string" || assertion.split(".").length !== 3) {
     throw new DeviceError("invalid_request", 400, "assertion must be a signed JWT");
@@ -157,7 +190,7 @@ export async function verifyDeviceAssertion(assertion: unknown, deps: VerifyDeps
     const key = await importJWK(device.publicKeyJwk, "ES256");
     ({ payload } = await jwtVerify(assertion, key, {
       algorithms: ["ES256"],
-      audience: DEVICE_TOKEN_URL,
+      audience: deps.audience ?? DEVICE_TOKEN_URL,
       issuer: device.id,
       subject: device.id,
       clockTolerance: ASSERTION_CLOCK_TOLERANCE_SECONDS,

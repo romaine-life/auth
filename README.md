@@ -12,7 +12,10 @@ Machine authentication uses a distinct `role=service, purpose=machine` account p
 registered machine, with a 15-minute first-party token. The human who enrolls its
 public key is the sponsor, not the identity the machine later presents. Machine
 accounts cannot become browser sessions or human accounts; their grants live on
-their own account's `apps` object. `apps.fzt.owner_sub` grants writes to that owner's
+their own account's `apps` object. The one exception: a device on `APPROVER_DEVICES`
+(`src/device-helpers.ts`) may approve or deny a pending break-glass or Azure access
+request as its sponsor, who must be an administrator (Deciding from an approver device,
+below). It decides that one request; it mints nothing and signs in as no one. `apps.fzt.owner_sub` grants writes to that owner's
 menu and bookmark trees, and `apps.ssh` is an explicit array of `{target,user}`.
 
 The Go `client` package and CI-released `romaine-auth` executable share the Windows
@@ -363,6 +366,10 @@ sign-in already made keeps its access token until that ends, within the hour.
 **Record.** Every request and decision is a row in `azure_access_grant` (created at startup),
 logged as `azure access ...` lines, and counted in `auth_azure_access_total{action,result}`.
 
+`azure request --no-wait` files the request, prints it as one JSON line and returns without
+signing in; `azure wait ID [--json]` follows it, and `azure login` signs in once it is approved
+(Deciding from an approver device, below).
+
 **Configuration.** `azureAccess.clientId` and `azureAccess.tenantId` in `k8s/values.yaml` are
 infra-bootstrap's tofu outputs `azure_access_client_id` and `azure_access_tenant_id`. Empty,
 the `azure` exchange refuses with `not_configured`.
@@ -376,6 +383,8 @@ requests and refusals.
 
 ```sh
 romaine-auth break-glass request --reason "move the sync runners' keys off their volumes" --session <claude-session-id> --minutes 60
+romaine-auth break-glass request --reason "..." --session <claude-session-id> --no-wait
+romaine-auth break-glass wait <id> --json
 romaine-auth break-glass status --session <claude-session-id> --json
 romaine-auth cluster token
 ```
@@ -414,6 +423,49 @@ cluster tokens for it. One already signed lasts until it ends, within 10 minutes
 **Record.** Every request, decision and revoke is a row in `break_glass_grant` (created at
 startup), logged as `[break-glass] ...` lines, and counted in
 `auth_break_glass_total{action,result}`.
+
+## Deciding from an approver device (AGT-74)
+
+A Claude session's break-glass or Azure access request is presented to Nelson in the session's
+own window, and he decides it there instead of on the approval page. strip-owner files it and
+follows it; at-claude shows it and runs the decision.
+
+```sh
+romaine-auth break-glass request --reason TEXT --session ID [--minutes N] --no-wait
+romaine-auth azure request --reason TEXT [--session ID] [--minutes N] --no-wait
+romaine-auth break-glass wait ID [--json]
+romaine-auth azure wait ID [--json]
+romaine-auth approve --kind break-glass|azure-access ID
+romaine-auth deny --kind break-glass|azure-access ID
+```
+
+- `request ... --no-wait` files the request and prints one line to stdout,
+  `{"kind","id","approveUrl","requestExpiresAt","reason","minutes"}` (kind `break-glass` or
+  `azure-access`, `requestExpiresAt` Unix seconds), and exits 0. Without it, `request` prints the
+  link to stderr and waits, as before.
+- `wait ID` returns once the request is no longer pending and exits 0 whatever the decision;
+  only failing to learn it is an error. `--json` prints one line,
+  `{"kind","id","status","decidedBy","grantExpiresAt","requestExpiresAt"}`: status `approved`,
+  `denied`, `revoked`, or `expired` for a request that lapsed undecided (30 minutes) or a grant
+  already over. A lapsed request is never filed again.
+- `approve|deny --kind K ID` signs a device assertion with this PC's device key and posts it to
+  `POST /api/approvals/decide`, `{kind, id, decision, assertion}`. The assertion is the token
+  exchange's (header kid the device id, iss = sub = the device id, at most five minutes, a fresh
+  jti) addressed to `https://auth.romaine.life/api/approvals/decide`, with `request_hash` the
+  hexadecimal SHA-256 of the sorted-key JSON `{decision, id, kind}`. auth takes it only from a
+  device on `APPROVER_DEVICES` under its own name, unrevoked, whose sponsor is an administrator
+  now, and records the decision as the sponsor's (`decided_by_email`), with the same effect as
+  the approval page's form: the request is approved for its minutes or denied, and a status
+  request held open on it wakes. It answers `{kind, id, status, decidedBy, grantExpiresAt}`; a
+  request no longer pending answers 409, reason `not_pending`, with its `status`. The command
+  prints one line and exits 0 on a decision made.
+
+`APPROVER_DEVICES` names Nelson's home Windows PCs (nelsonpc, upstairspc, treadmill,
+nelsonlaptop) by device id, each checked to hold its key in the TPM (the Microsoft Platform
+Crypto Provider, not exportable) under the PC's Windows user. A PC re-enrolled gets a new id and
+is no approver until it is added. Until agents leave his Windows account (SES-291), anything
+running in his session can sign with that key, so this is no security boundary: the decision is
+his in the window, and owner-guard refuses `approve` and `deny` from a session.
 
 ## Rejoining the tailnet (AUT-10)
 

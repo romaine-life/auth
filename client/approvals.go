@@ -1,0 +1,62 @@
+package client
+
+// Deciding a break-glass or Azure access request from this PC (AGT-74): the session's window
+// runs `romaine-auth approve|deny --kind K ID`, which signs the decision with the machine's
+// device key (the TPM on Windows) and posts it to auth. auth takes it only from a device on its
+// approver list whose sponsor is an administrator, and records it as the sponsor's decision.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// DecideURL is where a decision is posted; its assertion is addressed there.
+const DecideURL = BaseURL + "/api/approvals/decide"
+
+// Request kinds a decision names.
+const (
+	KindBreakGlass  = "break-glass"
+	KindAzureAccess = "azure-access"
+)
+
+// Decision is auth's answer to a decision. GrantExpiresAt is Unix seconds, 0 when denied.
+type Decision struct {
+	Kind           string `json:"kind"`
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	DecidedBy      string `json:"decidedBy"`
+	GrantExpiresAt int64  `json:"grantExpiresAt"`
+}
+
+// Decide approves or denies the pending request id of kind ("break-glass" or
+// "azure-access"); decision is "approve" or "deny".
+func Decide(ctx context.Context, kind, id, decision string) (Decision, error) {
+	var out Decision
+	if kind != KindBreakGlass && kind != KindAzureAccess {
+		return out, fmt.Errorf("kind must be %s or %s", KindBreakGlass, KindAzureAccess)
+	}
+	if decision != "approve" && decision != "deny" {
+		return out, errors.New("decision must be approve or deny")
+	}
+	if id == "" {
+		return out, errors.New("a request id is required")
+	}
+	reg, err := machineRegistration()
+	if err != nil {
+		return out, err
+	}
+	s, err := machineKey(false)
+	if err != nil {
+		return out, &AuthError{Kind: "key", Detail: "the machine key is unavailable or locked: " + err.Error()}
+	}
+	defer s.Close()
+	fields := map[string]string{"kind": kind, "id": id, "decision": decision}
+	assertion, err := signAssertionTo(reg, s, DecideURL, fields)
+	if err != nil {
+		return out, err
+	}
+	body := map[string]string{"kind": kind, "id": id, "decision": decision, "assertion": assertion}
+	err = azureCall(ctx, "POST", DecideURL, "", body, &out)
+	return out, err
+}
