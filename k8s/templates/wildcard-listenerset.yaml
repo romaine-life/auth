@@ -35,4 +35,34 @@ spec:
         namespaces:
           from: {{ $.Values.wildcardCertificate.allowedFromNamespaces }}
     {{- end }}
+---
+# The same listeners as a standard ListenerSet (AUT-13): Envoy Gateway v1.7.2 reads only
+# XListenerSet and v1.8+ only ListenerSet, so both exist until the gateway's upgrade.
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: {{ .Values.wildcardCertificate.name }}
+  namespace: auth
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: main
+    namespace: envoy-gateway-system
+  listeners:
+    {{- range $i, $host := .Values.wildcardCertificate.hosts }}
+    - name: {{ printf "https-%d" $i }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ $host | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ $.Values.wildcardCertificate.tlsSecret }}
+      allowedRoutes:
+        namespaces:
+          from: {{ $.Values.wildcardCertificate.allowedFromNamespaces }}
+    {{- end }}
 {{- end }}

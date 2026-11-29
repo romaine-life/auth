@@ -14,13 +14,18 @@ spec:
     - {{ .Values.hostname }}
   parentRefs:
     # Gateway parentRef gives ExternalDNS a source for the per-install A
-    # record; XListenerSet handles HTTPS on the wildcard listener.
+    # record; XListenerSet handles HTTPS on the wildcard listener, and the
+    # ListenerSet of the same name once Envoy Gateway is past v1.7 (AUT-13).
     - group: gateway.networking.k8s.io
       kind: Gateway
       name: {{ .Values.gatewayName }}
       namespace: {{ .Values.gatewayNamespace }}
     - group: gateway.networking.x-k8s.io
       kind: XListenerSet
+      name: {{ .Values.attachListenerSet }}
+      namespace: {{ .Values.attachListenerSetNamespace }}
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
       name: {{ .Values.attachListenerSet }}
       namespace: {{ .Values.attachListenerSetNamespace }}
   rules:
