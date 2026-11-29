@@ -31,6 +31,7 @@ import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint, formCsrfMiddleware } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { log } from "./log.js";
+import { isAgentDevice } from "./agent-device.js";
 
 /** The subject and issuer of every PC's sign-in certificate. Constant across PCs so the
  *  gateway can name it as the one acceptable issuer and a browser offers only these. */
@@ -228,7 +229,9 @@ export function createPcHostApp(deps: PcHostDeps): Hono {
     if (!pem) return refuse(401, "no_certificate");
     const key = certificateP256Key(pem);
     if (!key) return refuse(401, "unsupported_certificate");
-    const devices = await deps.liveDevices();
+    // An agent device (src/agent-device.ts) never signs a browser in: that would make the
+    // agents' account its sponsor, Nelson, in the browser.
+    const devices = (await deps.liveDevices()).filter((d) => !isAgentDevice(d.name));
     const dev = devices.find((d) => {
       const k = p256Key(d.publicKeyJwk);
       return k !== null && k.x === key.x && k.y === key.y;
@@ -335,7 +338,7 @@ export function pcSignInPlugin(deps: PcRedeemDeps) {
           const grant = deps.codes.take(body.code);
           if (!grant) throw refused("UNAUTHORIZED", "invalid_code");
           const dev = await deps.liveDevice(grant.deviceId);
-          if (!dev || dev.userId !== grant.userId) throw refused("UNAUTHORIZED", "device_revoked");
+          if (!dev || dev.userId !== grant.userId || isAgentDevice(dev.name)) throw refused("UNAUTHORIZED", "device_revoked");
           const user = await ctx.context.internalAdapter.findUserById(grant.userId);
           const role = (user as { role?: unknown } | null)?.role;
           if (!user || (role !== "admin" && role !== "user")) throw refused("FORBIDDEN", "account_not_approved");

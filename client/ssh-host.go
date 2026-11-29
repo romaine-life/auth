@@ -22,6 +22,18 @@ const trustEnd = "# END auth.romaine.life machine trust"
 
 var loginPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,63}$`)
 
+// domainLoginPattern is a Windows domain account as Win32-OpenSSH names it, `domain\user`
+// (the NetBIOS domain; contrib/win32/win32compat/pwd.c lowercases both), which is what sshd
+// expands %u to: the Claude agents' account, romaine\claude, is one (SES-314).
+var domainLoginPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}\\[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+// validLogin is an OS login ssh-host installs trust for: a local name, or a domain account.
+func validLogin(user string) bool {
+	return loginPattern.MatchString(user) || domainLoginPattern.MatchString(user)
+}
+
+var principalPattern = regexp.MustCompile(`^device:[A-Za-z0-9_-]+/[a-z0-9-]+@[a-z0-9.-]+/(.+)$`)
+
 // withoutTrustBlock returns sshd_config without the managed trust block.
 func withoutTrustBlock(original string) (string, error) {
 	body := strings.ReplaceAll(original, "\r\n", "\n")
@@ -91,7 +103,7 @@ var hostNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,252}$`)
 // its full, short or .local name, or a name the caller gives it (--host), such as the
 // home PC name callers reach a PC by when Windows calls it something else (ATR-2).
 func validateSSHPrincipals(user string, principals []string, hostname string, names ...string) error {
-	if !loginPattern.MatchString(user) || len(principals) == 0 {
+	if !validLogin(user) || len(principals) == 0 {
 		return errors.New("an OS user and explicit machine principals are required")
 	}
 	hostname = strings.ToLower(hostname)
@@ -105,7 +117,8 @@ func validateSSHPrincipals(user string, principals []string, hostname string, na
 		hosts = append(hosts, name)
 	}
 	for _, p := range principals {
-		if !regexp.MustCompile(`^device:[A-Za-z0-9_-]+/[a-z0-9-]+@[a-z0-9.-]+/[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`).MatchString(p) || !strings.HasSuffix(p, "/"+user) {
+		m := principalPattern.FindStringSubmatch(p)
+		if m == nil || !validLogin(m[1]) || m[1] != user {
 			return errors.New("invalid or mismatched SSH principal")
 		}
 		named := false
@@ -244,6 +257,26 @@ func hostLogin(user string) string {
 	return user
 }
 
+// principalsPath is the file sshd reads a login's principals from, <root>/romaine-principals/%u.
+// A domain login's %u is domain\user, so on Windows its file is <user> in a <domain> folder.
+func principalsPath(root, user string) string {
+	return principalsPathOn(runtime.GOOS, root, user)
+}
+
+// principalsPathOn is principalsPath for the OS goos. Elsewhere a backslash is a file name's
+// own character, so sshd's %u there is one file.
+func principalsPathOn(goos, root, user string) string {
+	login := user
+	if goos == "windows" {
+		login = strings.ToLower(user)
+	}
+	if goos == "windows" && domainLoginPattern.MatchString(login) {
+		domain, name, _ := strings.Cut(login, `\`)
+		return filepath.Join(root, "romaine-principals", domain, name)
+	}
+	return filepath.Join(root, "romaine-principals", login)
+}
+
 // hostTrust is the host SSH trust wanted for one OS login: auth's CA key, the
 // login's principals and the sshd_config block naming both.
 type hostTrust struct {
@@ -287,7 +320,7 @@ func (t *hostTrust) differences() []string {
 	if ca, err := os.ReadFile(filepath.Join(t.root, "romaine-ca.pub")); err != nil || string(ca) != string(t.ca) {
 		d = append(d, "SSH CA key")
 	}
-	if p, err := os.ReadFile(filepath.Join(t.root, "romaine-principals", t.user)); err != nil || string(p) != string(t.principals) {
+	if p, err := os.ReadFile(principalsPath(t.root, t.user)); err != nil || string(p) != string(t.principals) {
 		d = append(d, "principals for "+t.user)
 	}
 	if t.original != t.config {
@@ -325,7 +358,16 @@ func InstallSSHHostTrust(ctx context.Context, user string, principals []string, 
 	if err = writeHostFile(filepath.Join(t.root, "romaine-ca.pub"), t.ca); err != nil {
 		return err
 	}
-	if err = writeHostFile(filepath.Join(t.root, "romaine-principals", t.user), t.principals); err != nil {
+	file := principalsPath(t.root, t.user)
+	if folder := filepath.Dir(file); folder != filepath.Join(t.root, "romaine-principals") {
+		if err = os.MkdirAll(folder, 0755); err != nil {
+			return err
+		}
+		if err = protectHostPath(folder, true); err != nil {
+			return err
+		}
+	}
+	if err = writeHostFile(file, t.principals); err != nil {
 		return err
 	}
 	if t.original == t.config {
@@ -371,8 +413,25 @@ func installedLogins(root string) ([]string, error) {
 	}
 	var logins []string
 	for _, entry := range entries {
-		if entry.Type().IsRegular() && !strings.HasPrefix(entry.Name(), ".") {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if entry.Type().IsRegular() {
 			logins = append(logins, entry.Name())
+			continue
+		}
+		// A domain's folder holds its accounts' files: each is the login domain\user.
+		if !entry.IsDir() {
+			continue
+		}
+		accounts, err := os.ReadDir(filepath.Join(root, "romaine-principals", entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, account := range accounts {
+			if login := entry.Name() + `\` + account.Name(); account.Type().IsRegular() && domainLoginPattern.MatchString(login) {
+				logins = append(logins, login)
+			}
 		}
 	}
 	return logins, nil
@@ -392,12 +451,21 @@ func RemoveSSHHostTrust(ctx context.Context, user string) error {
 }
 
 func removeHostTrust(root, user string, apply func(path, original, config string) error) error {
-	if !loginPattern.MatchString(user) {
+	if !validLogin(user) {
 		return errors.New("an OS user is required")
 	}
 	dir := filepath.Join(root, "romaine-principals")
-	if err := os.Remove(filepath.Join(dir, hostLogin(user))); err != nil && !os.IsNotExist(err) {
+	file := principalsPath(root, user)
+	if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	// A domain's folder goes with its last account's file.
+	if folder := filepath.Dir(file); folder != dir {
+		if left, err := os.ReadDir(folder); err == nil && len(left) == 0 {
+			if err := os.Remove(folder); err != nil {
+				return err
+			}
+		}
 	}
 	if logins, err := installedLogins(root); err != nil || len(logins) > 0 {
 		return err

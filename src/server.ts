@@ -20,7 +20,21 @@ import {
   serveMainAndPc,
 } from "./pc-sign-in.js";
 import { db } from "./db/client.js";
-import { account, azureAccessGrant, breakGlassGrant, cliDeviceGrant, device, session, user } from "./db/schema.js";
+import { account, agentDeviceRequest, azureAccessGrant, breakGlassGrant, cliDeviceGrant, device, session, user } from "./db/schema.js";
+import {
+  AGENT_DEVICE_REQUEST_ID,
+  AGENT_DEVICE_REQUEST_PENDING_SECONDS,
+  AGENT_DEVICE_SCHEMA_SQL,
+  AGENT_SSH_LOGIN,
+  agentRequestJson,
+  agentRequestStatus,
+  checkAgentAudience,
+  checkNotAgentMachine,
+  checkPersonalEnrollName,
+  parseAgentDeviceRequest,
+  sameKey,
+  subjectOwner,
+} from "./agent-device.js";
 import {
   AZURE_ACCESS_AUDIENCE,
   AZURE_ACCESS_SCHEMA_SQL,
@@ -128,7 +142,7 @@ import {
   parseTestSlotModelApprovalIntent,
   type TestSlotModelApprovalIntent,
 } from "./test-slot-model-approval.js";
-import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWK } from "jose";
+import { calculateJwkThumbprint, createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWK } from "jose";
 import { verifyAdminBearerJwt } from "./admin-bearer.js";
 
 // Cross-origin fetches from .romaine.life apps that hit /api/auth/* to
@@ -802,6 +816,7 @@ if (process.env.TEST_MODE !== "true") {
     if (refusal) return deviceErrorResponse(c, "enroll", new DeviceError("invalid_request", 403, refusal));
     try {
       const req = parseEnrollRequest(await readJsonObject(c));
+      checkPersonalEnrollName(req.name);
       const u = await approvedUser(String(claims.sub));
       const id = `dev_${randomUrlToken(16)}`;
       const identity = machineIdentity(u.id, req.name);
@@ -839,6 +854,7 @@ if (process.env.TEST_MODE !== "true") {
       // The role is read from the user row on every exchange, so a demotion takes effect
       // at the device's next token.
       attempt.device = dev.name;
+      checkAgentAudience(dev.name, target.audience);
       const u = await approvedUser(dev.userId);
       const identity = machineIdentity(u.id, dev.name);
       attempt.subject = identity.id;
@@ -900,6 +916,7 @@ if (process.env.TEST_MODE !== "true") {
   app.post("/api/azure-access/requests", async (c) => {
     try {
       const machine = await verifyMachineBearer(c);
+      checkNotAgentMachine(machine.device, "Azure access");
       const req = parseAzureAccessRequest(await readJsonObject(c).catch((e: Error) => {
         throw new AzureAccessError("invalid_request", 400, e.message);
       }));
@@ -957,6 +974,7 @@ if (process.env.TEST_MODE !== "true") {
   app.post("/api/break-glass/requests", async (c) => {
     try {
       const machine = await verifyMachineBearer(c);
+      checkNotAgentMachine(machine.device, "break-glass");
       const req = parseBreakGlassRequest(await readJsonObject(c).catch((e: Error) => {
         throw new AzureAccessError("invalid_request", 400, e.message);
       }));
@@ -1018,9 +1036,70 @@ if (process.env.TEST_MODE !== "true") {
     }
   });
 
+  // ── Agent devices on approval (src/agent-device.ts, SES-314) ─────────────
+  // POST /api/agent-devices/requests   Bearer: the PC's own machine token
+  //   body { public_key_jwk }  →  { id, status, pc, name, approve_url, request_expires_at }
+  //   public_key_jwk is the public half of the TPM key the agents' account (ROMAINE\claude)
+  //   holds on that PC; the device asked for is always agent-<the PC>.
+  // GET  /api/agent-devices/requests/:id?wait=N   Bearer: the same PC's machine token
+  //   →  { id, status, pc, name, request_expires_at, decided_by[, registration] }, held open
+  //   like a break-glass request's; approved, `registration` is what the agent account saves
+  //   (device_id, name, token_url, machine_subject).
+  // Nelson decides it as he decides a break-glass request: in the window, from an approver
+  // device (POST /api/approvals/decide, kind agent-device), or on /agent-device/<id> signed in
+  // in the browser; no bearer token decides one. Times are Unix seconds. Errors are { error, reason }.
+  app.post("/api/agent-devices/requests", async (c) => {
+    try {
+      const machine = await verifyMachineBearer(c);
+      const req = parseAgentDeviceRequest(machine.device, await readJsonObject(c).catch((e: Error) => {
+        throw new AzureAccessError("invalid_request", 400, e.message);
+      }));
+      // A key that is already a live device's (the PC's own, filed by mistake) isn't the agents'.
+      const live = await db.select({ publicKeyJwk: device.publicKeyJwk }).from(device).where(isNull(device.revokedAt));
+      if (live.some((d) => sameKey(d.publicKeyJwk, req.publicKeyJwk))) {
+        throw new AzureAccessError("invalid_request", 400, "that key is already a device's: file the agents' account's own key (romaine-auth agent-device key, run as that account)");
+      }
+      const id = `adr_${randomUrlToken(12)}`;
+      const requestExpiresAt = new Date(Date.now() + AGENT_DEVICE_REQUEST_PENDING_SECONDS * 1000);
+      await db.insert(agentDeviceRequest).values({
+        id, machineSubject: machine.subject, pcDevice: machine.device, agentName: req.name,
+        publicKeyJwk: req.publicKeyJwk, requestExpiresAt,
+      });
+      log.info("agent device requested", { id, pc: machine.device, name: req.name, key: await calculateJwkThumbprint(req.publicKeyJwk) });
+      recordDevice("agent_request", "success");
+      return c.json({
+        id, status: "pending", pc: machine.device, name: req.name,
+        approve_url: `${ADMIN_BEARER_ISSUER}/agent-device/${id}`,
+        request_expires_at: Math.floor(requestExpiresAt.getTime() / 1000),
+      });
+    } catch (e) {
+      return agentDeviceErrorResponse(c, "agent_request", e);
+    }
+  });
+
+  app.get("/api/agent-devices/requests/:id", async (c) => {
+    try {
+      const machine = await verifyMachineBearer(c);
+      const id = c.req.param("id");
+      const wait = Math.min(Math.max(Number(c.req.query("wait") ?? 0) || 0, 0), AZURE_WAIT_MAX_SECONDS);
+      let row = AGENT_DEVICE_REQUEST_ID.test(id) ? await findAgentDeviceRequest(id) : null;
+      if (!row || row.machineSubject !== machine.subject) {
+        throw new AzureAccessError("not_found", 404, "no such request from this machine");
+      }
+      if (wait > 0 && agentRequestStatus(row, new Date()) === "pending") {
+        await agentDeviceDecisions.wait(id, wait * 1000);
+        row = (await findAgentDeviceRequest(id)) ?? row;
+      }
+      recordDevice("agent_status", "success");
+      return c.json(agentRequestJson(row, new Date(), DEVICE_TOKEN_URL));
+    } catch (e) {
+      return agentDeviceErrorResponse(c, "agent_status", e);
+    }
+  });
+
   // ── Deciding a request from an approver device (src/approvals.ts, AGT-74) ──
   // POST /api/approvals/decide
-  //   body { kind: "break-glass"|"azure-access", id, decision: "approve"|"deny", assertion }
+  //   body { kind: "break-glass"|"azure-access"|"agent-device", id, decision: "approve"|"deny", assertion }
   //   →  { kind, id, status, decidedBy, grantExpiresAt }
   //   `assertion` is the device's ES256 JWT as for the token exchange, but aud =
   //   APPROVAL_DECIDE_URL and request_hash = approvalRequestHash({kind, id, decision}). Only a
@@ -1049,6 +1128,20 @@ if (process.env.TEST_MODE !== "true") {
       const [sponsor] = await db.select().from(user).where(eq(user.id, dev.userId)).limit(1);
       if (!sponsor || sponsor.role !== "admin") {
         throw new ApprovalError("not_approver", 403, `${dev.name}'s sponsor isn't an administrator`);
+      }
+      if (req.kind === "agent-device") {
+        const agent = await decideAgentDevice(req.id, req.decision, sponsor.email);
+        if (!agent.updated) {
+          recordDecision(req.kind, "conflict");
+          const status = agentRequestStatus(agent.row, new Date());
+          return c.json({ error: `nothing changed: the request is ${status}`, reason: "not_pending", status }, 409);
+        }
+        agentDeviceDecisions.notify(req.id);
+        log.info(req.decision === "approve" ? "agent device approved" : "agent device denied",
+          { id: req.id, pc: agent.row.pcDevice, name: agent.row.agentName, device_id: agent.row.deviceId ?? "",
+            administrator: sponsor.email, approver: dev.name });
+        recordDecision(req.kind, req.decision);
+        return c.json({ kind: req.kind, id: req.id, status: agent.row.status, decidedBy: agent.row.decidedByEmail, grantExpiresAt: null });
       }
       const decided = req.kind === "break-glass"
         ? await decideBreakGlass(req.id, req.decision, sponsor.email)
@@ -1081,6 +1174,7 @@ if (process.env.TEST_MODE !== "true") {
 
 function recordDecision(kind: ApprovalRequest["kind"], result: string): void {
   if (kind === "break-glass") recordBreakGlass("decide", result);
+  else if (kind === "agent-device") recordDevice("agent_decide", result);
   else recordAzureAccess("decide", result);
 }
 
@@ -1285,6 +1379,60 @@ function breakGlassErrorResponse(c: Context, action: "request" | "status" | "act
   log.error("[break-glass] failed", { action, error: errorText(e) });
   recordBreakGlass(action, "internal");
   return c.json({ error: "internal error", reason: "internal" }, 500);
+}
+
+// Wakes a status request held open on an agent device request when it's decided.
+const agentDeviceDecisions = createDecisionSignal();
+
+type AgentDeviceRequestRow = typeof agentDeviceRequest.$inferSelect;
+
+async function findAgentDeviceRequest(id: string): Promise<AgentDeviceRequestRow | null> {
+  const rows = await db.select().from(agentDeviceRequest).where(eq(agentDeviceRequest.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+
+function agentDeviceErrorResponse(c: Context, action: "agent_request" | "agent_status", e: unknown) {
+  if (e instanceof AzureAccessError) {
+    log.warn("agent device request refused", { action, reason: e.reason, error: outside(e.message) });
+    recordDevice(action, e.reason);
+    return c.json({ error: e.message, reason: e.reason }, e.status);
+  }
+  log.error("agent device request failed", { action, error: errorText(e) });
+  recordDevice(action, "internal");
+  return c.json({ error: "internal error", reason: "internal" }, 500);
+}
+
+// Approving a pending agent device request: in one transaction, the request is marked
+// approved (only while still pending), any live device of that name under the PC's sponsor
+// is revoked, the agent's device row is made from the request's key, and its machine account
+// is created with no SSH grants. Denying marks it denied. `updated` says whether it was pending.
+async function decideAgentDevice(id: string, decision: "approve" | "deny", email: string): Promise<{ updated: boolean; row: AgentDeviceRequestRow }> {
+  const row = await findAgentDeviceRequest(id);
+  if (!row) throw new ApprovalError("not_found", 404, "no agent device request has that id");
+  const now = new Date();
+  if (agentRequestStatus(row, now) !== "pending") return { updated: false, row };
+  const pending = and(eq(agentDeviceRequest.id, id), eq(agentDeviceRequest.status, "pending"));
+  if (decision === "deny") {
+    const [updated] = await db.update(agentDeviceRequest).set({ status: "denied", decidedAt: now, decidedByEmail: email })
+      .where(pending).returning();
+    return updated ? { updated: true, row: updated } : { updated: false, row: (await findAgentDeviceRequest(id)) ?? row };
+  }
+  // The sponsor is the PC's, its role read now as every device exchange reads it.
+  const sponsor = await approvedUser(subjectOwner(row.machineSubject));
+  const deviceId = `dev_${randomUrlToken(16)}`;
+  const identity = machineIdentity(sponsor.id, row.agentName);
+  const updated = await db.transaction(async (tx) => {
+    const [marked] = await tx.update(agentDeviceRequest)
+      .set({ status: "approved", decidedAt: now, decidedByEmail: email, deviceId }).where(pending).returning();
+    if (!marked) return null;
+    await tx.update(device).set({ revokedAt: now })
+      .where(and(eq(device.userId, sponsor.id), eq(device.name, row.agentName), isNull(device.revokedAt)));
+    await tx.insert(device).values({ id: deviceId, userId: sponsor.id, name: row.agentName, publicKeyJwk: row.publicKeyJwk });
+    await tx.insert(user).values({ ...identity, role: "service", emailVerified: true,
+      apps: JSON.stringify({ fzt: { owner_sub: sponsor.id }, ssh: [] }) }).onConflictDoNothing();
+    return marked;
+  });
+  return updated ? { updated: true, row: updated } : { updated: false, row: (await findAgentDeviceRequest(id)) ?? row };
 }
 
 // The device token exchange with audience "home-cluster-break-glass": a JWT the home
@@ -3199,6 +3347,19 @@ async function verifyAdminBearer(token: string) {
   return verifyAdminBearerJwt(token, jwks, ADMIN_BEARER_ISSUER);
 }
 
+// An administrator signed in in the browser, and nothing else: requireAdmin below also takes an
+// admin bearer JWT (a user token, a bot token), which a CLI can mint and keep, and an agent
+// device's enrolment (SES-314) is decided only in his browser or from an approver device. This
+// is no security boundary while agents run in his Windows session: PC sign-in signs anything
+// there in to the browser as him, as anything there can sign an approver device's assertion.
+async function requireAdminBrowserSession(c: Context) {
+  if (TEST_MODE) return { status: 404 as const };
+  const result = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!result?.session) return { status: 302 as const };
+  if (((result.user as { role?: string }).role ?? "user") !== "admin") return { status: 403 as const };
+  return { ok: true as const, user: result.user as typeof result.user & { email?: string } };
+}
+
 async function requireAdmin(c: Context) {
   if (TEST_MODE) {
     if (!isTestSignedIn(c)) return { status: 302 as const, location: "/" };
@@ -4378,6 +4539,103 @@ function breakGlassPage(row: BreakGlassGrantRow | null, message: string) {
   `);
 }
 
+// ── Agent device approval page (src/agent-device.ts, SES-314) ─────────────
+// GET  /agent-device/:id   an administrator, signed in in the browser, reviews a PC's request
+// POST /agent-device/:id   form decision=approve|deny, from the same browser session
+app.get("/agent-device/:id", async (c) => {
+  const id = c.req.param("id");
+  const gate = await requireAdminBrowserSession(c);
+  if ("status" in gate) {
+    if (gate.status === 404) return c.text("Agent devices are unavailable in test mode", 404);
+    if (gate.status === 403) return c.text("forbidden", 403);
+    return c.redirect(pcSignInPath(`/agent-device/${id}`));
+  }
+  const row = AGENT_DEVICE_REQUEST_ID.test(id) ? await findAgentDeviceRequest(id) : null;
+  if (!row) return c.html(agentDevicePage(null, "", "No agent device request has that link."), 404);
+  return c.html(agentDevicePage(row, await calculateJwkThumbprint(row.publicKeyJwk as JWK), agentDeviceMessage(row)));
+});
+
+app.post("/agent-device/:id", async (c) => {
+  const gate = await requireAdminBrowserSession(c);
+  if ("status" in gate) return c.text(gate.status === 404 ? "not found" : "forbidden", gate.status === 404 ? 404 : gate.status === 302 ? 401 : 403);
+  const id = c.req.param("id");
+  const form = await c.req.formData();
+  const decision = String(form.get("decision") ?? "");
+  if (decision !== "approve" && decision !== "deny") return c.text("invalid decision", 400);
+  const row = AGENT_DEVICE_REQUEST_ID.test(id) ? await findAgentDeviceRequest(id) : null;
+  if (!row) return c.html(agentDevicePage(null, "", "No agent device request has that link."), 404);
+  const thumbprint = await calculateJwkThumbprint(row.publicKeyJwk as JWK);
+  let decided: Awaited<ReturnType<typeof decideAgentDevice>>;
+  try {
+    decided = await decideAgentDevice(id, decision, gate.user.email ?? "");
+  } catch (e) {
+    if (e instanceof DeviceError) return c.html(agentDevicePage(row, thumbprint, `Not approved: ${e.message}.`), 403);
+    throw e;
+  }
+  if (!decided.updated) {
+    recordDevice("agent_decide", "conflict");
+    return c.html(agentDevicePage(decided.row, thumbprint, `Nothing changed: ${agentDeviceMessage(decided.row)}`), 409);
+  }
+  agentDeviceDecisions.notify(id);
+  log.info(decision === "approve" ? "agent device approved" : "agent device denied",
+    { id, pc: row.pcDevice, name: row.agentName, device_id: decided.row.deviceId ?? "", key: thumbprint, administrator: gate.user.email ?? "" });
+  recordDevice("agent_decide", decision);
+  return c.html(agentDevicePage(decided.row, thumbprint, agentDeviceMessage(decided.row)));
+});
+
+function agentDeviceMessage(row: AgentDeviceRequestRow): string {
+  switch (agentRequestStatus(row, new Date())) {
+    case "pending": return `${row.pcDevice} is asking to enroll ${row.agentName}: the Claude agents' own account on ${row.pcDevice} (ROMAINE\\claude), with a key of its own. Approving replaces any earlier ${row.agentName}.`;
+    case "approved": return `Approved by ${row.decidedByEmail}: ${row.agentName} is enrolled. It signs in as itself, and its SSH certificates log in only as ${AGENT_SSH_LOGIN}, where a grant names one.`;
+    case "denied": return `Denied by ${row.decidedByEmail}.`;
+    default: return "This request expired without a decision.";
+  }
+}
+
+function agentDevicePage(row: AgentDeviceRequestRow | null, thumbprint: string, message: string) {
+  const status = row ? agentRequestStatus(row, new Date()) : null;
+  return SHELL("Agent device - auth.romaine.life", html`
+    ${topbar("online")}
+    <main class="main">
+      <div class="vk-card">
+        <div class="iris-wrap">${IRIS}</div>
+        <h1>Agent device</h1>
+        <p class="subtitle">A home PC's request</p>
+        <p class="lede">${message}</p>
+        ${row ? html`
+          <div class="admin-card">
+            <div class="admin-grid">
+              <label>PC</label>
+              <input readonly value="${row.pcDevice}" />
+              <label>Device</label>
+              <input readonly value="${row.agentName}" />
+              <label>Key</label>
+              <input readonly value="${thumbprint}" />
+              <label>Status</label>
+              <input readonly value="${status}" />
+              <label>Access</label>
+              <input readonly value="a machine token, and SSH as ${AGENT_SSH_LOGIN} where a grant names one; no Azure, break-glass, Tailscale or PC sign-in" />
+            </div>
+          </div>
+        ` : html``}
+        ${row && status === "pending" ? html`
+          <form class="signin-stack" method="POST" action="/agent-device/${row.id}">
+            <button class="signin-btn" type="submit" name="decision" value="approve">
+              <span class="signin-label">Approve ${row.agentName}</span>
+              <span class="signin-meta">enroll</span>
+            </button>
+            <button class="signin-btn" type="submit" name="decision" value="deny">
+              <span class="signin-label">Deny request</span>
+              <span class="signin-meta">cancel</span>
+            </button>
+          </form>
+        ` : html``}
+      </div>
+    </main>
+    ${footer()}
+  `);
+}
+
 app.get("/cli", async (c) => {
   const rawUserCode = c.req.query("user_code") ?? "";
   const userCode = rawUserCode.trim();
@@ -4835,6 +5093,9 @@ async function start(): Promise<void> {
     // Break-glass requests (src/break-glass.ts): likewise.
     await db.execute(sql.raw(BREAK_GLASS_SCHEMA_SQL));
     log.info("[break-glass] schema ready");
+    // Agent device requests (src/agent-device.ts): likewise.
+    await db.execute(sql.raw(AGENT_DEVICE_SCHEMA_SQL));
+    log.info("agent device schema ready");
   }
   // The PC app on its own port and nowhere else (src/pc-sign-in.ts).
   serveMainAndPc({ main: app, pc: pcServed }, { main: port, pc: pcPort }, (which, listening) => {

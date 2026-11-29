@@ -259,6 +259,12 @@ func exchangeInto(ctx context.Context, fields map[string]string, result any) err
 	if e != nil {
 		return e
 	}
+	return exchangeWith(ctx, reg, fields, result)
+}
+
+// exchangeWith signs the assertion with this account's key for the given registration, saved
+// or not yet (AdoptAgentDevice).
+func exchangeWith(ctx context.Context, reg Registration, fields map[string]string, result any) error {
 	s, e := machineKey(false)
 	if e != nil {
 		return &AuthError{Kind: "key", Detail: "the machine key is unavailable or locked"}

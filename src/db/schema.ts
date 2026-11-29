@@ -277,3 +277,19 @@ export const breakGlassGrant = pgTable("break_glass_grant", {
   lastTokenAt: timestamp("last_token_at"),
   tokenCount: integer("token_count").notNull().default(0),
 });
+
+// Agent device enrolment requests (src/agent-device.ts, SES-314). Created at startup by
+// AGENT_DEVICE_SCHEMA_SQL; every row is kept as the audit record.
+export const agentDeviceRequest = pgTable("agent_device_request", {
+  id: text("id").primaryKey(),
+  machineSubject: text("machine_subject").notNull(),
+  pcDevice: text("pc_device").notNull(),
+  agentName: text("agent_name").notNull(),
+  publicKeyJwk: jsonb("public_key_jwk").notNull(),
+  status: text("status").notNull().default("pending"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  requestExpiresAt: timestamp("request_expires_at").notNull(),
+  decidedAt: timestamp("decided_at"),
+  decidedByEmail: text("decided_by_email"),
+  deviceId: text("device_id"),
+});

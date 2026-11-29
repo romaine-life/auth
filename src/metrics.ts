@@ -214,7 +214,7 @@ const authDeviceTotal = new Counter({
   registers: [registry],
 });
 
-export function recordDevice(action: "enroll" | "token" | "revoke", result: string): void {
+export function recordDevice(action: "enroll" | "token" | "revoke" | "agent_request" | "agent_status" | "agent_decide", result: string): void {
   authDeviceTotal.labels(action, result).inc();
 }
 

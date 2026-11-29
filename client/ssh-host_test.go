@@ -3,6 +3,7 @@ package client
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -166,5 +167,96 @@ func TestPrincipalsFileKeepsTheReleaseLineWhole(t *testing.T) {
 	}
 	if err := validateHostPrincipals("nelson", PrincipalLines(file), "nelsonpc"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The agents' domain account (SES-314) is a login as Win32-OpenSSH names it, romaine\claude,
+// and its principals end in it exactly; a local login's are checked as before.
+func TestADomainLoginTakesOnlyItsOwnPrincipals(t *testing.T) {
+	const user, host = `romaine\claude`, "UPSTAIRSPC"
+	const agent = `device:owner/agent-nelsonpc@upstairspc/romaine\claude`
+	if err := validateHostPrincipals(user, []string{agent}, host); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`device:owner/agent-nelsonpc@upstairspc/claude`,
+		`device:owner/agent-nelsonpc@upstairspc/romaine\other`,
+		`device:owner/agent-nelsonpc@nelsonpc/romaine\claude`,
+		`device:owner/agent-nelsonpc@upstairspc/x\romaine\claude`,
+		`device:owner/agent-nelsonpc@upstairspc/romaine\claude` + "\nroot",
+	} {
+		if validateSSHPrincipals(user, []string{bad}, host) == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	for _, login := range []string{`romaine\`, `\claude`, `a\b\c`, `romaine/claude`, `romaine\cla ude`, `averyveryverylongdomain\claude`} {
+		if validLogin(login) {
+			t.Fatalf("%q is a login", login)
+		}
+	}
+	if validateSSHPrincipals("upstairspc", []string{agent}, host) == nil {
+		t.Fatal("a local login took the domain account's principal")
+	}
+	if err := validateSSHPrincipals("upstairspc", []string{"device:owner/nelsonpc@upstairspc/upstairspc"}, host); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sshd on Windows expands %u to romaine\claude, so the principals it reads are claude in a
+// romaine folder; the folder is listed as the login and goes with its last account's file.
+func TestADomainLoginsPrincipalsLiveWhereSshdReadsThem(t *testing.T) {
+	root := t.TempDir()
+	if got, want := principalsPathOn("windows", root, `ROMAINE\claude`), filepath.Join(root, "romaine-principals", "romaine", "claude"); got != want {
+		t.Fatalf("Windows principals at %s, want %s", got, want)
+	}
+	if got, want := principalsPathOn("linux", root, "nelson"), filepath.Join(root, "romaine-principals", "nelson"); got != want {
+		t.Fatalf("a local login's principals at %s, want %s", got, want)
+	}
+	original := "Subsystem sftp sftp-server.exe\n"
+	config, err := SSHConfig(original, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(path, data string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const user = `romaine\claude`
+	agent := `device:owner/agent-nelsonpc@upstairspc/romaine\claude` + "\n"
+	put(filepath.Join(root, "sshd_config"), config)
+	put(filepath.Join(root, "romaine-ca.pub"), "ssh-ed25519 AAAA ca\n")
+	put(principalsPath(root, "upstairspc"), "device:owner/nelsonpc@upstairspc/upstairspc\n")
+	want := &hostTrust{root: root, user: hostLogin(user), original: config, config: config, ca: []byte("ssh-ed25519 AAAA ca\n"), principals: []byte(agent)}
+	if d := want.differences(); !slices.Equal(d, []string{"principals for " + hostLogin(user)}) {
+		t.Fatalf("missing domain principals reported %v", d)
+	}
+	put(principalsPath(root, user), agent)
+	if d := want.differences(); len(d) != 0 {
+		t.Fatalf("installed domain principals reported %v", d)
+	}
+	if logins, err := installedLogins(root); err != nil || !slices.Equal(logins, []string{user, "upstairspc"}) {
+		t.Fatalf("installed logins %v, %v", logins, err)
+	}
+	var applied []string
+	apply := func(path, before, after string) error {
+		applied = append(applied, after)
+		put(path, after)
+		return nil
+	}
+	if err := removeHostTrust(root, user, apply); err != nil {
+		t.Fatal(err)
+	}
+	if logins, _ := installedLogins(root); !slices.Equal(logins, []string{"upstairspc"}) || len(applied) != 0 {
+		t.Fatalf("removing the domain login left %v and applied %d configs", logins, len(applied))
+	}
+	if _, err := os.Stat(filepath.Dir(principalsPath(root, user))); runtime.GOOS == "windows" && !os.IsNotExist(err) {
+		t.Fatalf("the domain's folder outlived its last account: %v", err)
+	}
+	if err := removeHostTrust(root, "upstairspc", apply); err != nil || !slices.Equal(applied, []string{original}) {
+		t.Fatalf("removing the last login: %v, applied %q", err, applied)
 	}
 }

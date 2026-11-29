@@ -26,7 +26,11 @@ test("the decision's hash is the sorted-key JSON Go's client signs", () => {
 test("a decision names a kind, that kind's request id, and approve or deny", () => {
   assert.deepEqual(parseApprovalRequest({ kind: "azure-access", id: "aza_Ab-_9", decision: "deny", assertion: "x" }),
     { kind: "azure-access", id: "aza_Ab-_9", decision: "deny" });
+  assert.deepEqual(parseApprovalRequest({ kind: "agent-device", id: "adr_Ab-_9", decision: "approve", assertion: "x" }),
+    { kind: "agent-device", id: "adr_Ab-_9", decision: "approve" });
   for (const body of [
+    { kind: "agent-device", id: "bg_1", decision: "approve" },
+    { kind: "break-glass", id: "adr_1", decision: "approve" },
     { kind: "azure", id: "aza_1", decision: "approve" },
     { kind: "break-glass", id: "bg_1", decision: "revoke" },
     { kind: "break-glass", id: "aza_1", decision: "approve" },

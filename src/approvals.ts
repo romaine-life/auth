@@ -1,16 +1,17 @@
 // Deciding a grant request from an approver device (AGT-74).
 //
-// A Claude session's break-glass or Azure access request is presented to Nelson in the
-// session's window, and he approves or denies it there. The window runs
+// A Claude session's break-glass or Azure access request, or a PC's request to enroll its
+// agent device (src/agent-device.ts), is presented to Nelson in the session's window, and he
+// approves or denies it there. The window runs
 // `romaine-auth approve|deny --kind K ID`, which signs a device assertion with the PC's
 // TPM key and posts it to POST /api/approvals/decide. auth accepts it only from a device on
 // APPROVER_DEVICES (src/device-helpers.ts) whose sponsor is an administrator, and records the
 // decision as that sponsor's, with the same effect as the decision forms on
-// /break-glass/<id> and /azure-access/<id>.
+// /break-glass/<id>, /azure-access/<id> and /agent-device/<id>.
 
 import { createHash } from "node:crypto";
 
-export type ApprovalKind = "break-glass" | "azure-access";
+export type ApprovalKind = "break-glass" | "azure-access" | "agent-device";
 export type ApprovalDecision = "approve" | "deny";
 
 export interface ApprovalRequest {
@@ -35,13 +36,15 @@ export class ApprovalError extends Error {
 const GRANT_ID: Record<ApprovalKind, RegExp> = {
   "break-glass": /^bg_[A-Za-z0-9_-]{1,64}$/,
   "azure-access": /^aza_[A-Za-z0-9_-]{1,64}$/,
+  // A PC's request to enroll its agent device (src/agent-device.ts, SES-314).
+  "agent-device": /^adr_[A-Za-z0-9_-]{1,64}$/,
 };
 
 /** The decision a body asks for: a kind, the grant id, and approve or deny. */
 export function parseApprovalRequest(body: Record<string, unknown>): ApprovalRequest {
   const { kind, id, decision } = body;
-  if (kind !== "break-glass" && kind !== "azure-access") {
-    throw new ApprovalError("invalid_request", 400, 'kind must be "break-glass" or "azure-access"');
+  if (kind !== "break-glass" && kind !== "azure-access" && kind !== "agent-device") {
+    throw new ApprovalError("invalid_request", 400, 'kind must be "break-glass", "azure-access" or "agent-device"');
   }
   if (decision !== "approve" && decision !== "deny") {
     throw new ApprovalError("invalid_request", 400, 'decision must be "approve" or "deny"');

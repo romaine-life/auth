@@ -542,6 +542,59 @@ is no approver until it is added. Until agents leave his Windows account (SES-29
 running in his session can sign with that key, so this is no security boundary: the decision is
 his in the window, and owner-guard refuses `approve` and `deny` from a session.
 
+A PC's request for its agent device (below) is decided the same way, kind `agent-device`.
+
+## Agent devices on approval (SES-314)
+
+The Claude agents get a Windows account of their own on each home PC, `ROMAINE\claude` in the
+home domain, and that account is a device of its own, `agent-<pc>`, with a TPM key under that
+account (ROMAINE-51's one device per PC). It is enrolled only when Nelson approves the PC's
+request, never with a bearer token: the personal enroll (`romaine-auth enroll`) refuses a name
+starting `agent-`.
+
+```sh
+romaine-auth agent-device key --out FILE                 # as ROMAINE\claude
+romaine-auth agent-device request --public-key FILE [--out FILE] [--no-wait]   # as the PC's own account
+romaine-auth agent-device wait ID [--json]
+romaine-auth agent-device registration ID [--out FILE]
+romaine-auth approve|deny --kind agent-device ID         # Nelson, in the window
+romaine-auth agent-device adopt --registration FILE      # as ROMAINE\claude
+```
+
+1. As the agents' account, `agent-device key` creates that account's own TPM key if it has none
+   and writes its public JWK. It refuses an account enrolled as anything but an agent device.
+2. As the PC's own account, `agent-device request` files it with the PC's machine token
+   (`POST /api/agent-devices/requests`, `{public_key_jwk}`), answered `{id, status, pc, name,
+   approve_url, request_expires_at}`. The device asked for is always `agent-<the PC's device>`;
+   an agent device can't file one, and a key already a live device's is refused. `--no-wait`
+   prints the AGT-74 line, kind `agent-device`, for the window to present.
+3. Nelson decides it from an approver device (`approve|deny --kind agent-device`, above) or on
+   `https://auth.romaine.life/agent-device/<id>`, which takes only a browser session, never an
+   admin bearer token, and shows the PC, the device name and the key's JWK thumbprint. An
+   undecided request lapses after an hour. Approving makes the device row from the request's
+   key under the PC's sponsor, revokes any earlier live `agent-<pc>`, and creates its machine
+   account with no SSH grants.
+4. The PC follows it on `GET /api/agent-devices/requests/<id>?wait=10`, answered `{id, status,
+   pc, name, request_expires_at, decided_by}` and, approved, `registration`: `{device_id, name,
+   token_url, machine_subject}`, which `request` and `registration` write.
+5. As the agents' account, `agent-device adopt` exchanges a machine token signed with its own
+   key for that registration and saves it (`~/.romaine-device.json`) only if auth answers for
+   that device.
+
+An agent device gets machine and `ssh` tokens only: no `azure`, `home-cluster-break-glass` or
+`tailscale` token, no PC sign-in (its key never signs a browser in as its sponsor), no Azure
+access or break-glass request, and it is never an approver. Its SSH grants, set as any
+machine's with `romaine-auth grant`, may name only the login `romaine\claude` (Win32-OpenSSH's
+name for the domain account), and no other device may be granted that login; its certificates
+carry `permit-pty` only, as every machine's do. A host trusts it with `ssh-host --user
+'romaine\claude'`, whose principals are kept at `romaine-principals\romaine\claude` because
+sshd reads `%u` as `romaine\claude`.
+
+Until agents leave Nelson's Windows session, neither decision route is a boundary against
+them, as for break-glass: anything there can sign the approver's assertion or sign the browser
+in as him. Every request and decision is a row in `agent_device_request` (created at startup),
+logged as `agent device ...` lines and counted in `auth_device_total{action="agent_*"}`.
+
 ## Rejoining the tailnet (AUT-10)
 
 `romaine-auth tailnet join` puts a home machine back on the tailnet with no browser sign-in

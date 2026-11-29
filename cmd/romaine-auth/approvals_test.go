@@ -102,3 +102,30 @@ func TestApproveAndDenyTakeAKindAndAnID(t *testing.T) {
 		t.Fatalf("a refused command reached auth: %v", asked)
 	}
 }
+
+// A PC's request for its agent device (SES-314) is decided like a grant, with no grant end.
+func TestAnAgentDeviceRequestIsDecidedInTheWindow(t *testing.T) {
+	old := decide
+	t.Cleanup(func() { decide = old })
+	var asked []string
+	decide = func(_ context.Context, kind, id, decision string) (client.Decision, error) {
+		asked = append(asked, kind+" "+id+" "+decision)
+		return client.Decision{Kind: kind, ID: id, Status: "approved", DecidedBy: "nelson@romaine.life"}, nil
+	}
+	b := capture(t)
+	if err := runDecide(context.Background(), "approve", []string{"--kind", "agent-device", "adr_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(asked, []string{"agent-device adr_1 approve"}) || strings.TrimSpace(b.String()) != "Approved agent-device adr_1 as nelson@romaine.life." {
+		t.Fatalf("asked %v, printed %q", asked, b.String())
+	}
+	b.Reset()
+	if err := runWait(context.Background(), client.KindAgentDevice, []string{"adr_1"}, func(context.Context, string) (Decided, error) {
+		return Decided{Kind: client.KindAgentDevice, ID: "adr_1", Status: "approved", DecidedBy: "nelson@romaine.life"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(b.String()) != "Agent device adr_1 approved by nelson@romaine.life." {
+		t.Fatalf("printed %q", b.String())
+	}
+}

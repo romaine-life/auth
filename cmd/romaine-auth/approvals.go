@@ -82,9 +82,13 @@ func runWait(ctx context.Context, kind string, args []string, wait func(context.
 	if *asJSON {
 		return printJSON(d)
 	}
-	what := map[string]string{client.KindBreakGlass: "Break-glass", client.KindAzureAccess: "Azure access"}[kind]
+	what := map[string]string{client.KindBreakGlass: "Break-glass", client.KindAzureAccess: "Azure access", client.KindAgentDevice: "Agent device"}[kind]
 	switch d.Status {
 	case "approved":
+		if d.GrantExpiresAt == 0 {
+			fmt.Fprintf(out, "%s %s approved by %s.\n", what, d.ID, d.DecidedBy)
+			break
+		}
 		fmt.Fprintf(out, "%s %s approved by %s until %s.\n", what, d.ID, d.DecidedBy, client.FormatUnix(d.GrantExpiresAt))
 	case "denied", "revoked":
 		fmt.Fprintf(out, "%s %s %s by %s.\n", what, d.ID, d.Status, d.DecidedBy)
@@ -121,7 +125,7 @@ var decide = client.Decide
 // runDecide is `approve|deny --kind K ID`: the decision, signed with this PC's device key.
 func runDecide(ctx context.Context, decision string, args []string) error {
 	flags := flag.NewFlagSet(decision, flag.ContinueOnError)
-	kind := flags.String("kind", "", "break-glass or azure-access (required)")
+	kind := flags.String("kind", "", "break-glass, azure-access or agent-device (required)")
 	id, rest := splitID(args)
 	if err := flags.Parse(rest); err != nil {
 		return err
@@ -131,8 +135,8 @@ func runDecide(ctx context.Context, decision string, args []string) error {
 	} else if flags.NArg() != 0 {
 		id = ""
 	}
-	if id == "" || (*kind != client.KindBreakGlass && *kind != client.KindAzureAccess) {
-		return fmt.Errorf("%s --kind break-glass|azure-access ID", decision)
+	if id == "" || (*kind != client.KindBreakGlass && *kind != client.KindAzureAccess && *kind != client.KindAgentDevice) {
+		return fmt.Errorf("%s --kind break-glass|azure-access|agent-device ID", decision)
 	}
 	d, err := decide(ctx, *kind, id, decision)
 	if err != nil {
@@ -140,6 +144,10 @@ func runDecide(ctx context.Context, decision string, args []string) error {
 	}
 	switch d.Status {
 	case "approved":
+		if d.GrantExpiresAt == 0 {
+			fmt.Fprintf(out, "Approved %s %s as %s.\n", d.Kind, d.ID, d.DecidedBy)
+			break
+		}
 		fmt.Fprintf(out, "Approved %s %s as %s, until %s.\n", d.Kind, d.ID, d.DecidedBy, client.FormatUnix(d.GrantExpiresAt))
 	case "denied":
 		fmt.Fprintf(out, "Denied %s %s as %s.\n", d.Kind, d.ID, d.DecidedBy)

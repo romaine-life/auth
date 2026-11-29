@@ -1,6 +1,6 @@
 package client
 
-// Deciding a break-glass or Azure access request from this PC (AGT-74): the session's window
+// Deciding a break-glass, Azure access or agent device request from this PC (AGT-74): the session's window
 // runs `romaine-auth approve|deny --kind K ID`, which signs the decision with the machine's
 // device key (the TPM on Windows) and posts it to auth. auth takes it only from a device on its
 // approver list whose sponsor is an administrator, and records it as the sponsor's decision.
@@ -18,6 +18,8 @@ const DecideURL = BaseURL + "/api/approvals/decide"
 const (
 	KindBreakGlass  = "break-glass"
 	KindAzureAccess = "azure-access"
+	// KindAgentDevice is a PC's request to enroll its agent device (agent-device.go, SES-314).
+	KindAgentDevice = "agent-device"
 )
 
 // Decision is auth's answer to a decision. GrantExpiresAt is Unix seconds, 0 when denied.
@@ -29,12 +31,12 @@ type Decision struct {
 	GrantExpiresAt int64  `json:"grantExpiresAt"`
 }
 
-// Decide approves or denies the pending request id of kind ("break-glass" or
-// "azure-access"); decision is "approve" or "deny".
+// Decide approves or denies the pending request id of kind ("break-glass", "azure-access" or
+// "agent-device"); decision is "approve" or "deny".
 func Decide(ctx context.Context, kind, id, decision string) (Decision, error) {
 	var out Decision
-	if kind != KindBreakGlass && kind != KindAzureAccess {
-		return out, fmt.Errorf("kind must be %s or %s", KindBreakGlass, KindAzureAccess)
+	if kind != KindBreakGlass && kind != KindAzureAccess && kind != KindAgentDevice {
+		return out, fmt.Errorf("kind must be %s, %s or %s", KindBreakGlass, KindAzureAccess, KindAgentDevice)
 	}
 	if decision != "approve" && decision != "deny" {
 		return out, errors.New("decision must be approve or deny")

@@ -195,6 +195,19 @@ test("a live device's certificate gets a code for its sponsor, readable by auth 
   assert.equal(h.codes.take(body.code)?.deviceName, "nelsonpc");
 });
 
+test("an agent device's key never signs a browser in as its sponsor (SES-314)", async () => {
+  const key = p256();
+  const h = pcHost({
+    devices: [{ id: "dev_a", userId: "u_1", name: "agent-nelsonpc", publicKeyJwk: jwkOf(key.publicKey) }],
+    roles: { u_1: "admin" },
+  });
+  const res = await h.app.fetch(codeRequest({ "x-forwarded-client-cert": xfcc(selfSignedPem(key)) }));
+  assert.equal(res.status, 401);
+  assert.equal(((await res.json()) as { reason: string }).reason, "device_not_registered");
+  assert.deepEqual(h.touched, []);
+  assert.equal(h.codes.size(), 0);
+});
+
 test("no certificate, or a key no live device has, is 401", async () => {
   const h = pcHost({ devices: [{ id: "dev_1", userId: "u_1", name: "nelsonpc", publicKeyJwk: jwkOf(p256().publicKey) }], roles: { u_1: "admin" } });
   const none = await h.app.fetch(codeRequest({}));
