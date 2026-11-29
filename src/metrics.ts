@@ -178,6 +178,33 @@ export function recordSshCertExchange(result: SshCertExchangeResultLabel): void 
   authSshCertExchangeTotal.labels(result).inc();
 }
 
+// A release job's SSH certificate (/api/auth/exchange/ssh-cert/forgejo, AHT-231), by
+// outcome. Its own series: `denied_claims` rising means a job's token names something the
+// claim rules don't allow, and the refusal's log line shows what. Which repository and run
+// is in that line and the `forgejo ssh certificate issued` line, never a label.
+export const authSshCertForgejoExchangeTotal = new Counter({
+  name: "auth_ssh_cert_forgejo_exchange_total",
+  help: "Calls to /api/auth/exchange/ssh-cert/forgejo, labeled by outcome.",
+  labelNames: ["result"] as const,
+  registers: [registry],
+});
+
+export type ForgejoSshCertResultLabel =
+  | "success"
+  | "denied_token"
+  | "denied_claims"
+  | "denied_public_key"
+  | "denied_purpose"
+  | "error_issuer_unreachable"
+  | "error_rules"
+  | "error_ca_unconfigured"
+  | "error_sign"
+  | "error_internal";
+
+export function recordForgejoSshCert(result: ForgejoSshCertResultLabel): void {
+  authSshCertForgejoExchangeTotal.labels(result).inc();
+}
+
 // Home device sign-in (/api/auth/device/*, src/device-helpers.ts): one count per enroll
 // and per token exchange, by outcome, so a device that keeps failing shows up.
 const authDeviceTotal = new Counter({

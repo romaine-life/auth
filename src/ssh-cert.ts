@@ -45,7 +45,8 @@ export const SSH_CERT_SKEW_SECONDS = 30;
 /** The only certificate extensions auth will stamp. permit-pty matches
  *  glimmung's retired signer; every forwarding/X11/user-rc extension is
  *  intentionally excluded. Critical options are never honored from a
- *  caller — the map is always empty. */
+ *  caller: the only one auth stamps is a force-command the server itself
+ *  fixes (src/forgejo-actions-auth.ts). */
 export const SSH_CERT_ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set(["permit-pty"]);
 
 const CERT_KEY_TYPE = "ssh-ed25519-cert-v01@openssh.com";
@@ -87,6 +88,15 @@ function packExtensions(names: string[]): Buffer {
     parts.push(sshString(Buffer.alloc(0)));
   }
   return Buffer.concat(parts);
+}
+
+/** Critical-options block holding at most `force-command`. Unlike a flag
+ *  extension, its data is itself an SSH string wrapped in the data string
+ *  (PROTOCOL.certkeys). sshd runs this command whatever the client asks
+ *  for, and refuses the cert if it does not know the option. */
+function packCriticalOptions(forceCommand: string | undefined): Buffer {
+  if (forceCommand === undefined) return Buffer.alloc(0);
+  return Buffer.concat([sshString("force-command"), sshString(sshString(forceCommand))]);
 }
 
 // ── ed25519 key helpers ────────────────────────────────────────────────
@@ -158,6 +168,7 @@ export class SshCertSigner {
       keyId,
       principals,
       extensions,
+      forceCommand,
       validAfter,
       validBefore,
       nonce = crypto.randomBytes(32),
@@ -166,6 +177,9 @@ export class SshCertSigner {
 
     if (!keyId.trim()) throw new Error("key id required");
     if (principals.length === 0) throw new Error("at least one principal required");
+    if (forceCommand !== undefined && (!forceCommand.trim() || /[\0\r\n]/.test(forceCommand))) {
+      throw new Error("force command must be one non-empty line");
+    }
 
     const caPubBlob = ed25519PublicKeyBlob(rawEd25519PublicKey(this.caPublic));
 
@@ -182,7 +196,7 @@ export class SshCertSigner {
       sshString(packNameList(principals)),
       u64(validAfter),
       u64(validBefore),
-      sshString(Buffer.alloc(0)), // critical options: none, ever
+      sshString(packCriticalOptions(forceCommand)), // none, or the server's force-command
       sshString(packExtensions(extensions)),
       sshString(Buffer.alloc(0)), // reserved
       sshString(caPubBlob), // signature key
@@ -206,6 +220,10 @@ export interface SignUserCertParams {
   keyId: string;
   principals: string[];
   extensions: string[];
+  /** The `force-command` critical option: the one command a login with
+   *  this cert runs. Never taken from a caller; omitted means no critical
+   *  options. */
+  forceCommand?: string;
   validAfter: number;
   validBefore: number;
   /** Test-only override; production uses a random 32-byte nonce. */

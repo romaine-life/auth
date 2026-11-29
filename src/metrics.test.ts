@@ -11,6 +11,7 @@ import {
   recordAdminServiceTokenMint,
   recordAdminTestSlotModelApproval,
   recordExchange,
+  recordForgejoSshCert,
   registry,
 } from "./metrics.js";
 
@@ -130,4 +131,13 @@ test("authAdminTestSlotModelApprovalsTotal increments on every approved grant", 
     authAdminTestSlotModelApprovalsTotal,
     authAdminServiceTokensMintedTotal,
   );
+});
+
+test("a release job's certificate exchange counts by outcome under its own name", async () => {
+  recordForgejoSshCert("success");
+  recordForgejoSshCert("denied_claims");
+  const text = await registry.metrics();
+  assert.match(text, /^# TYPE auth_ssh_cert_forgejo_exchange_total counter$/m);
+  assert.match(text, /^auth_ssh_cert_forgejo_exchange_total\{result="success"\} 1$/m);
+  assert.match(text, /^auth_ssh_cert_forgejo_exchange_total\{result="denied_claims"\} 1$/m);
 });

@@ -227,6 +227,36 @@ k8sOidc:
   # comes back online (and add a matching route in src/service-consumers.ts).
   serviceConsumerNamespaces: []
 
+# A release job's SSH certificate (/api/auth/exchange/ssh-cert/forgejo,
+# src/forgejo-actions-auth.ts, AHT-231). A Forgejo Actions job presents its own job token
+# and gets a ten-minute certificate that runs one command on a home PC or the NAS. Nothing
+# here is a secret: the issuer's keys are public, and the certificate is signed with the SSH
+# CA key above.
+forgejoActions:
+  # Whose job tokens are accepted, and the audience a job must ask Forgejo for.
+  issuer: "https://forgejo.romaine.life/api/actions"
+  sshCertAudience: "https://auth.romaine.life/ssh-cert"
+  # Which jobs get a certificate. A job is let in when one rule accepts all of its token's
+  # claims; with no rule that does, it is refused, and an empty list refuses every job.
+  # Each rule is one JSON object on its own line (src/forgejo-actions-auth.test.ts reads
+  # them from here): `repository` is a pattern for the whole owner/name, `refs`, `events`
+  # and `workflows` are exact values, and an optional `workflowRefs` lists patterns for the
+  # whole workflow_ref claim. A pull request event is refused even if a rule lists it.
+  #
+  # The rules: a release (the release suite's workflow, which a repository's token names
+  # release/ci.yml) on a default branch of one of our repositories, and
+  # pipeline-templates' own delivery workflow when it is dispatched there.
+  #
+  # NOT YET CONFIRMED: the release suite reaches the PCs through pipeline-templates'
+  # deliver.yml as a called workflow, and which workflow a called workflow's token names
+  # in `workflow` and `workflow_ref` has not been read from a real token. If it names
+  # deliver.yml, the first rule refuses it: the refusal's log line
+  # (`forgejo ssh certificate refused`) carries repository, ref, workflow, workflow_ref
+  # and event_name as the token had them, and the rule is corrected from that line.
+  sshCertRules:
+    - {"repository": "^(nelsong6|romaine-life)/[A-Za-z0-9._-]+$", "refs": ["refs/heads/main", "refs/heads/master"], "events": ["push", "workflow_dispatch"], "workflows": ["release/ci.yml"]}
+    - {"repository": "romaine-life/pipeline-templates", "refs": ["refs/heads/main"], "events": ["workflow_dispatch"], "workflows": ["deliver.yml"]}
+
 # Azure access on approval (src/azure-access.ts, AUT-9): the azure-access user-assigned
 # managed identity a machine signs in as while it holds an approved grant. Both are
 # romaine-life/infra-bootstrap tofu outputs: azure_access_client_id, azure_access_tenant_id.

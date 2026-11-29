@@ -119,6 +119,91 @@ func validateSSHPrincipals(user string, principals []string, hostname string, na
 	return nil
 }
 
+// A release job's certificate (AHT-231) carries releasePrincipal and the force-command
+// releaseCommand, both fixed by auth (src/forgejo-actions-auth.ts). A host lists that
+// principal only on a line that forces the same command and restricts everything else:
+// sshd refuses a login whose certificate and line disagree, so the line must be this one.
+const releasePrefix = "forgejo-release:"
+const releasePrincipal = releasePrefix + "at-update"
+const releaseCommand = `"C:\Program Files\at-home\at-update\current\at-update.exe" --task-run`
+
+// ReleasePrincipalLine is the principals line that lets a release job's certificate run
+// at-update, and nothing else, as the login whose principals file holds it.
+func ReleasePrincipalLine() string {
+	return `command="` + strings.ReplaceAll(releaseCommand, `"`, `\"`) + `",restrict ` + releasePrincipal
+}
+
+// PrincipalLines reads a principals file: machine principals, one per line or separated
+// by spaces, and the release line, which has spaces of its own and is kept whole.
+func PrincipalLines(data string) []string {
+	var lines []string
+	for _, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, releasePrefix) {
+			lines = append(lines, line)
+		} else {
+			lines = append(lines, strings.Fields(line)...)
+		}
+	}
+	return lines
+}
+
+// principalLineParts splits a principals line into its options and its principal the way
+// sshd does: options end at the first space outside quotes, commas outside quotes
+// separate them, and inside quotes \" is a quote.
+func principalLineParts(line string) (options []string, principal string) {
+	quoted := false
+	start := 0
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '\\' && quoted && i+1 < len(line) && line[i+1] == '"':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case c == ',' && !quoted:
+			options = append(options, line[start:i])
+			start = i + 1
+		case (c == ' ' || c == '\t') && !quoted:
+			return append(options, line[start:i]), strings.TrimSpace(line[i:])
+		}
+	}
+	return nil, line
+}
+
+// validateReleaseLine accepts only the release principal with its forced command and
+// restrict, in either order: bare, it would let a release job's certificate open a shell.
+func validateReleaseLine(line string) error {
+	options, principal := principalLineParts(line)
+	if principal != releasePrincipal {
+		return errors.New("unknown release principal")
+	}
+	command := `command="` + strings.ReplaceAll(releaseCommand, `"`, `\"`) + `"`
+	if len(options) != 2 || !((options[0] == command && options[1] == "restrict") || (options[0] == "restrict" && options[1] == command)) {
+		return errors.New("the release principal is installed only as: " + ReleasePrincipalLine())
+	}
+	return nil
+}
+
+// validateHostPrincipals checks a host's principals file: its machine principals as
+// validateSSHPrincipals does, and at most one release line.
+func validateHostPrincipals(user string, lines []string, hostname string, names ...string) error {
+	var machines []string
+	release := 0
+	for _, line := range lines {
+		if !strings.Contains(line, releasePrefix) {
+			machines = append(machines, line)
+			continue
+		}
+		if err := validateReleaseLine(line); err != nil {
+			return err
+		}
+		if release++; release > 1 {
+			return errors.New("the release principal is listed twice")
+		}
+	}
+	return validateSSHPrincipals(user, machines, hostname, names...)
+}
+
 func fetchSSHCA(ctx context.Context) (ssh.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/api/ssh/ca", nil)
 	if err != nil {
@@ -175,7 +260,7 @@ func wantedHostTrust(ctx context.Context, user string, principals []string, name
 	if err != nil {
 		return nil, err
 	}
-	if err := validateSSHPrincipals(user, principals, hostname, names...); err != nil {
+	if err := validateHostPrincipals(user, principals, hostname, names...); err != nil {
 		return nil, err
 	}
 	t := &hostTrust{user: hostLogin(user), principals: []byte(strings.Join(principals, "\n") + "\n")}
@@ -223,7 +308,8 @@ func SSHHostTrustDifferences(ctx context.Context, user string, principals []stri
 }
 
 // InstallSSHHostTrust requires host administrator privileges. Only explicit
-// target-qualified machine principals are installed for the given OS login.
+// target-qualified machine principals, and the release line (ReleasePrincipalLine),
+// are installed for the given OS login.
 func InstallSSHHostTrust(ctx context.Context, user string, principals []string, names ...string) error {
 	t, err := wantedHostTrust(ctx, user, principals, names...)
 	if err != nil {

@@ -88,6 +88,7 @@ import {
   getSshCertSigner,
 } from "./ssh-cert-exchange.js";
 import { parseUserEd25519PublicKey, SSH_CERT_SKEW_SECONDS } from "./ssh-cert.js";
+import { exchangeForgejoSshCert, ForgejoSshCertError } from "./forgejo-actions-auth.js";
 import { machineIdentity, machineTokenInput, machineRequestHash, machineSshPrincipal } from "./machine-helpers.js";
 import { mintAuthJwt, mintFederationJwt } from "./mint-jwt.js";
 import {
@@ -112,6 +113,7 @@ import {
   recordExchange,
   recordFederationExchange,
   recordSshCertExchange,
+  recordForgejoSshCert,
   recordDevice,
   recordAzureAccess,
   recordBreakGlass,
@@ -525,6 +527,68 @@ if (process.env.TEST_MODE !== "true") {
       }
       log.error("ssh certificate exchange failed", { error: errorText(e) });
       recordSshCertExchange("error_internal");
+      return c.json({ error: "internal error", reason: "error_internal" }, 500);
+    }
+  });
+
+  // ── SSH certificate for a release job (AHT-231) ──────────────────────────
+  // A Forgejo Actions job presents its own job token (OIDC) and a key it just made, and
+  // gets a ten-minute certificate that can run one command. Body: { public_key, purpose };
+  // the principal, the command, the lifetime and the key id are fixed here
+  // (src/forgejo-actions-auth.ts), and a job no claim rule accepts is refused.
+  app.post("/api/auth/exchange/ssh-cert/forgejo", async (c) => {
+    const header = c.req.header("Authorization");
+    if (!header || !header.startsWith("Bearer ")) {
+      recordForgejoSshCert("denied_token");
+      return c.json({ error: "missing bearer token", reason: "denied_token" }, 401);
+    }
+    let body: { public_key?: unknown; purpose?: unknown };
+    try {
+      body = (await c.req.json()) as typeof body;
+      if (typeof body !== "object" || body === null) throw new Error("not an object");
+    } catch {
+      recordForgejoSshCert("denied_public_key");
+      return c.json({ error: "request body must be a JSON object", reason: "denied_public_key" }, 400);
+    }
+    // The claims are a job's own text, signed by Forgejo: masked like any outside text.
+    const claimFields = (claims: Record<string, string | undefined>) =>
+      Object.fromEntries(Object.entries(claims).map(([name, value]) => [name, value === undefined ? undefined : outside(value)]));
+    try {
+      const result = await exchangeForgejoSshCert({
+        token: header.slice("Bearer ".length).trim(),
+        publicKey: body.public_key,
+        purpose: body.purpose,
+      });
+      recordForgejoSshCert("success");
+      log.info("forgejo ssh certificate issued", {
+        purpose: result.purpose,
+        key_id: result.keyId,
+        principal: result.principal,
+        valid_before: result.validBefore,
+        ...claimFields({ ...result.claims }),
+      });
+      return c.json({
+        certificate: result.certificate,
+        valid_before: result.validBefore,
+        key_id: result.keyId,
+        principals: [result.principal],
+        force_command: result.forceCommand,
+      });
+    } catch (e) {
+      if (e instanceof ForgejoSshCertError) {
+        recordForgejoSshCert(e.reason);
+        // A refusal's line carries the claims the rules read and never the token, so the
+        // first real attempt shows what a job's token actually names.
+        log.log(e.status >= 500 ? "error" : "warn", "forgejo ssh certificate refused", {
+          reason: e.reason,
+          status: e.status,
+          error: outside(e.message),
+          ...claimFields({ ...e.claims }),
+        });
+        return c.json({ error: e.message, reason: e.reason }, e.status as Parameters<typeof c.json>[1]);
+      }
+      log.error("forgejo ssh certificate exchange failed", { error: errorText(e) });
+      recordForgejoSshCert("error_internal");
       return c.json({ error: "internal error", reason: "error_internal" }, 500);
     }
   });

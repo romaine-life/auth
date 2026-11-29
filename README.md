@@ -94,7 +94,9 @@ Re-enrollment changes the key registration while keeping the machine account sta
 `grant MACHINE-SUBJECT APPS-JSON-FILE` needs a recent personal administrator sign-in.
 An administrator installs host trust with `ssh-host --user USER --principals FILE`;
 the principals are target-qualified machine identities, one per line, as returned
-by the SSH exchange. The command checks the SSH configuration before replacing it,
+by the SSH exchange. A home PC's file may also hold the one line that lets a release job's
+certificate run at-update ([A release job's certificate](#a-release-jobs-certificate-aht-231)),
+accepted only with its forced command and `restrict`. The command checks the SSH configuration before replacing it,
 keeps the prior configuration, and reloads the host's SSH listener.
 `ssh-host --user USER --principals FILE --check` changes nothing: it prints `current`
 when the installed CA key, principals and SSH configuration match, otherwise one line
@@ -263,6 +265,50 @@ identity (subject, key id, principals, expiry) is in a structured
 `ssh certificate issued` log line, not a metric label (cardinality
 discipline). A sustained `error_ca_unconfigured` means issuance is down even
 while sign-in and the JWT exchanges are healthy.
+
+### A release job's certificate (AHT-231)
+
+A release reaches the home PCs with no stored key. The delivery job makes an ed25519 key
+for one connection, asks Forgejo for its own job token (OIDC, audience
+`https://auth.romaine.life/ssh-cert`) and sends both to
+`POST /api/auth/exchange/ssh-cert/forgejo` with the token as the bearer and the body
+`{"public_key": "ssh-ed25519 ...", "purpose": "..."}`. The answer is
+`{certificate, valid_before, key_id, principals, force_command}`. The caller chooses
+nothing else; `src/forgejo-actions-auth.ts` fixes the rest:
+
+| `purpose` | Principal | The only command the certificate runs (its `force-command`) |
+|---|---|---|
+| `at-update-release` | `forgejo-release:at-update` | `"C:\Program Files\at-home\at-update\current\at-update.exe" --task-run` |
+| `treadmill-wake` | `forgejo-release:nas-wake` | `sudo /usr/syno/sbin/synonet --wake E8:FF:1E:D8:9B:FB eth0` |
+
+Every certificate lasts 600 seconds, has the key id `forgejo:<repository>:<run_id>` (what
+a host's sshd log shows for the login) and carries no extensions: no terminal, no
+forwarding. A host lists the principal on a line that forces the same command; sshd
+refuses a login whose certificate and line name different commands, so the two change
+together. `romaine-auth ssh-host` installs `forgejo-release:at-update` only as that line
+(`client.ReleasePrincipalLine`), with `command="..."` and `restrict`, and refuses it bare.
+
+The token is verified like the k8s exchanges' (RS256, the issuer's published keys, issuer
+`https://forgejo.romaine.life/api/actions`, the audience above, unexpired), and then one
+row of the claim rules must accept it. The rules are `forgejoActions.sshCertRules` in
+`k8s/values.yaml`: a row names a `repository` pattern and the exact `ref`, `event_name`
+and `workflow` values it accepts, and optionally `workflow_ref` patterns. As shipped: the
+release workflow (`release/ci.yml`) of any `nelsong6/*` or `romaine-life/*` repository on
+`refs/heads/main` or `refs/heads/master`, started by `push` or `workflow_dispatch`, and
+pipeline-templates' `deliver.yml` when dispatched on its `main`. A job no row accepts is
+refused, an empty or unreadable table refuses every job, and a pull request event is
+refused whatever the table says.
+
+Not yet confirmed from a real token: which workflow a called workflow's token names in
+`workflow` and `workflow_ref` (the release suite reaches the PCs through
+pipeline-templates' `deliver.yml` as a called workflow). Every refusal writes one
+`forgejo ssh certificate refused` log line with `reason`, and for a verified token its
+`repository`, `ref`, `workflow`, `workflow_ref`, `event_name` and `run_id`, never the
+token, so the first delivery either gets its certificate or shows the values the rule
+needs. `auth_ssh_cert_forgejo_exchange_total{result}` counts the outcomes
+(`denied_claims` is a job the rules refused; `error_issuer_unreachable` is auth failing
+to read Forgejo's keys); an issued certificate's run is in the
+`forgejo ssh certificate issued` line.
 
 ## Admin bot tokens (break-glass CLI auth)
 

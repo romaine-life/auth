@@ -86,7 +86,7 @@ func run(args []string) error {
 			return err
 		}
 		if *check {
-			differences, err := client.SSHHostTrustDifferences(ctx, *user, strings.Fields(string(data)), names...)
+			differences, err := client.SSHHostTrustDifferences(ctx, *user, client.PrincipalLines(string(data)), names...)
 			if err != nil {
 				return err
 			}
@@ -99,7 +99,7 @@ func run(args []string) error {
 		if *userScope {
 			return client.InstallSSHUserTrust(ctx, *user, strings.Fields(string(data)))
 		}
-		return client.InstallSSHHostTrust(ctx, *user, strings.Fields(string(data)), names...)
+		return client.InstallSSHHostTrust(ctx, *user, client.PrincipalLines(string(data)), names...)
 	case "grant":
 		if len(args) != 3 {
 			return errors.New("grant MACHINE-SUBJECT APPS-JSON-FILE")

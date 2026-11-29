@@ -97,3 +97,74 @@ func TestRemovingTheLastLoginRemovesAllMachineTrust(t *testing.T) {
 		t.Fatalf("removing trust that is already gone: %v, %d applies", err, len(applied))
 	}
 }
+
+// A release job's certificate (AHT-231) may only run at-update: its principal is installed
+// with the forced command and restrict, never bare.
+func TestReleasePrincipalIsInstalledOnlyWithItsCommandAndRestrict(t *testing.T) {
+	const user, host = "nelson", "NELSONPC"
+	const machine = "device:owner/upstairspc@nelsonpc/nelson"
+	const line = `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run",restrict forgejo-release:at-update`
+	if got := ReleasePrincipalLine(); got != line {
+		t.Fatalf("release line is %q, want %q", got, line)
+	}
+	options, principal := principalLineParts(line)
+	if principal != "forgejo-release:at-update" || !slices.Equal(options, []string{`command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run"`, "restrict"}) {
+		t.Fatalf("release line read as %q %q", options, principal)
+	}
+	reordered := `restrict,command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run" forgejo-release:at-update`
+	for _, accepted := range [][]string{{machine}, {machine, line}, {line, machine}, {machine, reordered}} {
+		if err := validateHostPrincipals(user, accepted, host); err != nil {
+			t.Fatalf("refused %q: %v", accepted, err)
+		}
+	}
+	refused := map[string]string{
+		"bare":                    "forgejo-release:at-update",
+		"restrict alone":          "restrict forgejo-release:at-update",
+		"command alone":           `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run" forgejo-release:at-update`,
+		"another command":         `command="cmd.exe",restrict forgejo-release:at-update`,
+		"a longer command":        `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run & cmd.exe",restrict forgejo-release:at-update`,
+		"an unquoted command":     `command=cmd.exe,restrict forgejo-release:at-update`,
+		"a pty added back":        `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run",restrict,pty forgejo-release:at-update`,
+		"forwarding added back":   `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run",restrict,port-forwarding forgejo-release:at-update`,
+		"the NAS wake principal":  `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run",restrict forgejo-release:nas-wake`,
+		"an unknown principal":    `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run",restrict forgejo-release:shell`,
+		"a second principal":      line + " root",
+		"a principal in the tail": line + ",root",
+		"an unclosed quote":       `command="\"C:\Program Files\at-home\at-update\current\at-update.exe\" --task-run,restrict forgejo-release:at-update`,
+	}
+	for name, bad := range refused {
+		if validateHostPrincipals(user, []string{machine, bad}, host) == nil {
+			t.Fatalf("accepted %s: %q", name, bad)
+		}
+	}
+	if validateHostPrincipals(user, []string{machine, line, reordered}, host) == nil {
+		t.Fatal("accepted the release principal twice")
+	}
+	if validateHostPrincipals(user, []string{line}, host) == nil {
+		t.Fatal("accepted a login with no machine principal")
+	}
+	// Machine principals are checked as before, with or without the release line.
+	for _, bad := range []string{"device:owner/upstairspc@otherpc/nelson", "device:owner/upstairspc@nelsonpc/root", "root"} {
+		if validateHostPrincipals(user, []string{bad, line}, host) == nil || validateSSHPrincipals(user, []string{bad}, host) == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	// An account's own authorized_keys (--user-scope) never takes the release principal.
+	if validateSSHPrincipals(user, []string{machine, line}, host) == nil {
+		t.Fatal("account trust accepted the release line")
+	}
+}
+
+func TestPrincipalsFileKeepsTheReleaseLineWhole(t *testing.T) {
+	const a, b = "device:owner/upstairspc@nelsonpc/nelson", "device:owner/treadmill@nelsonpc/nelson"
+	file := a + " " + b + "\r\n\r\n  " + ReleasePrincipalLine() + "\r\n"
+	if got := PrincipalLines(file); !slices.Equal(got, []string{a, b, ReleasePrincipalLine()}) {
+		t.Fatalf("principals file read as %q", got)
+	}
+	if got := PrincipalLines(a + "\n" + b + "\n"); !slices.Equal(got, []string{a, b}) {
+		t.Fatalf("machine principals read as %q", got)
+	}
+	if err := validateHostPrincipals("nelson", PrincipalLines(file), "nelsonpc"); err != nil {
+		t.Fatal(err)
+	}
+}
