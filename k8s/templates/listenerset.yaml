@@ -1,7 +1,5 @@
-# auth.romaine.life's HTTPS listener as a standard ListenerSet, beside the XListenerSet
-# that serves it today (AUT-13). Envoy Gateway v1.7.2 reads only XListenerSet and v1.8+
-# only ListenerSet, so the two carry the same listener until the gateway's upgrade, after
-# which the XListenerSet is removed.
+# auth.romaine.life's HTTPS listener, attached cross-namespace to the shared `main`
+# Gateway (standard Gateway API ListenerSet, gateway.networking.k8s.io/v1).
 apiVersion: gateway.networking.k8s.io/v1
 kind: ListenerSet
 metadata:

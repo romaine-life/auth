@@ -15,7 +15,7 @@ the signed-out, signed-in, and admin views in isolation.
 
 ## Prerequisites
 
-The prod chart adds a wildcard cert (`auth-wildcard-tls`) and XListenerSet
+The prod chart adds a wildcard cert (`auth-wildcard-tls`) and ListenerSet
 (`auth-wildcard`) covering `auth.dev.romaine.life` and
 `*.auth.dev.romaine.life`. The cert uses `letsencrypt-prod-dns01` because
 HTTP-01 cannot issue wildcards; ensure that ClusterIssuer exists before

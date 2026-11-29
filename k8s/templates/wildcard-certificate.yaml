@@ -2,7 +2,7 @@
 # Wildcard cert covering auth.dev.romaine.life and every per-install
 # hostname under *.auth.dev.romaine.life. Issued via DNS-01 (HTTP-01
 # cannot do wildcards). The resulting Secret backs the wildcard
-# XListenerSet in this same namespace; per-install helm releases from
+# ListenerSet in this same namespace; per-install helm releases from
 # k8s/issue/ attach their HTTPRoute to that listener instead of
 # provisioning their own cert and listener.
 #

@@ -1,7 +1,5 @@
-# Dual parentRef: XListenerSet for HTTPS serving, Gateway main for HTTP (and
-# so ExternalDNS creates the A record — external-dns#5694 tracks native
-# XListenerSet source support). The ListenerSet parentRef carries HTTPS once
-# Envoy Gateway is upgraded past v1.7, which reads only XListenerSet (AUT-13).
+# Dual parentRef: ListenerSet for HTTPS serving, Gateway main for HTTP (and
+# so ExternalDNS creates the A record: it doesn't follow ListenerSet parents).
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -15,9 +13,6 @@ spec:
       kind: Gateway
       name: main
       namespace: envoy-gateway-system
-    - group: gateway.networking.x-k8s.io
-      kind: XListenerSet
-      name: auth
     - group: gateway.networking.k8s.io
       kind: ListenerSet
       name: auth

@@ -1,7 +1,7 @@
 # Per-slot helm release values. Glimmung's native test-slot reconciler
 # (and the per-PR validation workflow) overrides `image.tag`, `hostname`,
 # and `prNumber` on each install via --set; everything else is shared
-# with prod via the wildcard XListenerSet in the `auth` namespace.
+# with prod via the wildcard ListenerSet in the `auth` namespace.
 #
 # Test-slot installs run the auth app in TEST_MODE: handlers render
 # fixture data, no DB or OAuth backend is touched, and sign-in/sign-out
@@ -16,7 +16,7 @@ image:
 
 # Public hostname for the validation env. Set per-install to
 # `auth-slot-<i>.auth.dev.romaine.life` by the caller. The HTTPRoute
-# attaches to the wildcard XListenerSet provisioned by the prod chart
+# attaches to the wildcard ListenerSet provisioned by the prod chart
 # (k8s/templates/wildcard-listenerset.yaml).
 hostname: ""
 
@@ -28,7 +28,7 @@ serviceAccount: auth
 # `.romaine.life` cookies, and so slots share SSO amongst themselves.
 cookieDomain: auth.dev.romaine.life
 
-# The wildcard XListenerSet that per-install HTTPRoutes attach to.
+# The wildcard ListenerSet that per-install HTTPRoutes attach to.
 attachListenerSet: auth-wildcard
 attachListenerSetNamespace: auth
 
