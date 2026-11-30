@@ -243,3 +243,16 @@ const authBreakGlassTotal = new Counter({
 export function recordBreakGlass(action: "request" | "status" | "active" | "decide" | "token", result: string): void {
   authBreakGlassTotal.labels(action, result).inc();
 }
+
+// Continuing after landing (src/continue.ts, AGT-83): requests filed, status reads and
+// decisions made, by outcome. There is no token to count: an approval grants nothing.
+const authContinueTotal = new Counter({
+  name: "auth_continue_total",
+  help: "Requests to continue after landing: filed, read and decided, labeled by action and outcome.",
+  labelNames: ["action", "result"] as const,
+  registers: [registry],
+});
+
+export function recordContinue(action: "request" | "status" | "decide", result: string): void {
+  authContinueTotal.labels(action, result).inc();
+}

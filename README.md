@@ -13,7 +13,7 @@ registered machine, with a 15-minute first-party token. The human who enrolls it
 public key is the sponsor, not the identity the machine later presents. A machine
 account never becomes a human account itself; its grants live on its own account's
 `apps` object. The one exception: a device on `APPROVER_DEVICES`
-(`src/device-helpers.ts`) may approve or deny a pending break-glass or Azure access
+(`src/device-helpers.ts`) may approve or deny a pending break-glass, Azure access or continue
 request as its sponsor, who must be an administrator (Deciding from an approver device,
 below). It decides that one request; it mints nothing and signs in as no one. `apps.fzt.owner_sub` grants writes to that owner's
 menu and bookmark trees, and `apps.ssh` is an explicit array of `{target,user}`.
@@ -153,7 +153,7 @@ tokens until their original 24-hour expiry.
 - `POST /admin/test-slot-model-approvals/grants` — admin-only: approve a Tank test-slot session to use a model or reasoning effort above the low-cost baseline from an `intent=test-slot-model` approval URL. Production sessions are not eligible for this approval path
 - `POST /api/cli/device` + `POST /api/cli/token` — browser-approved CLI/device flow for minting the same 24h bot token without copying an auth cookie
 - `GET /api/auth/cli/user-login` + `POST /api/auth/cli/user-token` — native-desktop sign-in flow (RFC 8252, PKCE + loopback). The user signs in normally with Microsoft/Google in the browser; a native app on the same machine receives the user's own JWT (`role=user|admin`, no `purpose=bot`) via a one-time code redeemed at the token endpoint. No admin approval — the user IS the requester. First consumer: `romaine-life/shows`'s `desktop/`.
-- `GET  /metrics` — Prometheus scrape (PodMonitor in `k8s/templates/podmonitor.yaml`); exports `auth_romaine_exchange_total{result}`, `auth_admin_origins_requests_total{method, result}`, `auth_admin_bot_tokens_minted_total`, `auth_admin_service_tokens_minted_total`, `auth_admin_test_slot_model_approvals_total`, `auth_federation_exchange_total{result}`, `auth_ssh_cert_exchange_total{result}`, plus prom-client Node/process/GC defaults (prefixed `auth_`). See `src/metrics.ts`.
+- `GET  /metrics` — Prometheus scrape (PodMonitor in `k8s/templates/podmonitor.yaml`); exports `auth_romaine_exchange_total{result}`, `auth_admin_origins_requests_total{method, result}`, `auth_admin_bot_tokens_minted_total`, `auth_admin_service_tokens_minted_total`, `auth_admin_test_slot_model_approvals_total`, `auth_federation_exchange_total{result}`, `auth_ssh_cert_exchange_total{result}`, `auth_continue_total{action,result}`, plus prom-client Node/process/GC defaults (prefixed `auth_`). See `src/metrics.ts`.
 - `GET  /health` — liveness probe
 - `GET  /ready` — readiness probe
 
@@ -501,22 +501,24 @@ startup), logged as `[break-glass] ...` lines, and counted in
 
 ## Deciding from an approver device (AGT-74)
 
-A Claude session's break-glass or Azure access request is presented to Nelson in the session's
+A Claude session's break-glass, Azure access or continue request is presented to Nelson in the session's
 own window, and he decides it there instead of on the approval page. strip-owner files it and
 follows it; at-claude shows it and runs the decision.
 
 ```sh
 romaine-auth break-glass request --reason TEXT --session ID [--minutes N] --no-wait
 romaine-auth azure request --reason TEXT [--session ID] [--minutes N] --no-wait
+romaine-auth continue request --reason TEXT --session ID --no-wait
 romaine-auth break-glass wait ID [--json]
 romaine-auth azure wait ID [--json]
-romaine-auth approve --kind break-glass|azure-access ID
-romaine-auth deny --kind break-glass|azure-access ID
+romaine-auth continue wait ID [--json]
+romaine-auth approve --kind break-glass|azure-access|continue ID
+romaine-auth deny --kind break-glass|azure-access|continue ID
 ```
 
 - `request ... --no-wait` files the request and prints one line to stdout,
-  `{"kind","id","approveUrl","requestExpiresAt","reason","minutes"}` (kind `break-glass` or
-  `azure-access`, `requestExpiresAt` Unix seconds), and exits 0. Without it, `request` prints the
+  `{"kind","id","approveUrl","requestExpiresAt","reason","minutes"}` (kind `break-glass`,
+  `azure-access` or `continue`, whose `minutes` is always 0; `requestExpiresAt` Unix seconds), and exits 0. Without it, `request` prints the
   link to stderr and waits, as before.
 - `wait ID` returns once the request is no longer pending and exits 0 whatever the decision;
   only failing to learn it is an error. `--json` prints one line,
@@ -530,8 +532,8 @@ romaine-auth deny --kind break-glass|azure-access ID
   hexadecimal SHA-256 of the sorted-key JSON `{decision, id, kind}`. auth takes it only from a
   device on `APPROVER_DEVICES` under its own name, unrevoked, whose sponsor is an administrator
   now, and records the decision as the sponsor's (`decided_by_email`), with the same effect as
-  the approval page's form: the request is approved for its minutes or denied, and a status
-  request held open on it wakes. It answers `{kind, id, status, decidedBy, grantExpiresAt}`; a
+  the approval page's form: the request is approved for its minutes (a continue request has
+  none) or denied, and a status request held open on it wakes. It answers `{kind, id, status, decidedBy, grantExpiresAt}`; a
   request no longer pending answers 409, reason `not_pending`, with its `status`. The command
   prints one line and exits 0 on a decision made.
 
@@ -543,6 +545,41 @@ running in his session can sign with that key, so this is no security boundary: 
 his in the window, and owner-guard refuses `approve` and `deny` from a session.
 
 A PC's request for its agent device (below) is decided the same way, kind `agent-device`.
+
+## Continuing after landing (AGT-83)
+
+A Claude session whose PRs land cleanly is not woken again; one that needs to keep working
+after they land asks Nelson first. strip-owner (romaine-life/agent-tools) files the request
+when the session runs `strip-owner approval --kind continue --reason "<why>"`, puts it to him
+in the session's window, and follows it; approved, it wakes the session once when its PRs have
+all landed and leaves their work package open.
+
+```sh
+romaine-auth continue request --reason TEXT --session ID [--no-wait]
+romaine-auth continue wait ID [--json]
+romaine-auth approve|deny --kind continue ID             # Nelson, in the window
+```
+
+1. The machine files the request with its own machine token (`POST /api/continue/requests`,
+   `{reason, session}`, both required), answered `{id, status, session, reason, approveUrl,
+   requestExpiresAt}`. A request naming `minutes` is refused, and `continue request` has no
+   `--minutes`: an approval lasts until the session's PRs have all landed, which strip-owner
+   watches for, not auth. An agent device can't file one.
+2. Nelson decides it in the window (Deciding from an approver device, above, kind `continue`)
+   or on `https://auth.romaine.life/continue/<id>`, signed in in the browser; no bearer token
+   decides one. An undecided request lapses after 30 minutes, as a break-glass request does.
+   There is no revoke.
+3. The machine waits on `GET /api/continue/requests/<id>?wait=10`, held open as break-glass's
+   is, answered `{id, status, device, session, reason, requestExpiresAt, decidedBy}`, status
+   `pending`, `approved`, `denied` or `expired` (lapsed undecided). An approved request stays
+   approved: it has no end time.
+
+It is a recorded decision, not a grant. It gives the session no access: no token exchange
+reads it, `GET /api/break-glass/active` never lists it, so owner-guard never sees it, and its
+decision carries no `grantExpiresAt`.
+
+**Record.** Every request and decision is a row in `continue_request` (created at startup),
+logged as `continue ...` lines, and counted in `auth_continue_total{action,result}`.
 
 ## Agent devices on approval (SES-314)
 

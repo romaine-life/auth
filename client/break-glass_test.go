@@ -114,3 +114,33 @@ func TestExecCredentialIsWhatKubectlReads(t *testing.T) {
 		t.Fatalf("got %s, %v", b, err)
 	}
 }
+
+func TestContinueRequestSendsSessionAndNoMinutes(t *testing.T) {
+	seen := azureFixture(t, `{"id":"cont_1","status":"pending","session":"s-1","reason":"land the server first","approveUrl":"https://auth.romaine.life/continue/cont_1","requestExpiresAt":1900000000}`)
+	req, err := RequestContinue(context.Background(), "land the server first", "s-1")
+	if err != nil || req.ID != "cont_1" || req.ApproveURL != "https://auth.romaine.life/continue/cont_1" || req.RequestExpiresAt != 1900000000 {
+		t.Fatalf("got %+v, %v", req, err)
+	}
+	r := (*seen)[0]
+	if r.Method != "POST" || r.URL.String() != BaseURL+"/api/continue/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		t.Fatalf("sent %s %s", r.Method, r.URL)
+	}
+	var body map[string]any
+	json.NewDecoder(r.Body).Decode(&body)
+	if _, ok := body["minutes"]; ok || body["reason"] != "land the server first" || body["session"] != "s-1" {
+		t.Fatalf("body %v", body)
+	}
+}
+
+func TestContinueWaitAsksAgainUntilDecided(t *testing.T) {
+	seen := azureFixture(t,
+		`{"id":"cont_1","status":"pending"}`,
+		`{"id":"cont_1","status":"approved","decidedBy":"nelson@romaine.life"}`)
+	got, err := WaitContinue(context.Background(), "cont_1")
+	if err != nil || got.Status != "approved" || got.DecidedBy != "nelson@romaine.life" || len(*seen) != 2 {
+		t.Fatalf("got %+v after %d calls, %v", got, len(*seen), err)
+	}
+	if u := (*seen)[0].URL; u.Path != "/api/continue/requests/cont_1" || u.Query().Get("wait") != "10" {
+		t.Fatalf("asked %s", u)
+	}
+}

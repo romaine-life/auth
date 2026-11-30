@@ -59,6 +59,24 @@ func TestDecideSignsTheDecisionForTheDecideEndpoint(t *testing.T) {
 	}
 }
 
+// A continue request (AGT-83) is decided like a grant; approved, it has no grant end.
+func TestDecideSignsAContinueDecision(t *testing.T) {
+	seen := decideFixture(t, 200, `{"kind":"continue","id":"cont_x","status":"approved","decidedBy":"nelson@romaine.life","grantExpiresAt":null}`)
+	got, err := Decide(context.Background(), KindContinue, "cont_x", "approve")
+	if err != nil || got.Status != "approved" || got.GrantExpiresAt != 0 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	var body map[string]string
+	json.NewDecoder((*seen).Body).Decode(&body)
+	payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(body["assertion"], ".")[1])
+	var claims map[string]any
+	json.Unmarshal(payload, &claims)
+	// The same vector is in src/approvals.test.ts.
+	if body["kind"] != "continue" || claims["request_hash"] != "035af616b94f80f4ac7214218c6fded30328834b6d71377e5539bc61adac321a" {
+		t.Fatalf("body %v, claims %v", body, claims)
+	}
+}
+
 func TestDecideRefusalCarriesAuthsMessage(t *testing.T) {
 	decideFixture(t, 409, `{"error":"nothing changed: the request is expired","reason":"not_pending"}`)
 	_, err := Decide(context.Background(), KindAzureAccess, "aza_1", "deny")

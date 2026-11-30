@@ -20,7 +20,7 @@ import {
   serveMainAndPc,
 } from "./pc-sign-in.js";
 import { db } from "./db/client.js";
-import { account, agentDeviceRequest, azureAccessGrant, breakGlassGrant, cliDeviceGrant, device, session, user } from "./db/schema.js";
+import { account, agentDeviceRequest, azureAccessGrant, breakGlassGrant, cliDeviceGrant, continueRequest, device, session, user } from "./db/schema.js";
 import {
   AGENT_DEVICE_REQUEST_ID,
   AGENT_DEVICE_REQUEST_PENDING_SECONDS,
@@ -54,6 +54,14 @@ import {
   breakGlassTokenTtlSeconds,
   parseBreakGlassRequest,
 } from "./break-glass.js";
+import {
+  CONTINUE_REQUEST_ID,
+  CONTINUE_REQUEST_PENDING_SECONDS,
+  CONTINUE_SCHEMA_SQL,
+  continueRequestJson,
+  continueStatus,
+  parseContinueRequest,
+} from "./continue.js";
 import { ApprovalError, approvalRequestHash, parseApprovalRequest, type ApprovalRequest } from "./approvals.js";
 import {
   appendCallbackParams,
@@ -131,6 +139,7 @@ import {
   recordDevice,
   recordAzureAccess,
   recordBreakGlass,
+  recordContinue,
   registry,
 } from "./metrics.js";
 import {
@@ -1036,6 +1045,62 @@ if (process.env.TEST_MODE !== "true") {
     }
   });
 
+  // ── Continuing after landing (src/continue.ts, AGT-83) ─────────────
+  // POST /api/continue/requests   Bearer: the machine's own token
+  //   body { reason, session }  →  { id, status, session, reason, approveUrl, requestExpiresAt };
+  //   minutes is refused: an approval lasts until the session's PRs have all landed
+  // GET  /api/continue/requests/:id?wait=N   Bearer: the same machine's token
+  //   →  { id, status, device, session, reason, requestExpiresAt, decidedBy }, held open like a
+  //   break-glass request's until it is decided or the wait ends.
+  // A decision, not a grant: no token exchange reads it, and /api/break-glass/active never
+  // lists it. Nelson decides it as he decides a break-glass request: in the window, from an
+  // approver device (POST /api/approvals/decide, kind continue), or on /continue/<id> signed in
+  // in the browser; no bearer token decides one. Times are Unix seconds. Errors are { error, reason }.
+  app.post("/api/continue/requests", async (c) => {
+    try {
+      const machine = await verifyMachineBearer(c);
+      checkNotAgentMachine(machine.device, "to continue after landing");
+      const req = parseContinueRequest(await readJsonObject(c).catch((e: Error) => {
+        throw new AzureAccessError("invalid_request", 400, e.message);
+      }));
+      const id = `cont_${randomUrlToken(12)}`;
+      const requestExpiresAt = new Date(Date.now() + CONTINUE_REQUEST_PENDING_SECONDS * 1000);
+      await db.insert(continueRequest).values({
+        id, machineSubject: machine.subject, deviceName: machine.device, session: req.session,
+        reason: req.reason, requestExpiresAt,
+      });
+      log.info("continue requested", { id, device: machine.device, session: req.session, reason: outside(req.reason) });
+      recordContinue("request", "success");
+      return c.json({
+        id, status: "pending", session: req.session, reason: req.reason,
+        approveUrl: `${ADMIN_BEARER_ISSUER}/continue/${id}`,
+        requestExpiresAt: Math.floor(requestExpiresAt.getTime() / 1000),
+      });
+    } catch (e) {
+      return continueErrorResponse(c, "request", e);
+    }
+  });
+
+  app.get("/api/continue/requests/:id", async (c) => {
+    try {
+      const machine = await verifyMachineBearer(c);
+      const id = c.req.param("id");
+      const wait = Math.min(Math.max(Number(c.req.query("wait") ?? 0) || 0, 0), AZURE_WAIT_MAX_SECONDS);
+      let row = CONTINUE_REQUEST_ID.test(id) ? await findContinueRequest(id) : null;
+      if (!row || row.machineSubject !== machine.subject) {
+        throw new AzureAccessError("not_found", 404, "no such request from this machine");
+      }
+      if (wait > 0 && continueStatus(row, new Date()) === "pending") {
+        await continueDecisions.wait(id, wait * 1000);
+        row = (await findContinueRequest(id)) ?? row;
+      }
+      recordContinue("status", "success");
+      return c.json(continueRequestJson(row, new Date()));
+    } catch (e) {
+      return continueErrorResponse(c, "status", e);
+    }
+  });
+
   // ── Agent devices on approval (src/agent-device.ts, SES-314) ─────────────
   // POST /api/agent-devices/requests   Bearer: the PC's own machine token
   //   body { public_key_jwk }  →  { id, status, pc, name, approve_url, request_expires_at }
@@ -1099,7 +1164,7 @@ if (process.env.TEST_MODE !== "true") {
 
   // ── Deciding a request from an approver device (src/approvals.ts, AGT-74) ──
   // POST /api/approvals/decide
-  //   body { kind: "break-glass"|"azure-access"|"agent-device", id, decision: "approve"|"deny", assertion }
+  //   body { kind: "break-glass"|"azure-access"|"continue"|"agent-device", id, decision: "approve"|"deny", assertion }
   //   →  { kind, id, status, decidedBy, grantExpiresAt }
   //   `assertion` is the device's ES256 JWT as for the token exchange, but aud =
   //   APPROVAL_DECIDE_URL and request_hash = approvalRequestHash({kind, id, decision}). Only a
@@ -1143,6 +1208,20 @@ if (process.env.TEST_MODE !== "true") {
         recordDecision(req.kind, req.decision);
         return c.json({ kind: req.kind, id: req.id, status: agent.row.status, decidedBy: agent.row.decidedByEmail, grantExpiresAt: null });
       }
+      if (req.kind === "continue") {
+        const decided = await decideContinue(req.id, req.decision, sponsor.email);
+        if (!decided.updated) {
+          recordDecision(req.kind, "conflict");
+          const status = continueStatus(decided.row, new Date());
+          return c.json({ error: `nothing changed: the request is ${status}`, reason: "not_pending", status }, 409);
+        }
+        continueDecisions.notify(req.id);
+        log.info(req.decision === "approve" ? "continue approved" : "continue denied",
+          { id: req.id, device: decided.row.deviceName, session: decided.row.session, administrator: sponsor.email, approver: dev.name });
+        recordDecision(req.kind, req.decision);
+        // No grant end: a continue approval lasts until the session's PRs land.
+        return c.json({ kind: req.kind, id: req.id, status: decided.row.status, decidedBy: decided.row.decidedByEmail, grantExpiresAt: null });
+      }
       const decided = req.kind === "break-glass"
         ? await decideBreakGlass(req.id, req.decision, sponsor.email)
         : await decideAzureAccess(req.id, req.decision, sponsor.email);
@@ -1175,6 +1254,7 @@ if (process.env.TEST_MODE !== "true") {
 function recordDecision(kind: ApprovalRequest["kind"], result: string): void {
   if (kind === "break-glass") recordBreakGlass("decide", result);
   else if (kind === "agent-device") recordDevice("agent_decide", result);
+  else if (kind === "continue") recordContinue("decide", result);
   else recordAzureAccess("decide", result);
 }
 
@@ -1378,6 +1458,40 @@ function breakGlassErrorResponse(c: Context, action: "request" | "status" | "act
   }
   log.error("[break-glass] failed", { action, error: errorText(e) });
   recordBreakGlass(action, "internal");
+  return c.json({ error: "internal error", reason: "internal" }, 500);
+}
+
+// Wakes a status request held open on a continue request when it's decided.
+const continueDecisions = createDecisionSignal();
+
+type ContinueRequestRow = typeof continueRequest.$inferSelect;
+
+async function findContinueRequest(id: string): Promise<ContinueRequestRow | null> {
+  const rows = await db.select().from(continueRequest).where(eq(continueRequest.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+
+// Approving or denying a pending continue request, as its page and POST /api/approvals/decide
+// both do. Approving records the decision and nothing else: no grant end, nothing minted.
+async function decideContinue(id: string, decision: "approve" | "deny", email: string): Promise<{ updated: boolean; row: ContinueRequestRow }> {
+  const row = await findContinueRequest(id);
+  if (!row) throw new ApprovalError("not_found", 404, "no continue request has that id");
+  const now = new Date();
+  if (continueStatus(row, now) !== "pending") return { updated: false, row };
+  const [updated] = await db.update(continueRequest)
+    .set({ status: decision === "approve" ? "approved" : "denied", decidedAt: now, decidedByEmail: email })
+    .where(and(eq(continueRequest.id, id), eq(continueRequest.status, "pending"))).returning();
+  return updated ? { updated: true, row: updated } : { updated: false, row: (await findContinueRequest(id)) ?? row };
+}
+
+function continueErrorResponse(c: Context, action: "request" | "status", e: unknown) {
+  if (e instanceof AzureAccessError) {
+    log.warn("continue request refused", { action, reason: e.reason, error: outside(e.message) });
+    recordContinue(action, e.reason);
+    return c.json({ error: e.message, reason: e.reason }, e.status);
+  }
+  log.error("continue request failed", { action, error: errorText(e) });
+  recordContinue(action, "internal");
   return c.json({ error: "internal error", reason: "internal" }, 500);
 }
 
@@ -4539,6 +4653,97 @@ function breakGlassPage(row: BreakGlassGrantRow | null, message: string) {
   `);
 }
 
+// ── Continue approval page (src/continue.ts, AGT-83) ─────────────
+// GET  /continue/:id   an administrator, signed in in the browser, reviews a session's request
+// POST /continue/:id   form decision=approve|deny, from the same browser session. There is no
+//                      revoke: strip-owner reads the decision once, and it grants nothing.
+app.get("/continue/:id", async (c) => {
+  const id = c.req.param("id");
+  const gate = await requireAdminBrowserSession(c);
+  if ("status" in gate) {
+    if (gate.status === 404) return c.text("Continue requests are unavailable in test mode", 404);
+    if (gate.status === 403) return c.text("forbidden", 403);
+    return c.redirect(pcSignInPath(`/continue/${id}`));
+  }
+  const row = CONTINUE_REQUEST_ID.test(id) ? await findContinueRequest(id) : null;
+  if (!row) return c.html(continuePage(null, "No continue request has that link."), 404);
+  return c.html(continuePage(row, continueMessage(row)));
+});
+
+app.post("/continue/:id", async (c) => {
+  const gate = await requireAdminBrowserSession(c);
+  if ("status" in gate) return c.text(gate.status === 404 ? "not found" : "forbidden", gate.status === 404 ? 404 : gate.status === 302 ? 401 : 403);
+  const id = c.req.param("id");
+  const form = await c.req.formData();
+  const decision = String(form.get("decision") ?? "");
+  if (decision !== "approve" && decision !== "deny") return c.text("invalid decision", 400);
+  const row = CONTINUE_REQUEST_ID.test(id) ? await findContinueRequest(id) : null;
+  if (!row) return c.html(continuePage(null, "No continue request has that link."), 404);
+  const decided = await decideContinue(id, decision, gate.user.email ?? "");
+  if (!decided.updated) {
+    recordContinue("decide", "conflict");
+    return c.html(continuePage(decided.row, `Nothing changed: ${continueMessage(decided.row)}`), 409);
+  }
+  continueDecisions.notify(id);
+  log.info(decision === "approve" ? "continue approved" : "continue denied",
+    { id, device: row.deviceName, session: row.session, administrator: gate.user.email ?? "" });
+  recordContinue("decide", decision);
+  return c.html(continuePage(decided.row, continueMessage(decided.row)));
+});
+
+function continueMessage(row: ContinueRequestRow): string {
+  switch (continueStatus(row, new Date())) {
+    case "pending": return `A Claude session on ${row.deviceName} asks to be woken when its PRs land, to keep working after them.`;
+    case "approved": return `Approved by ${row.decidedByEmail}: strip-owner wakes the session once when its PRs have all landed, and leaves their work package open.`;
+    case "denied": return `Denied by ${row.decidedByEmail}: a clean landing closes the work package and doesn't wake the session.`;
+    default: return "This request expired without a decision.";
+  }
+}
+
+function continuePage(row: ContinueRequestRow | null, message: string) {
+  const status = row ? continueStatus(row, new Date()) : null;
+  return SHELL("Continue after landing - auth.romaine.life", html`
+    ${topbar("online")}
+    <main class="main">
+      <div class="vk-card">
+        <div class="iris-wrap">${IRIS}</div>
+        <h1>Continue after landing</h1>
+        <p class="subtitle">A Claude session's request</p>
+        <p class="lede">${message}</p>
+        ${row ? html`
+          <div class="admin-card">
+            <div class="admin-grid">
+              <label>Machine</label>
+              <input readonly value="${row.deviceName}" />
+              <label>Session</label>
+              <input readonly value="${row.session}" />
+              <label>Reason</label>
+              <textarea readonly rows="4">${row.reason}</textarea>
+              <label>Status</label>
+              <input readonly value="${status}" />
+              <label>Access</label>
+              <input readonly value="none: the session is woken once its PRs land" />
+            </div>
+          </div>
+        ` : html``}
+        ${row && status === "pending" ? html`
+          <form class="signin-stack" method="POST" action="/continue/${row.id}">
+            <button class="signin-btn" type="submit" name="decision" value="approve">
+              <span class="signin-label">Wake it when its PRs land</span>
+              <span class="signin-meta">approve</span>
+            </button>
+            <button class="signin-btn" type="submit" name="decision" value="deny">
+              <span class="signin-label">Deny request</span>
+              <span class="signin-meta">cancel</span>
+            </button>
+          </form>
+        ` : html``}
+      </div>
+    </main>
+    ${footer()}
+  `);
+}
+
 // ── Agent device approval page (src/agent-device.ts, SES-314) ─────────────
 // GET  /agent-device/:id   an administrator, signed in in the browser, reviews a PC's request
 // POST /agent-device/:id   form decision=approve|deny, from the same browser session
@@ -5096,6 +5301,9 @@ async function start(): Promise<void> {
     // Agent device requests (src/agent-device.ts): likewise.
     await db.execute(sql.raw(AGENT_DEVICE_SCHEMA_SQL));
     log.info("agent device schema ready");
+    // Continue requests (src/continue.ts): likewise.
+    await db.execute(sql.raw(CONTINUE_SCHEMA_SQL));
+    log.info("continue schema ready");
   }
   // The PC app on its own port and nowhere else (src/pc-sign-in.ts).
   serveMainAndPc({ main: app, pc: pcServed }, { main: port, pc: pcPort }, (which, listening) => {
