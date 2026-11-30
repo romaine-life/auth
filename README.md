@@ -118,7 +118,7 @@ the hexadecimal SHA-256 of sorted-key JSON containing the request fields other t
 auth has no OpenProject audience: OpenProject answers at home only, so
 `romaine-auth token --audience openproject` and `romaine-auth op` read the machine's own
 OpenProject client from OpenBao (`secret/devices/<device>/openproject`, nelsong6/openbao)
-with its device login and sign in to OpenProject directly. at-home-tools' `op-machine`
+with its device login and sign in to OpenProject directly. homesvc's `machine-account`
 provisions those clients, a distinct OpenProject administrator account per machine
 (Nelson's current permission choice).
 
