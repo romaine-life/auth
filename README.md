@@ -53,7 +53,7 @@ while busy, so on Windows a busy answer is retried for up to ten seconds (AUT-5)
 machine refresh uses `machine-token.json`. Neither reads the old mixed
 `auth-token.json`, and machine renewal never updates a human credential.
 
-```
+```sh
 romaine-auth enroll nelson-laptop
 romaine-auth pc-cert
 romaine-auth whoami
@@ -277,7 +277,7 @@ for one connection, asks Forgejo for its own job token (OIDC, audience
 nothing else; `src/forgejo-actions-auth.ts` fixes the rest:
 
 | `purpose` | Principal | The only command the certificate runs (its `force-command`) |
-|---|---|---|
+| --- | --- | --- |
 | `at-update-release` | `forgejo-release:at-update` | `"C:\Program Files\at-home\at-update\current\at-update.exe" --task-run` |
 | `treadmill-wake` | `forgejo-release:nas-wake` | `sudo /usr/syno/sbin/synonet --wake E8:FF:1E:D8:9B:FB eth0` |
 
@@ -352,7 +352,7 @@ than `role=admin`. The motivating consumer is
 [`romaine-life/mcp-github`](https://github.com/romaine-life/mcp-github), whose
 JWT validator requires:
 
-```
+```text
 role == "service"  AND  actor_email is non-empty
 ```
 
@@ -849,11 +849,13 @@ OAuth client secrets and `BETTER_AUTH_SECRET` come from the auth-owned
 After the first `tofu apply` against this repo (which writes `auth-better-auth-secret` to Key Vault) and the first ArgoCD sync (which brings up the Postgres cluster and the auth pod):
 
 1. **Once-only** — push the Drizzle schema into the empty `auth` database. `drizzle-kit` isn't shipped in the production image (devDep only), so do it from your laptop via a port-forward:
+
    ```sh
    kubectl -n auth port-forward svc/auth-db-rw 5432:5432 &
    export DATABASE_URL="$(kubectl -n auth get secret auth-db-app -o jsonpath='{.data.uri}' | base64 -d | sed 's/auth-db-rw\.auth\.svc\.cluster\.local/localhost/')"
    npm run db:push
    ```
+
    The pod will crash-loop until this is done (Better Auth queries tables that don't exist yet). Once pushed, the next pod start succeeds.
 2. The tofu lockfile for this repo is created by running the `Update Tofu Lockfile` workflow once via `workflow_dispatch`. After that, the `Check Tofu Lockfile` check on PRs will pass.
 
