@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"path/filepath"
 	"time"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 func randomText() string {
@@ -22,10 +24,10 @@ func randomText() string {
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
-func HumanLogin(ctx context.Context) (Credentials, error) {
+func HumanLogin(ctx context.Context) (authclient.Credentials, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	var result Credentials
+	var result authclient.Credentials
 	verifier, state := randomText(), randomText()
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
@@ -59,7 +61,7 @@ func HumanLogin(ctx context.Context) (Credentials, error) {
 	go server.Serve(listener)
 	defer server.Close()
 	query := url.Values{"redirect_uri": {redirect}, "state": {state}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
-	target := BaseURL + "/api/auth/cli/user-login?" + query.Encode()
+	target := authclient.BaseURL + "/api/auth/cli/user-login?" + query.Encode()
 	if err = openBrowser(target); err != nil {
 		return result, errors.New("cannot open the personal sign-in browser")
 	}
@@ -69,11 +71,11 @@ func HumanLogin(ctx context.Context) (Credentials, error) {
 	case <-ctx.Done():
 		return result, errors.New("personal sign-in timed out")
 	}
-	if err = post(ctx, BaseURL+"/api/auth/cli/user-token", map[string]string{"grant_type": "authorization_code", "code": code, "code_verifier": verifier, "redirect_uri": redirect}, "", &result); err != nil {
+	if err = post(ctx, authclient.BaseURL+"/api/auth/cli/user-token", map[string]string{"grant_type": "authorization_code", "code": code, "code_verifier": verifier, "redirect_uri": redirect}, "", &result); err != nil {
 		return result, err
 	}
-	claims, err := ParseClaims(result.Token)
-	if err != nil || !IsHuman(claims) {
+	claims, err := authclient.ParseClaims(result.Token)
+	if err != nil || !authclient.IsHuman(claims) {
 		return result, errors.New("personal flow returned a non-human token")
 	}
 	result.ExpiresAt = claims.Exp
@@ -84,5 +86,5 @@ func UserLogin(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	return Save(filepath.Join(dir, HumanTokenFile), token)
+	return authclient.Save(filepath.Join(dir, authclient.HumanTokenFile), token)
 }

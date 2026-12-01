@@ -15,7 +15,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/romaine-life/auth/client"
+	"github.com/romaine-life/auth/internal/client"
 )
 
 // Pending is the line `request --no-wait` prints: what a window needs to present the request.

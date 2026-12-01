@@ -3,10 +3,11 @@ package client
 import (
 	"context"
 	"errors"
+	"time"
+
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
-	"time"
 )
 
 func requireHostAdmin() error {

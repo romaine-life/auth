@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // decideFixture answers the decide endpoint with status and answer, and records the request.
@@ -19,10 +21,10 @@ func decideFixture(t *testing.T, status int, answer string) **http.Request {
 	var seen *http.Request
 	oldReg, oldKey, oldClient := machineRegistration, machineKey, requestClient
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	machineRegistration = func() (Registration, error) {
-		return Registration{DeviceID: "dev_test", Name: "nelsonpc", TokenURL: TokenURL}, nil
+	machineRegistration = func() (authclient.Registration, error) {
+		return authclient.Registration{DeviceID: "dev_test", Name: "nelsonpc", TokenURL: authclient.TokenURL}, nil
 	}
-	machineKey = func(bool) (signer, error) { return softwareSigner{key}, nil }
+	machineKey = func(bool) (authclient.Key, error) { return softwareSigner{key}, nil }
 	requestClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		if seen != nil {
 			t.Fatalf("a second request %s", r.URL)

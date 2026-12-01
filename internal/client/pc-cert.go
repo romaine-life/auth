@@ -13,6 +13,8 @@ import (
 	"io"
 	"math/big"
 	"time"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // PCCertName is the subject and issuer of every PC sign-in certificate. It is the same
@@ -31,7 +33,7 @@ const pcCertRenewBefore = 365 * 24 * time.Hour
 
 // tpmCryptoSigner signs a certificate with the device key, which only gives raw r||s.
 type tpmCryptoSigner struct {
-	s   signer
+	s   authclient.Key
 	pub *ecdsa.PublicKey
 }
 
@@ -57,7 +59,7 @@ func jwkPublicKey(jwk map[string]string) (*ecdsa.PublicKey, error) {
 }
 
 // newPCCert makes the self-signed PC sign-in certificate over the device key.
-func newPCCert(s signer, pub *ecdsa.PublicKey, now time.Time) ([]byte, error) {
+func newPCCert(s authclient.Key, pub *ecdsa.PublicKey, now time.Time) ([]byte, error) {
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
 		return nil, err

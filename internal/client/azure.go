@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // AzureRequest is a request for Azure access and, once decided, its grant.
@@ -53,7 +55,7 @@ const AzureWaitSeconds = 10
 // the grant lasts (AHT-225).
 func RequestAzureAccess(ctx context.Context, reason, session string, minutes int) (AzureRequest, error) {
 	var out AzureRequest
-	token, err := ReadMachineToken(ConfigDir())
+	token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 	if err != nil {
 		return out, err
 	}
@@ -61,7 +63,7 @@ func RequestAzureAccess(ctx context.Context, reason, session string, minutes int
 	if session != "" {
 		body["session"] = session
 	}
-	err = azureCall(ctx, "POST", BaseURL+"/api/azure-access/requests", token, body, &out)
+	err = azureCall(ctx, "POST", authclient.BaseURL+"/api/azure-access/requests", token, body, &out)
 	return out, err
 }
 
@@ -69,11 +71,11 @@ func RequestAzureAccess(ctx context.Context, reason, session string, minutes int
 func WaitAzureAccess(ctx context.Context, id string) (AzureRequest, error) {
 	for {
 		var out AzureRequest
-		token, err := ReadMachineToken(ConfigDir())
+		token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 		if err != nil {
 			return out, err
 		}
-		u := fmt.Sprintf("%s/api/azure-access/requests/%s?wait=%d", BaseURL, url.PathEscape(id), AzureWaitSeconds)
+		u := fmt.Sprintf("%s/api/azure-access/requests/%s?wait=%d", authclient.BaseURL, url.PathEscape(id), AzureWaitSeconds)
 		if err := azureCall(ctx, "GET", u, token, nil, &out); err != nil {
 			return out, err
 		}
@@ -140,7 +142,7 @@ func azureCall(ctx context.Context, method, u, bearer string, body any, out any)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &AuthError{Kind: "unreachable", Detail: "cannot reach auth.romaine.life: " + netDetail(err)}
+		return &authclient.AuthError{Kind: "unreachable", Detail: "cannot reach auth.romaine.life: " + netDetail(err)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {

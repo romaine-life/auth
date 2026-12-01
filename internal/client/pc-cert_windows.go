@@ -6,6 +6,7 @@ import (
 	"time"
 	"unsafe"
 
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 	"golang.org/x/sys/windows"
 )
 
@@ -42,7 +43,7 @@ type cryptDataBlob struct {
 // to pc.auth.romaine.life with no prompt (AUT-13). It replaces any older PC sign-in
 // certificate and leaves a current one alone; it says which it did.
 func InstallPCCert() (string, error) {
-	jwk, err := publicJWK()
+	jwk, err := authclient.PublicJWK()
 	if err != nil {
 		return "", err
 	}
@@ -85,7 +86,7 @@ func InstallPCCert() (string, error) {
 		return "current", nil
 	}
 
-	key, err := openPlatformKey(false)
+	key, err := authclient.OpenKey(false)
 	if err != nil {
 		return "", err
 	}
@@ -100,7 +101,7 @@ func InstallPCCert() (string, error) {
 	}
 	defer windows.CertFreeCertificateContext(ctx)
 	container, _ := windows.UTF16PtrFromString("romaine-device")
-	provider, _ := windows.UTF16PtrFromString(platformCryptoProvider)
+	provider, _ := windows.UTF16PtrFromString(authclient.PlatformCryptoProvider)
 	info := cryptKeyProvInfo{containerName: container, provName: provider}
 	if ok, _, e := procCertSetContextProperty.Call(uintptr(unsafe.Pointer(ctx)), certKeyProvInfoPropID, 0, uintptr(unsafe.Pointer(&info))); ok == 0 {
 		return "", fmt.Errorf("linking the certificate to the TPM key: %w", e)

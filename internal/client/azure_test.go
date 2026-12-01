@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // azureFixture answers auth's Azure access routes from a list, one answer per call, and
@@ -18,7 +20,7 @@ func azureFixture(t *testing.T, answers ...string) *[]*http.Request {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("FZT_CONFIG_DIR", dir)
-	Save(filepath.Join(dir, MachineTokenFile), Credentials{Token: machineJWT(time.Now().Add(time.Hour).Unix())})
+	authclient.Save(filepath.Join(dir, authclient.MachineTokenFile), authclient.Credentials{Token: machineJWT(time.Now().Add(time.Hour).Unix())})
 	seen := []*http.Request{}
 	old := requestClient
 	requestClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
@@ -40,7 +42,7 @@ func TestAzureRequestSendsReasonWithMachineToken(t *testing.T) {
 		t.Fatalf("got %+v, %v", req, err)
 	}
 	r := (*seen)[0]
-	if r.Method != "POST" || r.URL.String() != BaseURL+"/api/azure-access/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	if r.Method != "POST" || r.URL.String() != authclient.BaseURL+"/api/azure-access/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		t.Fatalf("sent %s %s", r.Method, r.URL)
 	}
 	var body map[string]any
@@ -92,7 +94,7 @@ func TestAzureRefusalCarriesAuthsMessage(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader(`{"error":"this machine has no approved Azure access","reason":"no_grant"}`))}, nil
 	})}
 	t.Cleanup(func() { requestClient = old })
-	err := azureCall(context.Background(), "GET", BaseURL+"/x", "t", nil, &AzureRequest{})
+	err := azureCall(context.Background(), "GET", authclient.BaseURL+"/x", "t", nil, &AzureRequest{})
 	if err == nil || !strings.Contains(err.Error(), "no approved Azure access") {
 		t.Fatalf("err %v", err)
 	}

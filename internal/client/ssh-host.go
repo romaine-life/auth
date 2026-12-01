@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -218,7 +219,7 @@ func validateHostPrincipals(user string, lines []string, hostname string, names 
 }
 
 func fetchSSHCA(ctx context.Context) (ssh.PublicKey, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/api/ssh/ca", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", authclient.BaseURL+"/api/ssh/ca", nil)
 	if err != nil {
 		return nil, err
 	}

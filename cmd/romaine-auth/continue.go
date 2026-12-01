@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/romaine-life/auth/client"
+	"github.com/romaine-life/auth/internal/client"
 )
 
 const continueUsage = "use continue request --reason TEXT --session ID [--no-wait] (ask to be woken once the session's PRs have all landed, and wait for the decision; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns), or continue wait ID [--json] (follow a request to its decision)"

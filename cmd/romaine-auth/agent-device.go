@@ -8,7 +8,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/romaine-life/auth/client"
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	"github.com/romaine-life/auth/internal/client"
 )
 
 const agentDeviceUsage = "use agent-device key [--out FILE] (as the agents' account: its own TPM key's public half, as JSON), agent-device request --public-key FILE [--out FILE] [--no-wait] (as the PC's own account: ask for the PC's agent device and wait for the decision, then write the registration; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns, for the window to present), agent-device wait ID [--json] (follow a request to its decision), agent-device registration ID [--out FILE] (an approved request's registration), or agent-device adopt --registration FILE (as the agents' account: check the registration is its key's and save it)"
@@ -101,7 +102,7 @@ func runAgentDevice(ctx context.Context, args []string) error {
 		if *regFile == "" || flags.NArg() != 0 {
 			return errors.New("agent-device adopt requires --registration FILE")
 		}
-		var reg client.Registration
+		var reg authclient.Registration
 		if err := readJSONFile(*regFile, &reg); err != nil {
 			return err
 		}

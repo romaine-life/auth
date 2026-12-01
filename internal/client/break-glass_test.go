@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 func TestBreakGlassRequestSendsSessionWithMachineToken(t *testing.T) {
@@ -16,7 +18,7 @@ func TestBreakGlassRequestSendsSessionWithMachineToken(t *testing.T) {
 		t.Fatalf("got %+v, %v", req, err)
 	}
 	r := (*seen)[0]
-	if r.Method != "POST" || r.URL.String() != BaseURL+"/api/break-glass/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	if r.Method != "POST" || r.URL.String() != authclient.BaseURL+"/api/break-glass/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		t.Fatalf("sent %s %s", r.Method, r.URL)
 	}
 	var body map[string]any
@@ -46,7 +48,7 @@ func TestSessionBreakGlassFindsOnlyThatSession(t *testing.T) {
 	if err != nil || got == nil || got.ID != "bg_3" || got.Kind != "break-glass" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	if (*seen)[0].URL.String() != BaseURL+"/api/break-glass/active" {
+	if (*seen)[0].URL.String() != authclient.BaseURL+"/api/break-glass/active" {
 		t.Fatalf("asked %s", (*seen)[0].URL)
 	}
 	none, err := SessionBreakGlass(context.Background(), "s-9", false)
@@ -122,7 +124,7 @@ func TestContinueRequestSendsSessionAndNoMinutes(t *testing.T) {
 		t.Fatalf("got %+v, %v", req, err)
 	}
 	r := (*seen)[0]
-	if r.Method != "POST" || r.URL.String() != BaseURL+"/api/continue/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	if r.Method != "POST" || r.URL.String() != authclient.BaseURL+"/api/continue/requests" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		t.Fatalf("sent %s %s", r.Method, r.URL)
 	}
 	var body map[string]any

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -30,7 +31,7 @@ func SSH(ctx context.Context, target, user string, tty bool, args []string) erro
 	if err != nil {
 		return err
 	}
-	result, err := Exchange(ctx, map[string]string{"audience": "ssh", "public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(public))), "target": target, "user": user})
+	result, err := authclient.Exchange(ctx, map[string]string{"audience": "ssh", "public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(public))), "target": target, "user": user})
 	if err != nil {
 		return err
 	}
@@ -47,7 +48,7 @@ func SSH(ctx context.Context, target, user string, tty bool, args []string) erro
 		return err
 	}
 	defer os.RemoveAll(dir)
-	if err = protectFile(dir); err != nil {
+	if err = authclient.ProtectFile(dir); err != nil {
 		return err
 	}
 	private, err := ssh.MarshalPrivateKey(key, "")
@@ -61,7 +62,7 @@ func SSH(ctx context.Context, target, user string, tty bool, args []string) erro
 		if e != nil {
 			return e
 		}
-		if e = protectFile(path); e != nil {
+		if e = authclient.ProtectFile(path); e != nil {
 			file.Close()
 			return e
 		}

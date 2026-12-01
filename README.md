@@ -46,8 +46,12 @@ user (Claude sessions included) can be signed in as the sponsor, admin role incl
 Nelson accepted that (AUT-13); a separate Windows account for agents is the fix if it
 matters.
 
-The Go `client` package and CI-released `romaine-auth` executable share the Windows
-TPM key, macOS Keychain or Linux KWallet/Secret Service credential. There is no
+Home tools sign in as their machine with
+[auth-client](https://forgejo.romaine.life/romaine-life/auth-client), the Go library that was
+this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
+token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
+commands are `internal/client`, built on it, so a release of this repository reaches no other
+tool. Both use the Windows TPM key, macOS Keychain or Linux KWallet/Secret Service credential. There is no
 plaintext key fallback. The TPM takes one command at a time and turns the rest away
 while busy, so on Windows a busy answer is retried for up to ten seconds (AUT-5). `user-login` stores personal credentials in `user-token.json`;
 machine refresh uses `machine-token.json`. Neither reads the old mixed
@@ -67,27 +71,28 @@ romaine-auth home-token --role shows --out FILE
 romaine-auth version
 ```
 
-`bao` (`client.BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
+`bao` (auth-client's `BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
 
 `ssh` (`client.SSH`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `tmux attach` needs (AUT-12).
 
-Every call the client makes to auth, OpenBao, OpenProject or Tailscale goes through
-`internal/netclient`, built for slow, lossy links (a hotel Wi-Fi at 250 ms and heavy loss,
-with the tunnel home up). No call has a total-duration cap. Connecting and the TLS
-handshake are bounded at 30 seconds each and the wait for response headers at 60; a
-response body fails only after 60 seconds with no byte arriving. Dial errors, timeouts,
-connection resets and HTTP 502/503/504 are retried with capped exponential backoff and
-jitter (half a second doubling to 30 seconds) for up to ten minutes, each retry printing
+Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
+goes through [netclient](https://forgejo.romaine.life/romaine-life/netclient), the home
+tools' client for slow, lossy links (a hotel Wi-Fi at 250 ms and heavy loss, with the
+tunnel home up). No call has a total-duration cap. Connecting and the TLS handshake are
+bounded at 30 seconds each and the wait for response headers at 60; a response body fails
+only after 60 seconds with no byte arriving. Dial errors, timeouts, connection resets and
+HTTP 502/503/504 are retried with capped exponential backoff and jitter (one second
+doubling to 30 seconds) for up to ten minutes, each retry printing
 `slow link to <host>: <short error>, retrying (n) in <d>` to stderr, and a call that never
 gets through fails naming the host and how long it was tried. A request is resent only
 when that cannot repeat an action: a failure before any byte of it was written is resent
-whatever the method, and a later one only for GET, HEAD, PUT, DELETE or OpenBao's LIST, or a request the
-code marks `netclient.RetrySafe` (only the OpenProject client-credentials grant, which
-just issues another token). So `op post`/`op patch` (`work-item-management set`, `work-item-management comment`), OpenBao
+whatever the method, and a later one only for GET, HEAD, OPTIONS, PUT or DELETE, or a
+request the code marks `netclient.Idempotent` (only the OpenProject client-credentials
+grant, which just issues another token). So `op post`/`op patch` (`work-item-management set`, `work-item-management comment`), OpenBao
 logins and writes, and auth's token exchanges are never resent once sent, nor on a 5xx.
 Redirect policy is each client's own: auth, OpenBao and OpenProject calls never follow one.
 
-`home-token` (`client.HomeToken`) gets a five-minute token OpenBao signs for a home service, with no call to this service, and reuses it from `home-token-<role>.json` beside `machine-token.json` until a minute before it expires; `IsHomeDevice` recognizes one, and its `device` claim names the machine, because its `sub` is an OpenBao entity UUID.
+`home-token` (auth-client's `HomeToken`) gets a five-minute token OpenBao signs for a home service, with no call to this service, and reuses it from `home-token-<role>.json` beside `machine-token.json` until a minute before it expires; `IsHomeDevice` recognizes one, and its `device` claim names the machine, because its `sub` is an OpenBao entity UUID.
 
 Enrollment uses a recent browser sign-in only to authorize the public-key registration.
 Re-enrollment changes the key registration while keeping the machine account stable.

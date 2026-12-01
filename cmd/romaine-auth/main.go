@@ -14,7 +14,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/romaine-life/auth/client"
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	"github.com/romaine-life/auth/internal/client"
 )
 
 // Git Bash rewrites /api/v3/x to C:/Program Files/Git/api/v3/x before this program sees it.
@@ -36,7 +37,7 @@ func run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	dir := client.ConfigDir()
+	dir := authclient.ConfigDir()
 	switch args[0] {
 	case "version":
 		printVersion(os.Stdout)
@@ -139,16 +140,16 @@ func run(args []string) error {
 		var token string
 		var err error
 		if len(args) == 2 && args[1] == "--human" {
-			token, err = client.ReadHumanToken(dir)
+			token, err = authclient.ReadHumanToken(dir)
 		} else if len(args) == 1 {
-			token, err = client.ReadMachineToken(dir)
+			token, err = authclient.ReadMachineToken(dir)
 		} else {
 			return errors.New("whoami accepts only --human")
 		}
 		if err != nil {
 			return err
 		}
-		claims, err := client.ParseClaims(token)
+		claims, err := authclient.ParseClaims(token)
 		if err != nil {
 			return err
 		}
@@ -167,16 +168,16 @@ func run(args []string) error {
 		}
 		// OpenProject answers at home only: its token comes from the machine's own client in
 		// OpenBao, as `op` gets it, never from auth.romaine.life's exchange (OPADMIN-23).
-		var result client.Credentials
+		var result authclient.Credentials
 		var err error
 		if *aud == "openproject" {
-			result, err = client.ReadOpenProjectCredentials(ctx)
+			result, err = authclient.ReadOpenProjectCredentials(ctx)
 		} else {
 			fields := map[string]string{}
 			if *aud != "" {
 				fields["audience"] = *aud
 			}
-			result, err = client.Exchange(ctx, fields)
+			result, err = authclient.Exchange(ctx, fields)
 		}
 		if err != nil {
 			return err
@@ -184,7 +185,7 @@ func run(args []string) error {
 		if result.Token == "" {
 			return errors.New("exchange returned no token")
 		}
-		return client.Save(*out, result)
+		return authclient.Save(*out, result)
 	case "tailnet":
 		flags := flag.NewFlagSet("tailnet", flag.ContinueOnError)
 		force := flags.Bool("force", false, "sign in again even when the node is running")
@@ -222,11 +223,11 @@ func run(args []string) error {
 		if *out == "" || *role == "" || flags.NArg() != 0 {
 			return errors.New("home-token requires --role ROLE and --out FILE; credentials are never printed")
 		}
-		result, err := client.HomeToken(ctx, *role)
+		result, err := authclient.HomeToken(ctx, *role)
 		if err != nil {
 			return err
 		}
-		return client.Save(*out, result)
+		return authclient.Save(*out, result)
 	case "ssh":
 		flags := flag.NewFlagSet("ssh", flag.ContinueOnError)
 		user := flags.String("user", "", "destination OS login")
@@ -250,7 +251,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return client.OpenProjectRequest(ctx, strings.ToUpper(args[1]), path, body, os.Stdout)
+		return authclient.OpenProjectRequest(ctx, strings.ToUpper(args[1]), path, body, os.Stdout)
 	case "bao":
 		methods := map[string]string{"get": "GET", "list": "LIST", "post": "POST", "patch": "PATCH", "delete": "DELETE"}
 		if len(args) < 3 || len(args) > 4 || methods[args[1]] == "" {
@@ -260,7 +261,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return client.BaoRequest(ctx, methods[args[1]], args[2], body, os.Stdout)
+		return authclient.BaoRequest(ctx, methods[args[1]], args[2], body, os.Stdout)
 	default:
 		return errors.New("unknown command")
 	}

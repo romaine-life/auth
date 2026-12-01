@@ -9,10 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // DecideURL is where a decision is posted; its assertion is addressed there.
-const DecideURL = BaseURL + "/api/approvals/decide"
+const DecideURL = authclient.BaseURL + "/api/approvals/decide"
 
 // Request kinds a decision names.
 const (
@@ -63,11 +65,11 @@ func Decide(ctx context.Context, kind, id, decision string) (Decision, error) {
 	}
 	s, err := machineKey(false)
 	if err != nil {
-		return out, &AuthError{Kind: "key", Detail: "the machine key is unavailable or locked: " + err.Error()}
+		return out, &authclient.AuthError{Kind: "key", Detail: "the machine key is unavailable or locked: " + err.Error()}
 	}
 	defer s.Close()
 	fields := map[string]string{"kind": kind, "id": id, "decision": decision}
-	assertion, err := signAssertionTo(reg, s, DecideURL, fields)
+	assertion, err := authclient.SignAssertion(reg, s, DecideURL, fields)
 	if err != nil {
 		return out, err
 	}

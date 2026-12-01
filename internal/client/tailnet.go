@@ -19,7 +19,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/romaine-life/auth/internal/netclient"
+	"forgejo.romaine.life/romaine-life/netclient"
 )
 
 // TailscaleToken is auth's federation token for the tailnet's trust credential.

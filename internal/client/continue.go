@@ -12,6 +12,8 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // ContinueRequest is a request to continue after landing and, once decided, its decision.
@@ -30,11 +32,11 @@ type ContinueRequest struct {
 // RequestContinue files a request for the Claude session with this machine's token.
 func RequestContinue(ctx context.Context, reason, session string) (ContinueRequest, error) {
 	var out ContinueRequest
-	token, err := ReadMachineToken(ConfigDir())
+	token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 	if err != nil {
 		return out, err
 	}
-	err = azureCall(ctx, "POST", BaseURL+"/api/continue/requests", token,
+	err = azureCall(ctx, "POST", authclient.BaseURL+"/api/continue/requests", token,
 		map[string]any{"reason": reason, "session": session}, &out)
 	return out, err
 }
@@ -43,11 +45,11 @@ func RequestContinue(ctx context.Context, reason, session string) (ContinueReque
 func WaitContinue(ctx context.Context, id string) (ContinueRequest, error) {
 	for {
 		var out ContinueRequest
-		token, err := ReadMachineToken(ConfigDir())
+		token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 		if err != nil {
 			return out, err
 		}
-		u := fmt.Sprintf("%s/api/continue/requests/%s?wait=%d", BaseURL, url.PathEscape(id), AzureWaitSeconds)
+		u := fmt.Sprintf("%s/api/continue/requests/%s?wait=%d", authclient.BaseURL, url.PathEscape(id), AzureWaitSeconds)
 		if err := azureCall(ctx, "GET", u, token, nil, &out); err != nil {
 			return out, err
 		}

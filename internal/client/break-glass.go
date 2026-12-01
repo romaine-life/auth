@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"net/url"
 	"time"
+
+	authclient "forgejo.romaine.life/romaine-life/auth-client"
 )
 
 // BreakGlassAudience is the device-token exchange's audience for the cluster token.
@@ -58,11 +60,11 @@ type ClusterToken struct {
 // RequestBreakGlass files a request for the Claude session with this machine's token.
 func RequestBreakGlass(ctx context.Context, reason, session string, minutes int) (BreakGlassRequest, error) {
 	var out BreakGlassRequest
-	token, err := ReadMachineToken(ConfigDir())
+	token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 	if err != nil {
 		return out, err
 	}
-	err = azureCall(ctx, "POST", BaseURL+"/api/break-glass/requests", token,
+	err = azureCall(ctx, "POST", authclient.BaseURL+"/api/break-glass/requests", token,
 		map[string]any{"reason": reason, "minutes": minutes, "session": session}, &out)
 	return out, err
 }
@@ -71,11 +73,11 @@ func RequestBreakGlass(ctx context.Context, reason, session string, minutes int)
 func WaitBreakGlass(ctx context.Context, id string) (BreakGlassRequest, error) {
 	for {
 		var out BreakGlassRequest
-		token, err := ReadMachineToken(ConfigDir())
+		token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 		if err != nil {
 			return out, err
 		}
-		u := fmt.Sprintf("%s/api/break-glass/requests/%s?wait=%d", BaseURL, url.PathEscape(id), AzureWaitSeconds)
+		u := fmt.Sprintf("%s/api/break-glass/requests/%s?wait=%d", authclient.BaseURL, url.PathEscape(id), AzureWaitSeconds)
 		if err := azureCall(ctx, "GET", u, token, nil, &out); err != nil {
 			return out, err
 		}
@@ -92,11 +94,11 @@ func WaitBreakGlass(ctx context.Context, id string) (BreakGlassRequest, error) {
 // its Azure grants that name a session too.
 func ActiveBreakGlass(ctx context.Context, azure bool) ([]BreakGlassGrant, error) {
 	var out []BreakGlassGrant
-	token, err := ReadMachineToken(ConfigDir())
+	token, err := authclient.ReadMachineToken(authclient.ConfigDir())
 	if err != nil {
 		return nil, err
 	}
-	u := BaseURL + "/api/break-glass/active"
+	u := authclient.BaseURL + "/api/break-glass/active"
 	if azure {
 		u += "?include=azure"
 	}

@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/romaine-life/auth/client"
+	"github.com/romaine-life/auth/internal/client"
 )
 
 const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] [--no-wait] (ask for a grant and wait for the decision; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session)"
