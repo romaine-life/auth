@@ -3,7 +3,7 @@ module github.com/romaine-life/auth
 go 1.26.1
 
 require (
-	forgejo.romaine.life/romaine-life/netclient v0.1.1
+	forgejo.romaine.life/romaine-life/netclient v0.1.2
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.50.0
 )
@@ -11,7 +11,7 @@ require (
 require github.com/99designs/keyring v1.2.2 // indirect
 
 require (
-	forgejo.romaine.life/romaine-life/auth-client v0.1.0
+	forgejo.romaine.life/romaine-life/auth-client v0.1.1
 	github.com/99designs/go-keychain v0.0.0-20191008050251-8e49817e8af4 // indirect
 	github.com/danieljoos/wincred v1.1.2 // indirect
 	github.com/dvsekhvalnov/jose2go v1.5.0 // indirect
