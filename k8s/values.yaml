@@ -1,6 +1,6 @@
 # Argo CD renders templates/. The image by release tag and digest, rewritten by the suite's
 # pin PR on each release.
-image: romainecr.azurecr.io/auth:v0.1.84@sha256:045f008c12089f67201bedc372f646aed603d330d9c77598fb28d345ff18d978
+image: romainecr.azurecr.io/auth:v0.1.85@sha256:b3793c67a0493f8257436d7d79ba10bba5084edd0fe29c4c2f6811bf591dccc1
 
 externalSecret:
   createStore: true
