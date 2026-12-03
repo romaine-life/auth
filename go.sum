@@ -1,5 +1,5 @@
-forgejo.romaine.life/romaine-life/auth-client v0.1.1 h1:sqm+cAACWqujNRSDWc3uZ7hgEdgOxKzbraNYrE0N/mk=
-forgejo.romaine.life/romaine-life/auth-client v0.1.1/go.mod h1:O2LrtQycj3RbQa9bcYNcD97499kakokzq6U7h7ZCfeE=
+forgejo.romaine.life/romaine-life/auth-client v0.1.2 h1:c9ms5mzJmZgEQ972hEp6Nq0PgdATf3Dav3www9qAQYg=
+forgejo.romaine.life/romaine-life/auth-client v0.1.2/go.mod h1:O2LrtQycj3RbQa9bcYNcD97499kakokzq6U7h7ZCfeE=
 forgejo.romaine.life/romaine-life/netclient v0.1.2 h1:fftF7ok2udzLffgAbDJbH6T2ZOt9fU2khj+E8W3LeM0=
 forgejo.romaine.life/romaine-life/netclient v0.1.2/go.mod h1:kBy//rRAWIAPqiZIlO2yjVmu0fLRU7D/HU3olHbGRkI=
 github.com/99designs/go-keychain v0.0.0-20191008050251-8e49817e8af4 h1:/vQbFIOMbk2FiG/kXiLl8BRyzTWDw7gX/Hz7Dd5eDMs=
