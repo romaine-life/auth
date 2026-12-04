@@ -130,62 +130,6 @@ func TestAnAgentDeviceRequestIsDecidedInTheWindow(t *testing.T) {
 	}
 }
 
-// A session's request to continue after its PRs land (AGT-83) is filed with no duration,
-// decided in the window, and read back with no grant end.
-func TestAContinueRequestIsFiledWithNoMinutesAndDecidedInTheWindow(t *testing.T) {
-	oldRequest, oldDecide := requestContinue, decide
-	t.Cleanup(func() { requestContinue, decide = oldRequest, oldDecide })
-	var filed []string
-	requestContinue = func(_ context.Context, reason, session string) (client.ContinueRequest, error) {
-		filed = append(filed, session+" "+reason)
-		return client.ContinueRequest{ID: "cont_1", Status: "pending", Session: session, Reason: reason,
-			ApproveURL: "https://auth.romaine.life/continue/cont_1", RequestExpiresAt: 1900000000}, nil
-	}
-	b := capture(t)
-	if err := runContinue(context.Background(), []string{"request", "--no-wait", "--reason=land the server first", "--session=s-1"}); err != nil {
-		t.Fatal(err)
-	}
-	var p Pending
-	if err := json.Unmarshal(b.Bytes(), &p); err != nil || p != (Pending{Kind: "continue", ID: "cont_1",
-		ApproveURL: "https://auth.romaine.life/continue/cont_1", RequestExpiresAt: 1900000000, Reason: "land the server first"}) {
-		t.Fatalf("printed %q (%v)", b.String(), err)
-	}
-	for _, bad := range [][]string{
-		{"request", "--no-wait", "--reason=x", "--session=s-1", "--minutes=60"},
-		{"request", "--no-wait", "--reason=x"},
-		{"request", "--no-wait", "--session=s-1"},
-		{"grant"},
-		nil,
-	} {
-		if err := runContinue(context.Background(), bad); err == nil {
-			t.Fatalf("%v accepted", bad)
-		}
-	}
-	if len(filed) != 1 {
-		t.Fatalf("a refused command filed a request: %v", filed)
-	}
-
-	decide = func(_ context.Context, kind, id, decision string) (client.Decision, error) {
-		return client.Decision{Kind: kind, ID: id, Status: "approved", DecidedBy: "nelson@romaine.life"}, nil
-	}
-	b.Reset()
-	if err := runDecide(context.Background(), "approve", []string{"--kind", "continue", "cont_1"}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(b.String()) != "Approved continue cont_1 as nelson@romaine.life." {
-		t.Fatalf("printed %q", b.String())
-	}
-	b.Reset()
-	if err := runWait(context.Background(), client.KindContinue, []string{"cont_1"}, func(context.Context, string) (Decided, error) {
-		return Decided{Kind: client.KindContinue, ID: "cont_1", Status: "approved", DecidedBy: "nelson@romaine.life"}, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(b.String()) != "Continue after landing cont_1 approved by nelson@romaine.life." {
-		t.Fatalf("printed %q", b.String())
-	}
-}
-
 func TestGivePrintsOneLineAndRefusesAnythingButBreakGlass(t *testing.T) {
 	old := give
 	t.Cleanup(func() { give = old })

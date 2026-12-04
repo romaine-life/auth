@@ -2,8 +2,8 @@
 // for that machine's own account. The same key also signs its sponsor's browser in:
 // presented as the PC's TLS client certificate at pc.auth.romaine.life, it starts a
 // session as the human who enrolled it (src/pc-sign-in.ts, AUT-13). And an assertion
-// from a device on APPROVER_DEVICES may approve or deny a pending break-glass, Azure
-// access or continue request as the device's sponsor, who must be an administrator
+// from a device on APPROVER_DEVICES may approve or deny a pending break-glass or Azure
+// access request as the device's sponsor, who must be an administrator
 // (POST /api/approvals/decide, AGT-74); it decides that one request and mints nothing.
 // SSH exchanges and approvals require the assertion to bind the exact request. Route
 // handlers supply the lookup and clock.

@@ -1,19 +1,18 @@
 // Deciding a grant request from an approver device (AGT-74).
 //
-// A Claude session's break-glass or Azure access request, its request to continue after its
-// PRs land (src/continue.ts, AGT-83), or a PC's request to enroll its agent device
-// (src/agent-device.ts), is presented to Nelson in the session's window, and he approves or
+// A Claude session's break-glass or Azure access request, or a PC's request to enroll its
+// agent device (src/agent-device.ts), is presented to Nelson in the session's window, and he approves or
 // denies it there. The window runs
 // `romaine-auth approve|deny --kind K ID`, which signs a device assertion with the PC's
 // TPM key and posts it to POST /api/approvals/decide. auth accepts it only from a device on
 // APPROVER_DEVICES (src/device-helpers.ts) whose sponsor is an administrator, and records the
 // decision as that sponsor's, with the same effect as the decision forms on
-// /break-glass/<id>, /azure-access/<id>, /continue/<id> and /agent-device/<id>.
+// /break-glass/<id>, /azure-access/<id> and /agent-device/<id>.
 
 import { createHash } from "node:crypto";
 
-export type ApprovalKind = "break-glass" | "azure-access" | "continue" | "agent-device";
-const APPROVAL_KINDS: readonly ApprovalKind[] = ["break-glass", "azure-access", "continue", "agent-device"];
+export type ApprovalKind = "break-glass" | "azure-access" | "agent-device";
+const APPROVAL_KINDS: readonly ApprovalKind[] = ["break-glass", "azure-access", "agent-device"];
 export type ApprovalDecision = "approve" | "deny";
 
 export interface ApprovalRequest {
@@ -38,8 +37,6 @@ export class ApprovalError extends Error {
 const GRANT_ID: Record<ApprovalKind, RegExp> = {
   "break-glass": /^bg_[A-Za-z0-9_-]{1,64}$/,
   "azure-access": /^aza_[A-Za-z0-9_-]{1,64}$/,
-  // A session's request to continue after its PRs land (src/continue.ts, AGT-83).
-  "continue": /^cont_[A-Za-z0-9_-]{1,64}$/,
   // A PC's request to enroll its agent device (src/agent-device.ts, SES-314).
   "agent-device": /^adr_[A-Za-z0-9_-]{1,64}$/,
 };
@@ -49,7 +46,7 @@ export function parseApprovalRequest(body: Record<string, unknown>): ApprovalReq
   const { id, decision } = body;
   const kind = APPROVAL_KINDS.find((k) => k === body.kind);
   if (!kind) {
-    throw new ApprovalError("invalid_request", 400, 'kind must be "break-glass", "azure-access", "continue" or "agent-device"');
+    throw new ApprovalError("invalid_request", 400, 'kind must be "break-glass", "azure-access" or "agent-device"');
   }
   if (decision !== "approve" && decision !== "deny") {
     throw new ApprovalError("invalid_request", 400, 'decision must be "approve" or "deny"');

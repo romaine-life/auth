@@ -295,19 +295,3 @@ export const agentDeviceRequest = pgTable("agent_device_request", {
   decidedByEmail: text("decided_by_email"),
   deviceId: text("device_id"),
 });
-
-// Requests to continue after landing (src/continue.ts, AGT-83). Created at startup by
-// CONTINUE_SCHEMA_SQL; every row is kept as the audit record. A decision, not a grant: no
-// minutes, grant end or token count.
-export const continueRequest = pgTable("continue_request", {
-  id: text("id").primaryKey(),
-  machineSubject: text("machine_subject").notNull(),
-  deviceName: text("device_name").notNull(),
-  session: text("session").notNull(),
-  reason: text("reason").notNull(),
-  status: text("status").notNull().default("pending"),
-  createdAt: timestamp("created_at").notNull().defaultNow(),
-  requestExpiresAt: timestamp("request_expires_at").notNull(),
-  decidedAt: timestamp("decided_at"),
-  decidedByEmail: text("decided_by_email"),
-});

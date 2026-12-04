@@ -107,7 +107,7 @@ export function checkAgentSshUser(deviceName: string, user: string): void {
   }
 }
 
-/** Refuses a request an agent device may not file (Azure access, break-glass, continue): those are
+/** Refuses a request an agent device may not file (Azure access, break-glass): those are
  *  Nelson's PCs' to file, and the host running as him enforces them for a session. */
 export function checkNotAgentMachine(deviceName: string, what: string): void {
   if (isAgentDevice(deviceName)) throw new AzureAccessError("not_machine", 403, `an agent device can't request ${what}`);

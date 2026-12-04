@@ -85,7 +85,7 @@ func runWait(ctx context.Context, kind string, args []string, wait func(context.
 		return printJSON(d)
 	}
 	what := map[string]string{client.KindBreakGlass: "Break-glass", client.KindAzureAccess: "Azure access",
-		client.KindContinue: "Continue after landing", client.KindAgentDevice: "Agent device"}[kind]
+		client.KindAgentDevice: "Agent device"}[kind]
 	switch d.Status {
 	case "approved":
 		if d.GrantExpiresAt == 0 {
@@ -128,7 +128,7 @@ var decide = client.Decide
 // runDecide is `approve|deny --kind K ID`: the decision, signed with this PC's device key.
 func runDecide(ctx context.Context, decision string, args []string) error {
 	flags := flag.NewFlagSet(decision, flag.ContinueOnError)
-	kind := flags.String("kind", "", "break-glass, azure-access, continue or agent-device (required)")
+	kind := flags.String("kind", "", "break-glass, azure-access or agent-device (required)")
 	id, rest := splitID(args)
 	if err := flags.Parse(rest); err != nil {
 		return err
@@ -139,7 +139,7 @@ func runDecide(ctx context.Context, decision string, args []string) error {
 		id = ""
 	}
 	if id == "" || !client.IsApprovalKind(*kind) {
-		return fmt.Errorf("%s --kind break-glass|azure-access|continue|agent-device ID", decision)
+		return fmt.Errorf("%s --kind break-glass|azure-access|agent-device ID", decision)
 	}
 	d, err := decide(ctx, *kind, id, decision)
 	if err != nil {

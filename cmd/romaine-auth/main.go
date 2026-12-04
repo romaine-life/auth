@@ -33,7 +33,7 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("use enroll NAME, pc-cert, user-login, whoami [--human], token --out FILE [--audience openproject], home-token --role ROLE --out FILE, bao get|list|post|patch|delete PATH, ssh [-t] --user USER HOST [COMMAND...], azure request --reason TEXT [--session ID] [--minutes N] [--no-wait] | azure wait ID [--json] | azure login, break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] | break-glass wait ID [--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID --minutes N, continue request --reason TEXT --session ID [--no-wait] | continue wait ID [--json], approve|deny --kind break-glass|azure-access|continue|agent-device ID, agent-device key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], or version")
+		return errors.New("use enroll NAME, pc-cert, user-login, whoami [--human], token --out FILE [--audience openproject], home-token --role ROLE --out FILE, bao get|list|post|patch|delete PATH, ssh [-t] --user USER HOST [COMMAND...], azure request --reason TEXT [--session ID] [--minutes N] [--no-wait] | azure wait ID [--json] | azure login, break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] | break-glass wait ID [--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID --minutes N, approve|deny --kind break-glass|azure-access|agent-device ID, agent-device key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], or version")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -205,8 +205,6 @@ func run(args []string) error {
 		return runAzure(ctx, args[1:])
 	case "break-glass":
 		return runBreakGlass(ctx, args[1:])
-	case "continue":
-		return runContinue(ctx, args[1:])
 	case "agent-device":
 		return runAgentDevice(ctx, args[1:])
 	case "cluster":

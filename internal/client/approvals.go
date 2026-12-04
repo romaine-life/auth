@@ -1,8 +1,8 @@
 package client
 
-// Deciding a break-glass, Azure access, continue or agent device request from this PC (AGT-74): the session's window
-// runs `romaine-auth approve|deny --kind K ID`, which signs the decision with the machine's
-// device key (the TPM on Windows) and posts it to auth. auth takes it only from a device on its
+// Deciding a break-glass, Azure access or agent device request from this PC (AGT-74): the
+// session's window runs `romaine-auth approve|deny --kind K ID`, which signs the decision with
+// the machine's device key (the TPM on Windows) and posts it to auth. auth takes it only from a device on its
 // approver list whose sponsor is an administrator, and records it as the sponsor's decision.
 
 import (
@@ -20,9 +20,6 @@ const DecideURL = authclient.BaseURL + "/api/approvals/decide"
 const (
 	KindBreakGlass  = "break-glass"
 	KindAzureAccess = "azure-access"
-	// KindContinue is a session's request to continue after its PRs land (continue.go,
-	// AGT-83): a decision, with no grant end.
-	KindContinue = "continue"
 	// KindAgentDevice is a PC's request to enroll its agent device (agent-device.go, SES-314).
 	KindAgentDevice = "agent-device"
 )
@@ -30,14 +27,14 @@ const (
 // IsApprovalKind says kind is one a decision may name.
 func IsApprovalKind(kind string) bool {
 	switch kind {
-	case KindBreakGlass, KindAzureAccess, KindContinue, KindAgentDevice:
+	case KindBreakGlass, KindAzureAccess, KindAgentDevice:
 		return true
 	}
 	return false
 }
 
 // Decision is auth's answer to a decision. GrantExpiresAt is Unix seconds, 0 when denied
-// or when the kind has no grant end (continue, agent-device).
+// or when the kind has no grant end (agent-device).
 type Decision struct {
 	Kind           string `json:"kind"`
 	ID             string `json:"id"`
@@ -46,12 +43,12 @@ type Decision struct {
 	GrantExpiresAt int64  `json:"grantExpiresAt"`
 }
 
-// Decide approves or denies the pending request id of kind ("break-glass", "azure-access",
-// "continue" or "agent-device"); decision is "approve" or "deny".
+// Decide approves or denies the pending request id of kind ("break-glass", "azure-access"
+// or "agent-device"); decision is "approve" or "deny".
 func Decide(ctx context.Context, kind, id, decision string) (Decision, error) {
 	var out Decision
 	if !IsApprovalKind(kind) {
-		return out, fmt.Errorf("kind must be %s, %s, %s or %s", KindBreakGlass, KindAzureAccess, KindContinue, KindAgentDevice)
+		return out, fmt.Errorf("kind must be %s, %s or %s", KindBreakGlass, KindAzureAccess, KindAgentDevice)
 	}
 	if decision != "approve" && decision != "deny" {
 		return out, errors.New("decision must be approve or deny")

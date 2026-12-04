@@ -21,8 +21,6 @@ test("the decision's hash is the sorted-key JSON Go's client signs", () => {
     "6914edbc5e138bd8ac1442e68f279aeec0fec515b38aa1e567c1befbc5cf02a8");
   assert.equal(approvalRequestHash({ kind: "azure-access", id: "aza_x", decision: "deny" }),
     "bf278fe7dce5f8903b06bcf549153ac5b3695dd7a28d85af12edbfffa2ab3ca2");
-  assert.equal(approvalRequestHash({ kind: "continue", id: "cont_x", decision: "approve" }),
-    "035af616b94f80f4ac7214218c6fded30328834b6d71377e5539bc61adac321a");
 });
 
 test("a decision names a kind, that kind's request id, and approve or deny", () => {
@@ -30,12 +28,8 @@ test("a decision names a kind, that kind's request id, and approve or deny", () 
     { kind: "azure-access", id: "aza_Ab-_9", decision: "deny" });
   assert.deepEqual(parseApprovalRequest({ kind: "agent-device", id: "adr_Ab-_9", decision: "approve", assertion: "x" }),
     { kind: "agent-device", id: "adr_Ab-_9", decision: "approve" });
-  assert.deepEqual(parseApprovalRequest({ kind: "continue", id: "cont_Ab-_9", decision: "approve", assertion: "x" }),
-    { kind: "continue", id: "cont_Ab-_9", decision: "approve" });
   for (const body of [
-    { kind: "continue", id: "bg_1", decision: "approve" },
-    { kind: "break-glass", id: "cont_1", decision: "approve" },
-    { kind: "continue", id: "cont_1", decision: "revoke" },
+    { kind: "continue", id: "cont_1", decision: "approve" },
     { kind: "agent-device", id: "bg_1", decision: "approve" },
     { kind: "break-glass", id: "adr_1", decision: "approve" },
     { kind: "azure", id: "aza_1", decision: "approve" },
