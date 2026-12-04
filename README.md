@@ -462,7 +462,7 @@ It runs on Azure access's grant machinery: the same request rules, statuses, hel
 requests and refusals.
 
 ```sh
-romaine-auth break-glass request --reason "move the sync runners' keys off their volumes" --session <claude-session-id> --minutes 60
+romaine-auth break-glass request --reason "move the sync runners' keys off their volumes" --session <claude-session-id> --scope cluster --minutes 60
 romaine-auth break-glass request --reason "..." --session <claude-session-id> --scope "ssh upstairspc" --no-wait
 romaine-auth break-glass wait <id> --json
 romaine-auth break-glass status --session <claude-session-id> --json
@@ -472,9 +472,9 @@ romaine-auth cluster token
 ```
 
 1. The machine files the request with its own machine token (`POST /api/break-glass/requests`,
-   `{reason, minutes, session}`; 15 to 480 minutes, 60 by default; `session` is the Claude
-   session id and required), answered `{id, status, session, minutes, approveUrl,
-   requestExpiresAt}`. `break-glass request` prints the approval link,
+   `{reason, minutes, session, scope}`; 15 to 480 minutes, 60 by default; `session` is the
+   Claude session id and `scope` the scope asked for, both required), answered `{id, status,
+   session, minutes, reason, scope, approveUrl, requestExpiresAt}`. `break-glass request` prints the approval link,
    `https://auth.romaine.life/break-glass/<id>`, to stderr.
 2. An administrator opens the link, signed in, sees the machine, session, reason and
    duration, and approves or denies. An undecided request lapses after 30 minutes.
@@ -523,7 +523,10 @@ owner-guard refused, and that full break-glass is his to give, not theirs to ask
 
 A target is 1 to 200 characters of `[A-Za-z0-9._*:/@-]`, `*` matching any run of characters;
 owner-guard does the matching. Any other scope is refused 400 `invalid_request`. A request
-without one is a full break-glass request, as before. The scope is the `scope` column of
+without one is refused 400 `scope_required`, saying break-glass is Nelson's to give and to ask
+for the scope owner-guard's refusal names (`strip-owner approval --kind scoped --scope ...`):
+a full grant comes only from Nelson's give, below. Grants approved before scopes were required
+stay full until they end. The scope is the `scope` column of
 `break_glass_grant` (added at startup to a table made before it), and the request, status
 and wait answers carry it, null for full. `active` lists a scoped grant as `{id, kind:
 "scoped", session, grantExpiresAt, scope}`; an owner-guard that doesn't know `scoped` waives

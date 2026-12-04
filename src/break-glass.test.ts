@@ -12,6 +12,7 @@ import {
   BREAK_GLASS_TOKEN_TTL_SECONDS,
   breakGlassGiveHash,
   breakGlassTokenTtlSeconds,
+  SCOPE_REQUIRED_MESSAGE,
   clusterTokenGrant,
   parseBreakGlassGive,
   parseClusterTokenSession,
@@ -25,19 +26,20 @@ import { machineRequestHash } from "./machine-helpers.js";
 const SESSION = "0f8e2c1a-5b7d-4e2f-9a31-6c4d8b2e7f10";
 
 test("a request names its session, with Azure access's reason and duration rules", () => {
-  assert.deepEqual(parseBreakGlassRequest({ reason: " move  the runner keys ", session: ` ${SESSION} ` }),
-    { reason: "move the runner keys", minutes: AZURE_GRANT_DEFAULT_MINUTES, session: SESSION, scope: null });
-  assert.deepEqual(parseBreakGlassRequest({ reason: "x", minutes: 15, session: SESSION }), { reason: "x", minutes: 15, session: SESSION, scope: null });
+  assert.deepEqual(parseBreakGlassRequest({ reason: " move  the runner keys ", session: ` ${SESSION} `, scope: "ssh upstairspc" }),
+    { reason: "move the runner keys", minutes: AZURE_GRANT_DEFAULT_MINUTES, session: SESSION, scope: "ssh upstairspc" });
+  assert.deepEqual(parseBreakGlassRequest({ reason: "x", minutes: 15, session: SESSION, scope: "cluster" }),
+    { reason: "x", minutes: 15, session: SESSION, scope: "cluster" });
   for (const body of [
-    { reason: "x" },
-    { reason: "x", session: "  " },
-    { reason: "x", session: 42 },
-    { reason: "x", session: "a b" },
-    { reason: "x", session: "<script>" },
-    { reason: "x", session: "a".repeat(129) },
-    { session: SESSION },
-    { reason: "x", session: SESSION, minutes: 14 },
-    { reason: "x", session: SESSION, minutes: 481 },
+    { reason: "x", scope: "cluster" },
+    { reason: "x", session: "  ", scope: "cluster" },
+    { reason: "x", session: 42, scope: "cluster" },
+    { reason: "x", session: "a b", scope: "cluster" },
+    { reason: "x", session: "<script>", scope: "cluster" },
+    { reason: "x", session: "a".repeat(129), scope: "cluster" },
+    { session: SESSION, scope: "cluster" },
+    { reason: "x", session: SESSION, minutes: 14, scope: "cluster" },
+    { reason: "x", session: SESSION, minutes: 481, scope: "cluster" },
   ]) {
     assert.throws(() => parseBreakGlassRequest(body as Record<string, unknown>), AzureAccessError, JSON.stringify(body));
   }
@@ -56,9 +58,22 @@ test("a device may ask for the home cluster's break-glass audience", () => {
   assert.deepEqual(resolveAudience("home-cluster-break-glass"), { audience: "home-cluster-break-glass", ttlSeconds: 600 });
 });
 
-test("a request may name a scope, normalized; without one it is full break-glass", () => {
-  assert.equal(parseBreakGlassRequest({ reason: "x", session: SESSION }).scope, null);
-  assert.equal(parseBreakGlassRequest({ reason: "x", session: SESSION, scope: null }).scope, null);
+test("a request without a scope is refused scope_required: break-glass is Nelson's to give", () => {
+  for (const body of [
+    { reason: "x", session: SESSION },
+    { reason: "x", session: SESSION, scope: null },
+    { reason: "x", session: SESSION, scope: "" },
+    { reason: "x", session: SESSION, scope: "   " },
+  ]) {
+    assert.throws(() => parseBreakGlassRequest(body as Record<string, unknown>),
+      (e: unknown) => e instanceof AzureAccessError && e.reason === "scope_required" && e.status === 400
+        && e.message === SCOPE_REQUIRED_MESSAGE, JSON.stringify(body));
+  }
+  assert.match(SCOPE_REQUIRED_MESSAGE, /break-glass is Nelson's to give/);
+  assert.match(SCOPE_REQUIRED_MESSAGE, /--kind scoped --scope/);
+});
+
+test("a request names a scope, normalized", () => {
   assert.equal(parseBreakGlassRequest({ reason: "x", session: SESSION, scope: "  ssh \t upstairspc " }).scope, "ssh upstairspc");
   for (const [raw, scope] of [
     ["ssh *", "ssh *"],
@@ -80,7 +95,7 @@ test("a request may name a scope, normalized; without one it is full break-glass
 
 test("a scope outside the grammar is refused invalid_request", () => {
   for (const raw of [
-    "", "  ", 42, ["ssh", "x"], "ssh", "web", "gh", "tea", "cluster home", "tofu x", "kubectl", "SSH upstairspc",
+    42, ["ssh", "x"], "ssh", "web", "gh", "tea", "cluster home", "tofu x", "kubectl", "SSH upstairspc",
     "ssh a b", "ssh up stairs", "ssh <script>", "web https://x?y", "gh a,b", `ssh ${"a".repeat(201)}`, "toString", "__proto__ x",
   ]) {
     assert.throws(() => parseBreakGlassRequest({ reason: "x", session: SESSION, scope: raw }),

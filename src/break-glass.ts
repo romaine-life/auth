@@ -18,8 +18,9 @@
 // clients and, for most, a target ("ssh upstairspc", "gh romaine-life/*", "cluster"). The
 // grant then lets the session run only that past owner-guard (owner-guard does the matching),
 // and the cluster token is signed only for a full grant or one scoped to "cluster". A request
-// without a scope is a full break-glass request (phase 1). A full grant is also what Nelson
-// gives a session from its window (POST /api/approvals/give), with no request from it.
+// must name its scope: full break-glass is Nelson's to give a session from its window
+// (POST /api/approvals/give), never a session's to ask, so a request without one is refused
+// 400 scope_required.
 
 import { createHash } from "node:crypto";
 import { AZURE_GRANT_MAX_MINUTES, AZURE_GRANT_MIN_MINUTES, AzureAccessError, parseAzureAccessRequest, SESSION_ID } from "./azure-access.js";
@@ -104,14 +105,21 @@ export interface BreakGlassRequest {
   scope: string | null;
 }
 
+/** What a request with no scope is told: full break-glass is Nelson's to give, so ask for the
+ *  scope owner-guard's refusal named. */
+export const SCOPE_REQUIRED_MESSAGE =
+  "scope is required: break-glass is Nelson's to give, not a session's to ask; ask for the scope owner-guard's refusal names, with strip-owner approval --kind scoped --scope \"<scope>\" --reason TEXT";
+
 /** The request a machine files: a reason, a duration in minutes, the Claude session the
- *  grant is for, and optionally its scope. Refusals are AzureAccessError, as for every grant
- *  route. */
-export function parseBreakGlassRequest(body: Record<string, unknown>): BreakGlassRequest {
+ *  grant is for, and its scope, without which it is refused 400 scope_required. Refusals are
+ *  AzureAccessError, as for every grant route. */
+export function parseBreakGlassRequest(body: Record<string, unknown>): BreakGlassRequest & { scope: string } {
   const { reason, minutes } = parseAzureAccessRequest({ ...body, session: undefined });
   const session = parseSession(body.session);
-  const scope = body.scope === undefined || body.scope === null ? null : parseScope(body.scope);
-  return { reason, minutes, session, scope };
+  if (body.scope === undefined || body.scope === null || (typeof body.scope === "string" && body.scope.trim() === "")) {
+    throw new AzureAccessError("scope_required", 400, SCOPE_REQUIRED_MESSAGE);
+  }
+  return { reason, minutes, session, scope: parseScope(body.scope) };
 }
 
 /** A Claude session id: a UUID today; kept to characters safe in a log line and a page. */

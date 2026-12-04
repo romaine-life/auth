@@ -980,7 +980,8 @@ if (process.env.TEST_MODE !== "true") {
   // POST /api/break-glass/requests   Bearer: the machine's own token
   //   body { reason, minutes?, session, scope? }  →  { id, status, session, minutes, reason, scope, approveUrl, requestExpiresAt }
   //   scope is "<group>" or "<group> <target>" (src/break-glass.ts, ATC-293); without one the
-  //   request is for full break-glass, and scope answers null.
+  //   request is refused 400 scope_required: full break-glass is Nelson's to give
+  //   (POST /api/approvals/give). Status answers carry scope, null for a full grant.
   // GET  /api/break-glass/requests/:id?wait=N   Bearer: the same machine's token
   //   →  { id, status, device, session, reason, minutes, scope, requestExpiresAt, grantExpiresAt, decidedBy },
   //   held open like Azure access's until the request is decided or the wait ends.
@@ -1006,7 +1007,7 @@ if (process.env.TEST_MODE !== "true") {
         reason: req.reason, minutes: req.minutes, scope: req.scope, requestExpiresAt,
       });
       log.info("[break-glass] requested", { id, device: machine.device, session: req.session, minutes: req.minutes,
-        scope: req.scope ?? "full", reason: outside(req.reason) });
+        scope: req.scope, reason: outside(req.reason) });
       recordBreakGlass("request", "success");
       return c.json({
         id, status: "pending", session: req.session, minutes: req.minutes, reason: req.reason, scope: req.scope,

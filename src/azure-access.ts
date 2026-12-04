@@ -55,7 +55,7 @@ export interface AzureAccessRequest {
 
 export class AzureAccessError extends Error {
   constructor(
-    readonly reason: "invalid_request" | "not_found" | "not_machine" | "no_grant" | "not_configured",
+    readonly reason: "invalid_request" | "scope_required" | "not_found" | "not_machine" | "no_grant" | "not_configured",
     readonly status: 400 | 401 | 403 | 404 | 503,
     message: string,
   ) {

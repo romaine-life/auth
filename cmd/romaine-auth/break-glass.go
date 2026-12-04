@@ -12,7 +12,7 @@ import (
 	"github.com/romaine-life/auth/internal/client"
 )
 
-const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--scope TEXT] [--minutes N] [--no-wait] (ask for a grant and wait for the decision; --scope asks for that scope alone, \"<group>\" or \"<group> <target>\"; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes, scope} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] [--all] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session; --all prints every grant it holds, scoped ones included, --json as one array)"
+const breakGlassUsage = "use break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] (ask for a scoped grant and wait for the decision; --scope is the scope asked for, \"<group>\" or \"<group> <target>\", since full break-glass is Nelson's to give; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes, scope} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] [--all] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session; --all prints every grant it holds, scoped ones included, --json as one array)"
 
 // runBreakGlass is `romaine-auth break-glass`: a Claude session's grant past owner-guard, as
 // cluster-admin on the home cluster, on an administrator's approval (AHT-209).
@@ -26,7 +26,7 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		reason := flags.String("reason", "", "what the grant is for, shown to the approver (required)")
 		session := flags.String("session", "", "the Claude session id the grant is for (required)")
 		minutes := flags.Int("minutes", 60, "how long the grant lasts, 15 to 480")
-		scope := flags.String("scope", "", "the scope asked for, \"<group>\" or \"<group> <target>\" (\"ssh upstairspc\", \"cluster\"); without it, full break-glass (ATC-293)")
+		scope := flags.String("scope", "", "the scope asked for, \"<group>\" or \"<group> <target>\" (\"ssh upstairspc\", \"cluster\"); required, since full break-glass is Nelson's to give (ATC-293)")
 		noWait := flags.Bool("no-wait", false, "file the request, print it as one JSON line and return (AGT-74)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
