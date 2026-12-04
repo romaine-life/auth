@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -129,19 +130,37 @@ func TestAzureRequestSendsSessionOnlyWhenGiven(t *testing.T) {
 	}
 }
 
-func TestClusterTokenAsksForTheBreakGlassAudience(t *testing.T) {
+func TestClusterTokenAsksForTheBreakGlassAudienceForItsSession(t *testing.T) {
 	fixture(t, 200, "")
-	var audience string
+	var body map[string]string
 	requestClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		var body map[string]string
 		json.NewDecoder(r.Body).Decode(&body)
-		audience = body["audience"]
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: r,
-			Body: io.NopCloser(strings.NewReader(`{"token":"tok","expires_at":1900000000,"device":"testpc","grant_id":"bg_1"}`))}, nil
+			Body: io.NopCloser(strings.NewReader(`{"token":"tok","expires_at":1900000000,"device":"testpc","grant_id":"bg_1","session":"s-1"}`))}, nil
 	})}
-	got, err := GetClusterToken(context.Background())
-	if err != nil || got.Token != "tok" || got.GrantID != "bg_1" || audience != "home-cluster-break-glass" {
-		t.Fatalf("got %+v with audience %q, %v", got, audience, err)
+	got, err := GetClusterToken(context.Background(), "s-1")
+	if err != nil || got.Token != "tok" || got.GrantID != "bg_1" || body["audience"] != "home-cluster-break-glass" || body["session"] != "s-1" {
+		t.Fatalf("got %+v having sent %v, %v", got, body, err)
+	}
+	// The session is bound to the assertion: its request_hash covers {audience, session}, the
+	// same vector as src/machine-helpers.test.ts.
+	payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(body["assertion"], ".")[1])
+	var claims map[string]any
+	json.Unmarshal(payload, &claims)
+	if claims["request_hash"] != "08be85681ab99f0e2521f2d393307d8d7cf95d8368aabe490e0fc319592818b9" {
+		t.Fatalf("request_hash %v", claims["request_hash"])
+	}
+}
+
+// A cluster token is for a Claude session (ATC-293): without one it is never asked for.
+func TestClusterTokenWithoutASessionIsNeverAsked(t *testing.T) {
+	fixture(t, 200, "")
+	requestClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("asked %s without a session", r.URL)
+		return nil, nil
+	})}
+	if _, err := GetClusterToken(context.Background(), ""); err == nil {
+		t.Fatal("no session got a token")
 	}
 }
 

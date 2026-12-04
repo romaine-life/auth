@@ -488,13 +488,20 @@ romaine-auth cluster token
    a break-glass one before an Azure one (`--json`: one such object), or exits 1 when it has
    none.
 5. While a grant lasts, the machine's device-token exchange with audience
-   `home-cluster-break-glass` signs a JWT (iss `https://auth.romaine.life`, aud
-   `home-cluster-break-glass`, sub the machine's subject, `device` the machine's name as its
-   machine token and OpenBao's home-cluster token name it, `grant` the grant id), at most 10
-   minutes and never past the grant, with the keys the issuer's discovery already publishes.
-   The home cluster's API server takes it as cluster-admin (nelsong6/home-cluster).
-   `cluster token` prints it as a `client.authentication.k8s.io/v1` ExecCredential for a
-   kubeconfig exec plugin, asking auth each time, never cached.
+   `home-cluster-break-glass` and `session` the Claude session signs a JWT (iss
+   `https://auth.romaine.life`, aud `home-cluster-break-glass`, sub the machine's subject,
+   `device` the machine's name as its machine token and OpenBao's home-cluster token name it,
+   `grant` the grant id, `session` the session), at most 10 minutes and never past the grant,
+   with the keys the issuer's discovery already publishes. It signs only off that session's own
+   grant, full or scoped to `cluster`: a grant covers only the session that asked (ATC-293), so
+   another session's grant on the same machine signs nothing, and an exchange naming no session
+   is refused 400. The session is part of the assertion's `request_hash`, the sorted-key JSON
+   `{audience, session}`. The home cluster's API server takes the token as cluster-admin
+   (nelsong6/home-cluster). `cluster token [--session ID]` prints it as a
+   `client.authentication.k8s.io/v1` ExecCredential for a kubeconfig exec plugin, asking auth
+   each time, never cached; without `--session` it is for the Claude session it runs in,
+   `CLAUDE_CODE_SESSION_ID`, which kubectl hands its exec plugin with the rest of its
+   environment.
 
 Times in the answers are Unix seconds.
 
@@ -520,7 +527,7 @@ without one is a full break-glass request, as before. The scope is the `scope` c
 `break_glass_grant` (added at startup to a table made before it), and the request, status
 and wait answers carry it, null for full. `active` lists a scoped grant as `{id, kind:
 "scoped", session, grantExpiresAt, scope}`; an owner-guard that doesn't know `scoped` waives
-nothing for it. The cluster token is signed only for a full grant or one scoped to `cluster`.
+nothing for it. The cluster token is signed only off the session's own full grant or one scoped to `cluster`.
 The approval page shows the scope first, and what it lets the session do.
 
 `break-glass status --session ID --json --azure --all` prints every grant the session holds,

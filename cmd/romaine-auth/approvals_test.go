@@ -247,3 +247,28 @@ func TestNoWaitCarriesAScopedRequestsScope(t *testing.T) {
 		t.Fatalf("keys %v", got)
 	}
 }
+
+// A cluster token is for the Claude session it runs in, which kubectl's exec plugin inherits
+// as CLAUDE_CODE_SESSION_ID, unless --session names one (ATC-293).
+func TestClusterTokenIsForTheClaudeSessionItRunsIn(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CLAUDE_CODE_SESSION_ID" {
+				return v
+			}
+			return ""
+		}
+	}
+	if got := clusterSession("", env(" s-env ")); got != "s-env" {
+		t.Fatalf("from the environment got %q", got)
+	}
+	if got := clusterSession("s-flag", env("s-env")); got != "s-flag" {
+		t.Fatalf("--session got %q", got)
+	}
+	if got := clusterSession("", env("")); got != "" {
+		t.Fatalf("with neither got %q", got)
+	}
+	if err := runCluster(context.Background(), []string{"token", "extra"}); err == nil {
+		t.Fatal("an extra argument was accepted")
+	}
+}

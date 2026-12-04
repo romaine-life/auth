@@ -21,7 +21,8 @@ export function machineTokenInput(ownerId: string, name: string, apps: Record<st
 // Go's JSON encoder sorts map keys. Keep the signed request identical on both sides.
 export function machineRequestHash(body: Record<string, unknown>): string {
   const fields: Record<string, string> = {};
-  for (const key of ["audience", "public_key", "target", "user"]) {
+  // Sorted, as Go's encoder writes the map the client signs.
+  for (const key of ["audience", "public_key", "session", "target", "user"]) {
     if (body[key] !== undefined) {
       if (typeof body[key] !== "string") throw new DeviceError("invalid_request", 400, `${key} must be a string`);
       fields[key] = body[key] as string;

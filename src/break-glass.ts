@@ -79,6 +79,23 @@ export function scopeSignsClusterToken(scope: string | null): boolean {
   return scope === null || scope === CLUSTER_SCOPE;
 }
 
+/** The session a cluster token is asked for: a grant covers only the session that asked
+ *  (ATC-293), so the exchange names it and is refused without one. */
+export function parseClusterTokenSession(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") {
+    throw new AzureAccessError("invalid_request", 400,
+      "session is required: the cluster token is signed only for a Claude session holding a grant; update romaine-auth");
+  }
+  return parseSession(raw);
+}
+
+/** The grant a cluster token for the session rides on: that session's own grant, full or
+ *  scoped to "cluster", the first of the machine's active grants (longest-lasting first), or
+ *  undefined. Another session's grant on the same machine never signs it. */
+export function clusterTokenGrant<G extends { session: string; scope: string | null }>(grants: G[], session: string): G | undefined {
+  return grants.find((g) => g.session === session && scopeSignsClusterToken(g.scope));
+}
+
 export interface BreakGlassRequest {
   reason: string;
   minutes: number;

@@ -103,6 +103,15 @@ func runBreakGlass(ctx context.Context, args []string) error {
 	}
 }
 
+// clusterSession is the session a cluster token is for: --session, else the Claude session
+// this runs in.
+func clusterSession(flagged string, getenv func(string) string) string {
+	if s := strings.TrimSpace(flagged); s != "" {
+		return s
+	}
+	return strings.TrimSpace(getenv("CLAUDE_CODE_SESSION_ID"))
+}
+
 // printGrants is `break-glass status --all`: every grant the session holds, as one JSON array
 // or a line each, and an error (exit 1) when it holds none.
 func printGrants(session string, grants []client.BreakGlassGrant, asJSON bool) error {
@@ -147,13 +156,25 @@ func runGive(ctx context.Context, args []string) error {
 // give is how runGive reaches auth; tests replace it.
 var give = client.Give
 
-// runCluster is `romaine-auth cluster token`: the home cluster's break-glass token as a
-// kubeconfig exec plugin's ExecCredential, while this machine holds an active grant.
+// runCluster is `romaine-auth cluster token [--session ID]`: the home cluster's break-glass
+// token as a kubeconfig exec plugin's ExecCredential, while the Claude session holds a full
+// grant or one scoped to "cluster" (ATC-293). The session is --session, or the
+// CLAUDE_CODE_SESSION_ID of the Claude session it runs in: kubectl hands an exec plugin its
+// own environment (client-go's exec authenticator starts from os.Environ()).
 func runCluster(ctx context.Context, args []string) error {
-	if len(args) != 1 || args[0] != "token" {
-		return errors.New("cluster token (an ExecCredential for a kubeconfig exec plugin, while a break-glass grant lasts)")
+	usage := errors.New("cluster token [--session ID] (an ExecCredential for a kubeconfig exec plugin, while the Claude session, CLAUDE_CODE_SESSION_ID by default, holds a full or cluster grant)")
+	if len(args) == 0 || args[0] != "token" {
+		return usage
 	}
-	t, err := client.GetClusterToken(ctx)
+	flags := flag.NewFlagSet("cluster token", flag.ContinueOnError)
+	session := flags.String("session", "", "the Claude session the token is for (default: CLAUDE_CODE_SESSION_ID)")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return usage
+	}
+	t, err := client.GetClusterToken(ctx, clusterSession(*session, os.Getenv))
 	if err != nil {
 		return err
 	}

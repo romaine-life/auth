@@ -210,11 +210,15 @@ func Give(ctx context.Context, kind, session string, minutes int) (Given, error)
 	return out, err
 }
 
-// GetClusterToken asks auth for the home cluster's break-glass token; auth refuses without
-// an active grant that is full or scoped to "cluster". It is never cached, so a revoke stops the next kubectl call.
-func GetClusterToken(ctx context.Context) (ClusterToken, error) {
+// GetClusterToken asks auth for the home cluster's break-glass token for the Claude session;
+// auth refuses unless that session holds an active grant that is full or scoped to "cluster"
+// (ATC-293). It is never cached, so a revoke stops the next kubectl call.
+func GetClusterToken(ctx context.Context, session string) (ClusterToken, error) {
 	var out ClusterToken
-	err := exchangeInto(ctx, map[string]string{"audience": BreakGlassAudience}, &out)
+	if session == "" {
+		return out, errors.New("the cluster token is for a Claude session: run it from one (CLAUDE_CODE_SESSION_ID) or pass --session ID")
+	}
+	err := exchangeInto(ctx, map[string]string{"audience": BreakGlassAudience, "session": session}, &out)
 	if err == nil && (out.Token == "" || out.ExpiresAt == 0) {
 		err = errors.New("auth returned an incomplete cluster token")
 	}

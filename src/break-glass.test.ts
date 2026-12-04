@@ -12,12 +12,15 @@ import {
   BREAK_GLASS_TOKEN_TTL_SECONDS,
   breakGlassGiveHash,
   breakGlassTokenTtlSeconds,
+  clusterTokenGrant,
   parseBreakGlassGive,
+  parseClusterTokenSession,
   parseBreakGlassRequest,
   parseScope,
   scopeSignsClusterToken,
 } from "./break-glass.js";
 import { resolveAudience } from "./device-helpers.js";
+import { machineRequestHash } from "./machine-helpers.js";
 
 const SESSION = "0f8e2c1a-5b7d-4e2f-9a31-6c4d8b2e7f10";
 
@@ -136,4 +139,30 @@ test("startup's schema adds the scope column to a table made before it, and maps
   const live = (await client.query<{ column_name: string }>(
     `SELECT column_name FROM information_schema.columns WHERE table_name = 'break_glass_grant'`)).rows.map((r) => r.column_name).sort();
   assert.deepEqual(live, Object.values(getTableColumns(breakGlassGrant)).map((c) => c.name).sort());
+});
+
+test("a cluster token is signed only off the asking session's own full or cluster grant", () => {
+  const grants = [
+    { id: "bg_other", session: "s-2", scope: null },
+    { id: "bg_ssh", session: "s-1", scope: "ssh upstairspc" },
+    { id: "bg_cluster", session: "s-1", scope: "cluster" },
+    { id: "bg_full", session: "s-3", scope: null },
+  ];
+  assert.equal(clusterTokenGrant(grants, "s-1")?.id, "bg_cluster");
+  assert.equal(clusterTokenGrant(grants, "s-3")?.id, "bg_full");
+  // Another session's full grant on the machine signs nothing for this one.
+  assert.equal(clusterTokenGrant(grants, "s-9"), undefined);
+  assert.equal(clusterTokenGrant([{ id: "bg_ssh", session: "s-1", scope: "ssh upstairspc" }], "s-1"), undefined);
+  for (const raw of [undefined, null, "", "a b", 42]) {
+    assert.throws(() => parseClusterTokenSession(raw),
+      (e: unknown) => e instanceof AzureAccessError && e.reason === "invalid_request", String(raw));
+  }
+  assert.equal(parseClusterTokenSession(` ${SESSION} `), SESSION);
+});
+
+test("the session a cluster token is for is bound to its assertion, as Go's client signs it", () => {
+  // The same vector is in internal/client/break-glass_test.go.
+  assert.equal(machineRequestHash({ audience: "home-cluster-break-glass", session: "s-1", assertion: "x" }),
+    "08be85681ab99f0e2521f2d393307d8d7cf95d8368aabe490e0fc319592818b9");
+  assert.throws(() => machineRequestHash({ audience: "home-cluster-break-glass", session: 42 }));
 });

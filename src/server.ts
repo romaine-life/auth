@@ -53,6 +53,8 @@ import {
   BREAK_GLASS_AUDIENCE,
   BREAK_GLASS_SCHEMA_SQL,
   breakGlassGiveHash,
+  clusterTokenGrant,
+  parseClusterTokenSession,
   breakGlassTokenTtlSeconds,
   parseBreakGlassGive,
   parseBreakGlassRequest,
@@ -863,7 +865,9 @@ if (process.env.TEST_MODE !== "true") {
         findDevice: findStoredDevice,
         claimJti: deviceAssertionJtis,
         now: () => Math.floor(Date.now() / 1000),
-        requestHash: target?.audience === "ssh" ? machineRequestHash(body) : undefined,
+        // An SSH certificate's fields, and the session a cluster token is for, are bound to
+        // the assertion.
+        requestHash: target?.audience === "ssh" || target?.audience === BREAK_GLASS_AUDIENCE ? machineRequestHash(body) : undefined,
       });
       // The role is read from the user row on every exchange, so a demotion takes effect
       // at the device's next token.
@@ -897,7 +901,7 @@ if (process.env.TEST_MODE !== "true") {
         return await mintAzureAccessToken(c, identity.id, dev.name);
       }
       if (target?.audience === BREAK_GLASS_AUDIENCE) {
-        return await mintBreakGlassToken(c, identity.id, dev.name);
+        return await mintBreakGlassToken(c, identity.id, dev.name, body.session);
       }
       if (target?.audience === "tailscale") {
         const audience = tailscaleAudience(federationAudienceAllowlist());
@@ -1621,22 +1625,25 @@ async function decideAgentDevice(id: string, decision: "approve" | "deny", email
 }
 
 // The device token exchange with audience "home-cluster-break-glass": a JWT the home
-// cluster's API server takes as cluster-admin, only while this machine holds an approved,
-// unexpired, unrevoked grant that is full break-glass or scoped to "cluster" (ATC-293): a
-// grant of any other scope never signs it. `device` is the machine's name, as its machine
-// token and OpenBao's home-cluster token name it; `grant` is the grant it rides on.
-async function mintBreakGlassToken(c: Context, subject: string, deviceName: string) {
+// cluster's API server takes as cluster-admin, only for the Claude session the exchange names
+// (its `session`, bound to the assertion), and only while that session holds an approved,
+// unexpired, unrevoked grant on this machine that is full break-glass or scoped to "cluster"
+// (ATC-293): another session's grant, or one of any other scope, never signs it. `device` is
+// the machine's name, as its machine token and OpenBao's home-cluster token name it; `grant`
+// is the grant it rides on and `session` the session it is for.
+async function mintBreakGlassToken(c: Context, subject: string, deviceName: string, rawSession: unknown) {
   try {
+    const session = parseClusterTokenSession(rawSession);
     const now = new Date();
-    const grant = (await activeBreakGlassGrants(subject, now)).find((g) => scopeSignsClusterToken(g.scope));
+    const grant = clusterTokenGrant(await activeBreakGlassGrants(subject, now), session);
     if (!grant || !grant.grantExpiresAt) {
-      throw new AzureAccessError("no_grant", 403, 'this machine has no approved grant for the home cluster: ask for the scope "cluster" with strip-owner approval --kind scoped --scope cluster --reason TEXT');
+      throw new AzureAccessError("no_grant", 403, 'this session has no approved grant for the home cluster: ask for the scope "cluster" with strip-owner approval --kind scoped --scope cluster --reason TEXT');
     }
     const ttl = breakGlassTokenTtlSeconds(grant.grantExpiresAt, now);
     if (ttl <= 0) throw new AzureAccessError("no_grant", 403, "this machine's break-glass grant has ended");
     const signed = await mintFederationJwt({
       subject, audience: BREAK_GLASS_AUDIENCE, ttlSeconds: ttl,
-      claims: { device: deviceName, grant: grant.id },
+      claims: { device: deviceName, grant: grant.id, session },
     });
     await db.update(breakGlassGrant).set({ lastTokenAt: now, tokenCount: sql`${breakGlassGrant.tokenCount} + 1` })
       .where(eq(breakGlassGrant.id, grant.id));
