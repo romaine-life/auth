@@ -276,6 +276,8 @@ export const breakGlassGrant = pgTable("break_glass_grant", {
   revokedAt: timestamp("revoked_at"),
   lastTokenAt: timestamp("last_token_at"),
   tokenCount: integer("token_count").notNull().default(0),
+  // A scoped grant's scope ("ssh upstairspc"), null for full break-glass (ATC-293).
+  scope: text("scope"),
 });
 
 // Agent device enrolment requests (src/agent-device.ts, SES-314). Created at startup by

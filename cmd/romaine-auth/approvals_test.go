@@ -185,3 +185,65 @@ func TestAContinueRequestIsFiledWithNoMinutesAndDecidedInTheWindow(t *testing.T)
 		t.Fatalf("printed %q", b.String())
 	}
 }
+
+func TestGivePrintsOneLineAndRefusesAnythingButBreakGlass(t *testing.T) {
+	old := give
+	t.Cleanup(func() { give = old })
+	var asked []string
+	give = func(_ context.Context, kind, session string, minutes int) (client.Given, error) {
+		asked = append(asked, kind, session)
+		return client.Given{Kind: kind, ID: "bg_g1", Status: "approved", Session: session, GrantExpiresAt: 1900000000}, nil
+	}
+	b := capture(t)
+	if err := runGive(context.Background(), []string{"--kind", "break-glass", "--session", "s-1", "--minutes", "240"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(b.String(), "\n") != 1 || !reflect.DeepEqual(keys(t, b.String()), []string{"grantExpiresAt", "id", "kind", "session", "status"}) {
+		t.Fatalf("printed %q", b.String())
+	}
+	for _, args := range [][]string{
+		{"--kind", "azure-access", "--session", "s-1", "--minutes", "60"},
+		{"--kind", "break-glass", "--minutes", "60"},
+		{"--kind", "break-glass", "--session", "s-1"},
+		{"--kind", "break-glass", "--session", "s-1", "--minutes", "60", "extra"},
+	} {
+		if err := runGive(context.Background(), args); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+	if len(asked) != 2 {
+		t.Fatalf("a refused give was sent: %v", asked)
+	}
+}
+
+func TestStatusAllPrintsEveryGrantAsOneArrayAndFailsWithNone(t *testing.T) {
+	b := capture(t)
+	grants := []client.BreakGlassGrant{
+		{ID: "bg_1", Kind: "scoped", Session: "s-1", GrantExpiresAt: 900, Scope: "ssh upstairspc"},
+		{ID: "aza_1", Kind: "azure", Session: "s-1", GrantExpiresAt: 100},
+	}
+	if err := printGrants("s-1", grants, true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(b.String(), "\n") != 1 {
+		t.Fatalf("printed %q", b.String())
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(b.Bytes(), &got); err != nil || len(got) != 2 || got[0]["scope"] != "ssh upstairspc" || got[0]["kind"] != "scoped" {
+		t.Fatalf("printed %q: %v", b.String(), err)
+	}
+	if _, has := got[1]["scope"]; has {
+		t.Fatalf("an Azure grant carries a scope: %v", got[1])
+	}
+	if err := printGrants("s-1", []client.BreakGlassGrant{}, true); err == nil {
+		t.Fatal("a session with no grant exits 0")
+	}
+}
+
+func TestNoWaitCarriesAScopedRequestsScope(t *testing.T) {
+	b := capture(t)
+	printJSON(Pending{Kind: "break-glass", ID: "bg_1", ApproveURL: "u", RequestExpiresAt: 1, Reason: "x", Minutes: 60, Scope: "gh romaine-life/*"})
+	if got := keys(t, b.String()); !reflect.DeepEqual(got, []string{"approveUrl", "id", "kind", "minutes", "reason", "requestExpiresAt", "scope"}) {
+		t.Fatalf("keys %v", got)
+	}
+}

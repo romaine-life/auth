@@ -27,6 +27,8 @@ type Pending struct {
 	RequestExpiresAt int64  `json:"requestExpiresAt"`
 	Reason           string `json:"reason"`
 	Minutes          int    `json:"minutes"`
+	// Scope is a scoped break-glass request's scope (ATC-293), absent for any other.
+	Scope string `json:"scope,omitempty"`
 }
 
 // Decided is the line `wait ID --json` prints once the request isn't pending: status is

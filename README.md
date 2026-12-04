@@ -463,9 +463,11 @@ requests and refusals.
 
 ```sh
 romaine-auth break-glass request --reason "move the sync runners' keys off their volumes" --session <claude-session-id> --minutes 60
-romaine-auth break-glass request --reason "..." --session <claude-session-id> --no-wait
+romaine-auth break-glass request --reason "..." --session <claude-session-id> --scope "ssh upstairspc" --no-wait
 romaine-auth break-glass wait <id> --json
 romaine-auth break-glass status --session <claude-session-id> --json
+romaine-auth break-glass status --session <claude-session-id> --json --azure --all
+romaine-auth give --kind break-glass --session <claude-session-id> --minutes 120
 romaine-auth cluster token
 ```
 
@@ -495,6 +497,48 @@ romaine-auth cluster token
    kubeconfig exec plugin, asking auth each time, never cached.
 
 Times in the answers are Unix seconds.
+
+**Scoped grants (ATC-293).** A request may name a scope, and the grant then lets its session
+past owner-guard for that alone: `scope` in the request body, `--scope TEXT` on the command
+line. Nelson's rule is that agents ask for tightly scoped grants, starting from the command
+owner-guard refused, and that full break-glass is his to give, not theirs to ask. A scope is
+`<group>` or `<group> <target>`, its groups mirroring owner-guard's service clients:
+
+| group | clients | target |
+| --- | --- | --- |
+| `ssh` | ssh, scp, sftp | host, required (`upstairspc`, `*`) |
+| `web` | curl, wget, PowerShell's web cmdlets, HTTP in a script, .NET web clients | URL host, required (`www.ups.com`, `*.ups.com`) |
+| `gh` | gh | owner/repo, required (`romaine-life/x`, `romaine-life/*`) |
+| `tea` | tea | owner/repo, required |
+| `cluster` | kubectl, helm on the home cluster | none |
+| `openproject` | raw `romaine-auth op` | none |
+| `argocd`, `tofu`, `adb` | that client (tofu covers terraform) | none |
+
+A target is 1 to 200 characters of `[A-Za-z0-9._*:/@-]`, `*` matching any run of characters;
+owner-guard does the matching. Any other scope is refused 400 `invalid_request`. A request
+without one is a full break-glass request, as before. The scope is the `scope` column of
+`break_glass_grant` (added at startup to a table made before it), and the request, status
+and wait answers carry it, null for full. `active` lists a scoped grant as `{id, kind:
+"scoped", session, grantExpiresAt, scope}`; an owner-guard that doesn't know `scoped` waives
+nothing for it. The cluster token is signed only for a full grant or one scoped to `cluster`.
+The approval page shows the scope first, and what it lets the session do.
+
+`break-glass status --session ID --json --azure --all` prints every grant the session holds,
+full, scoped and Azure, as one JSON array, and exits 1 when it holds none. Without `--all`,
+the single object stays as before for an owner-guard that reads it, and never names a scoped
+grant.
+
+**Giving break-glass.** Nelson gives a session full break-glass from that session's window
+menu, with no request from it: the window runs `romaine-auth give --kind break-glass --session
+ID --minutes N` (15 to 480), which signs a device assertion as `approve` does (Deciding from an
+approver device, below), addressed to `https://auth.romaine.life/api/approvals/give` with
+`request_hash` the hexadecimal SHA-256 of the sorted-key JSON `{kind, minutes, session}`,
+minutes as a decimal string. `POST /api/approvals/give`, `{kind: "break-glass", session,
+minutes, assertion}`, takes it only from a device on `APPROVER_DEVICES` whose sponsor is an
+administrator now, makes an approved full grant for that session on the giving PC's machine at
+once (reason "given by Nelson", decided by the sponsor), logs `[break-glass] given`, and
+answers `{kind, id, status: "approved", session, grantExpiresAt}`, which `give` prints as one
+line. Only kind `break-glass` is given.
 
 **Revoking.** The approval page of an active grant has **Revoke now**: the grant leaves
 `active` at once, so owner-guard stops letting the session past, and auth signs no more

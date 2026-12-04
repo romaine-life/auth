@@ -49,10 +49,15 @@ import {
   parseAzureAccessRequest,
 } from "./azure-access.js";
 import {
+  APPROVAL_GIVE_URL,
   BREAK_GLASS_AUDIENCE,
   BREAK_GLASS_SCHEMA_SQL,
+  breakGlassGiveHash,
   breakGlassTokenTtlSeconds,
+  parseBreakGlassGive,
   parseBreakGlassRequest,
+  scopeSignsClusterToken,
+  type BreakGlassGive,
 } from "./break-glass.js";
 import {
   CONTINUE_REQUEST_ID,
@@ -969,16 +974,19 @@ if (process.env.TEST_MODE !== "true") {
 
   // ── Break-glass on approval (src/break-glass.ts, AHT-209) ─────────────
   // POST /api/break-glass/requests   Bearer: the machine's own token
-  //   body { reason, minutes?, session }  →  { id, status, session, minutes, reason, approveUrl, requestExpiresAt }
+  //   body { reason, minutes?, session, scope? }  →  { id, status, session, minutes, reason, scope, approveUrl, requestExpiresAt }
+  //   scope is "<group>" or "<group> <target>" (src/break-glass.ts, ATC-293); without one the
+  //   request is for full break-glass, and scope answers null.
   // GET  /api/break-glass/requests/:id?wait=N   Bearer: the same machine's token
-  //   →  { id, status, device, session, reason, minutes, requestExpiresAt, grantExpiresAt, decidedBy },
+  //   →  { id, status, device, session, reason, minutes, scope, requestExpiresAt, grantExpiresAt, decidedBy },
   //   held open like Azure access's until the request is decided or the wait ends.
   // GET  /api/break-glass/active[?include=azure]   Bearer: the machine's own token
-  //   →  [{ id, kind, session, grantExpiresAt }]: its approved, unexpired, unrevoked grants,
-  //   kind "break-glass". With include=azure, its Azure grants that name a session follow, kind
-  //   "azure": owner-guard lets that session run az and kubectl by hand (AHT-225). Only a
-  //   caller that asks gets them, so an owner-guard that reads every grant as break-glass
-  //   never sees one.
+  //   →  [{ id, kind, session, grantExpiresAt, scope? }]: its approved, unexpired, unrevoked
+  //   grants, a full one kind "break-glass", a scoped one kind "scoped" with its scope (an
+  //   owner-guard that doesn't know "scoped" waives nothing for it). With include=azure, its
+  //   Azure grants that name a session follow, kind "azure": owner-guard lets that session run
+  //   az and kubectl by hand (AHT-225). Only a caller that asks gets them, so an owner-guard
+  //   that reads every grant as break-glass never sees one.
   // Times are Unix seconds. Errors are { error, reason }.
   app.post("/api/break-glass/requests", async (c) => {
     try {
@@ -991,12 +999,13 @@ if (process.env.TEST_MODE !== "true") {
       const requestExpiresAt = new Date(Date.now() + AZURE_REQUEST_PENDING_SECONDS * 1000);
       await db.insert(breakGlassGrant).values({
         id, machineSubject: machine.subject, deviceName: machine.device, session: req.session,
-        reason: req.reason, minutes: req.minutes, requestExpiresAt,
+        reason: req.reason, minutes: req.minutes, scope: req.scope, requestExpiresAt,
       });
-      log.info("[break-glass] requested", { id, device: machine.device, session: req.session, minutes: req.minutes, reason: outside(req.reason) });
+      log.info("[break-glass] requested", { id, device: machine.device, session: req.session, minutes: req.minutes,
+        scope: req.scope ?? "full", reason: outside(req.reason) });
       recordBreakGlass("request", "success");
       return c.json({
-        id, status: "pending", session: req.session, minutes: req.minutes, reason: req.reason,
+        id, status: "pending", session: req.session, minutes: req.minutes, reason: req.reason, scope: req.scope,
         approveUrl: `${ADMIN_BEARER_ISSUER}/break-glass/${id}`,
         requestExpiresAt: Math.floor(requestExpiresAt.getTime() / 1000),
       });
@@ -1030,9 +1039,10 @@ if (process.env.TEST_MODE !== "true") {
       const machine = await verifyMachineBearer(c);
       const now = new Date();
       const unix = (d: Date | null) => Math.floor((d as Date).getTime() / 1000);
-      const grants = (await activeBreakGlassGrants(machine.subject, now)).map((g) => ({
-        id: g.id, kind: "break-glass", session: g.session, grantExpiresAt: unix(g.grantExpiresAt),
-      }));
+      const grants: { id: string; kind: string; session: string; grantExpiresAt: number; scope?: string }[] =
+        (await activeBreakGlassGrants(machine.subject, now)).map((g) => g.scope === null
+          ? { id: g.id, kind: "break-glass", session: g.session, grantExpiresAt: unix(g.grantExpiresAt) }
+          : { id: g.id, kind: "scoped", session: g.session, grantExpiresAt: unix(g.grantExpiresAt), scope: g.scope });
       if (c.req.query("include") === "azure") {
         for (const g of await activeAzureGrants(machine.subject, now)) {
           if (g.session) grants.push({ id: g.id, kind: "azure", session: g.session, grantExpiresAt: unix(g.grantExpiresAt) });
@@ -1233,6 +1243,7 @@ if (process.env.TEST_MODE !== "true") {
       (req.kind === "break-glass" ? breakGlassDecisions : azureDecisions).notify(req.id);
       log.info(req.kind === "break-glass" ? `[break-glass] ${req.decision === "approve" ? "approved" : "denied"}` : "azure access decided",
         { id: req.id, decision: req.decision, device: decided.row.deviceName, session: decided.row.session ?? "",
+          ...("scope" in decided.row ? { scope: decided.row.scope ?? "full" } : {}),
           administrator: sponsor.email, approver: dev.name });
       recordDecision(req.kind, req.decision);
       const grantExpiresAt = decided.row.grantExpiresAt ? Math.floor(decided.row.grantExpiresAt.getTime() / 1000) : null;
@@ -1245,6 +1256,65 @@ if (process.env.TEST_MODE !== "true") {
       }
       log.error("approval decision failed", { kind: req?.kind ?? "", ...attemptFields(attempt), error: errorText(e) });
       if (req) recordDecision(req.kind, "internal");
+      return c.json({ error: "internal error", reason: "internal" }, 500);
+    }
+  });
+
+  // ── Nelson giving a session break-glass from its window (src/break-glass.ts, ATC-293) ──
+  // POST /api/approvals/give
+  //   body { kind: "break-glass", session, minutes, assertion }
+  //   →  { kind, id, status: "approved", session, grantExpiresAt }
+  //   Break-glass is Nelson's to give, not a session's to ask: the window's break-glass command
+  //   runs `romaine-auth give`, whose assertion is the decide route's (an approver device whose
+  //   sponsor is an administrator now) but aud = APPROVAL_GIVE_URL and request_hash =
+  //   breakGlassGiveHash({kind, minutes, session}). It makes an approved full grant for that
+  //   session on the giving PC's machine at once, decided by the sponsor, which owner-guard
+  //   there reads from /api/break-glass/active like any other. Times are Unix seconds.
+  app.post("/api/approvals/give", async (c) => {
+    let give: BreakGlassGive | undefined;
+    const attempt: Record<string, string> = {};
+    try {
+      const body = await readJsonObject(c).catch((e: Error) => {
+        throw new AzureAccessError("invalid_request", 400, e.message);
+      });
+      give = parseBreakGlassGive(body);
+      const dev = await verifyDeviceAssertion(body.assertion, {
+        findDevice: findStoredDevice,
+        claimJti: deviceAssertionJtis,
+        now: () => Math.floor(Date.now() / 1000),
+        requestHash: breakGlassGiveHash(give),
+        audience: APPROVAL_GIVE_URL,
+      });
+      attempt.device = dev.name;
+      checkApproverDevice(dev);
+      // The sponsor's role is read now, as for a decision, so a demoted administrator's devices
+      // stop giving.
+      const [sponsor] = await db.select().from(user).where(eq(user.id, dev.userId)).limit(1);
+      if (!sponsor || sponsor.role !== "admin") {
+        throw new ApprovalError("not_approver", 403, `${dev.name}'s sponsor isn't an administrator`);
+      }
+      const id = `bg_${randomUrlToken(12)}`;
+      const now = new Date();
+      const grantExpiresAt = new Date(now.getTime() + give.minutes * 60 * 1000);
+      await db.insert(breakGlassGrant).values({
+        id, machineSubject: machineIdentity(dev.userId, dev.name).id, deviceName: dev.name, session: give.session,
+        reason: "given by Nelson", minutes: give.minutes, status: "approved", requestExpiresAt: now,
+        decidedAt: now, decidedByEmail: sponsor.email, grantExpiresAt, scope: null,
+      });
+      log.info("[break-glass] given", { id, device: dev.name, session: give.session, minutes: give.minutes,
+        administrator: sponsor.email, approver: dev.name });
+      recordBreakGlass("give", "success");
+      return c.json({ kind: "break-glass", id, status: "approved", session: give.session,
+        grantExpiresAt: Math.floor(grantExpiresAt.getTime() / 1000) });
+    } catch (e) {
+      if (e instanceof ApprovalError || e instanceof DeviceError || e instanceof AzureAccessError) {
+        log.warn("[break-glass] give refused", { session: outside(give?.session ?? ""), ...attemptFields(attempt),
+          reason: e.reason, error: outside(e.message) });
+        recordBreakGlass("give", e.reason);
+        return c.json({ error: e.message, reason: e.reason }, e.status);
+      }
+      log.error("[break-glass] give failed", { ...attemptFields(attempt), error: errorText(e) });
+      recordBreakGlass("give", "internal");
       return c.json({ error: "internal error", reason: "internal" }, 500);
     }
   });
@@ -1444,6 +1514,7 @@ function breakGlassGrantJson(row: BreakGlassGrantRow) {
     session: row.session,
     reason: row.reason,
     minutes: row.minutes,
+    scope: row.scope,
     requestExpiresAt: toUnix(row.requestExpiresAt),
     grantExpiresAt: toUnix(row.grantExpiresAt),
     decidedBy: row.decidedByEmail,
@@ -1551,14 +1622,15 @@ async function decideAgentDevice(id: string, decision: "approve" | "deny", email
 
 // The device token exchange with audience "home-cluster-break-glass": a JWT the home
 // cluster's API server takes as cluster-admin, only while this machine holds an approved,
-// unexpired, unrevoked break-glass grant. `device` is the machine's name, as its machine
+// unexpired, unrevoked grant that is full break-glass or scoped to "cluster" (ATC-293): a
+// grant of any other scope never signs it. `device` is the machine's name, as its machine
 // token and OpenBao's home-cluster token name it; `grant` is the grant it rides on.
 async function mintBreakGlassToken(c: Context, subject: string, deviceName: string) {
   try {
     const now = new Date();
-    const [grant] = await activeBreakGlassGrants(subject, now);
+    const grant = (await activeBreakGlassGrants(subject, now)).find((g) => scopeSignsClusterToken(g.scope));
     if (!grant || !grant.grantExpiresAt) {
-      throw new AzureAccessError("no_grant", 403, "this machine has no approved break-glass grant: request it with romaine-auth break-glass request");
+      throw new AzureAccessError("no_grant", 403, 'this machine has no approved grant for the home cluster: ask for the scope "cluster" with strip-owner approval --kind scoped --scope cluster --reason TEXT');
     }
     const ttl = breakGlassTokenTtlSeconds(grant.grantExpiresAt, now);
     if (ttl <= 0) throw new AzureAccessError("no_grant", 403, "this machine's break-glass grant has ended");
@@ -1568,7 +1640,7 @@ async function mintBreakGlassToken(c: Context, subject: string, deviceName: stri
     });
     await db.update(breakGlassGrant).set({ lastTokenAt: now, tokenCount: sql`${breakGlassGrant.tokenCount} + 1` })
       .where(eq(breakGlassGrant.id, grant.id));
-    log.info("[break-glass] token minted", { grant: grant.id, device: deviceName, session: grant.session, exp: signed.exp });
+    log.info("[break-glass] token minted", { grant: grant.id, scope: grant.scope ?? "full", device: deviceName, session: grant.session, exp: signed.exp });
     recordBreakGlass("token", "success");
     recordDevice("token", "success_break_glass");
     return c.json({
@@ -4582,19 +4654,32 @@ app.post("/break-glass/:id", async (c) => {
   }
   breakGlassDecisions.notify(id);
   log.info(`[break-glass] ${decision === "approve" ? "approved" : decision === "deny" ? "denied" : "revoked"}`,
-    { id, device: row.deviceName, session: row.session, administrator: admin.email });
+    { id, device: row.deviceName, session: row.session, scope: row.scope ?? "full", administrator: admin.email });
   recordBreakGlass("decide", decision);
   return c.html(breakGlassPage(updated[0], breakGlassMessage(updated[0])));
 });
 
+// What a grant lets its session do: a scoped one only its scope (ATC-293), and the cluster
+// token only when that scope is "cluster".
+function breakGlassAccess(row: BreakGlassGrantRow): string {
+  if (row.scope === null) return "past owner-guard for every service, and cluster-admin on the home cluster";
+  if (row.scope === "cluster") return "kubectl and helm on the home cluster past owner-guard, as cluster-admin";
+  return `${row.scope} past owner-guard, and nothing else`;
+}
+
 function breakGlassMessage(row: BreakGlassGrantRow): string {
   const status = effectiveStatus(row, new Date());
   const until = row.grantExpiresAt ? `${row.grantExpiresAt.toISOString().slice(11, 16)} UTC` : "";
+  const cluster = scopeSignsClusterToken(row.scope);
   switch (status) {
-    case "pending": return `A Claude session on ${row.deviceName} is asking for cluster-admin on the home cluster for ${row.minutes} minutes.`;
-    case "approved": return `Approved by ${row.decidedByEmail}: the session on ${row.deviceName} is past owner-guard, cluster-admin on the home cluster, until ${until}.`;
+    case "pending": return row.scope === null
+      ? `A Claude session on ${row.deviceName} is asking for full break-glass, cluster-admin on the home cluster included, for ${row.minutes} minutes.`
+      : `A Claude session on ${row.deviceName} is asking for ${row.scope} for ${row.minutes} minutes.`;
+    case "approved": return `Approved by ${row.decidedByEmail}: the session on ${row.deviceName} has ${breakGlassAccess(row)}, until ${until}.`;
     case "denied": return `Denied by ${row.decidedByEmail}.`;
-    case "revoked": return `Revoked by ${row.decidedByEmail}: owner-guard is back and no new cluster tokens are signed. One already signed lasts until it ends, within 10 minutes.`;
+    case "revoked": return cluster
+      ? `Revoked by ${row.decidedByEmail}: owner-guard is back and no new cluster tokens are signed. One already signed lasts until it ends, within 10 minutes.`
+      : `Revoked by ${row.decidedByEmail}: owner-guard refuses ${row.scope} again.`;
     default: return row.grantExpiresAt ? `This grant ended at ${until}.` : "This request expired without a decision.";
   }
 }
@@ -4606,12 +4691,14 @@ function breakGlassPage(row: BreakGlassGrantRow | null, message: string) {
     <main class="main">
       <div class="vk-card">
         <div class="iris-wrap">${IRIS}</div>
-        <h1>Break-glass</h1>
-        <p class="subtitle">A Claude session's request</p>
+        <h1>${row?.scope ?? "Break-glass"}</h1>
+        <p class="subtitle">${row?.scope ? "A Claude session's scoped request" : "A Claude session's request"}</p>
         <p class="lede">${message}</p>
         ${row ? html`
           <div class="admin-card">
             <div class="admin-grid">
+              <label>Scope</label>
+              <input readonly value="${row.scope ?? "full break-glass"}" />
               <label>Machine</label>
               <input readonly value="${row.deviceName}" />
               <label>Session</label>
@@ -4623,14 +4710,14 @@ function breakGlassPage(row: BreakGlassGrantRow | null, message: string) {
               <label>Status</label>
               <input readonly value="${status}" />
               <label>Access</label>
-              <input readonly value="past owner-guard, and cluster-admin on the home cluster" />
+              <input readonly value="${breakGlassAccess(row)}" />
             </div>
           </div>
         ` : html``}
         ${row && status === "pending" ? html`
           <form class="signin-stack" method="POST" action="/break-glass/${row.id}">
             <button class="signin-btn" type="submit" name="decision" value="approve">
-              <span class="signin-label">Approve break-glass</span>
+              <span class="signin-label">${row.scope ? `Approve ${row.scope}` : "Approve break-glass"}</span>
               <span class="signin-meta">${row.minutes} min</span>
             </button>
             <button class="signin-btn" type="submit" name="decision" value="deny">

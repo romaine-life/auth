@@ -232,7 +232,8 @@ export function recordAzureAccess(action: "request" | "status" | "decide" | "tok
 }
 
 // Break-glass on approval (src/break-glass.ts, AHT-209): requests filed, status and active
-// checks, decisions and revokes made, and cluster tokens minted, by outcome.
+// checks, decisions and revokes made, grants Nelson gave (ATC-293), and cluster tokens minted,
+// by outcome.
 const authBreakGlassTotal = new Counter({
   name: "auth_break_glass_total",
   help: "Break-glass requests, checks, decisions and cluster token mints, labeled by action and outcome.",
@@ -240,7 +241,7 @@ const authBreakGlassTotal = new Counter({
   registers: [registry],
 });
 
-export function recordBreakGlass(action: "request" | "status" | "active" | "decide" | "token", result: string): void {
+export function recordBreakGlass(action: "request" | "status" | "active" | "decide" | "give" | "token", result: string): void {
   authBreakGlassTotal.labels(action, result).inc();
 }
 

@@ -99,3 +99,40 @@ func TestDecideRefusesAnUnknownKindOrDecisionUnsent(t *testing.T) {
 		t.Fatal("a refused decision was sent")
 	}
 }
+
+// Nelson's give (ATC-293) is signed like a decision, for the give endpoint.
+func TestGiveSignsTheGrantForTheGiveEndpoint(t *testing.T) {
+	const session = "0f8e2c1a-5b7d-4e2f-9a31-6c4d8b2e7f10"
+	seen := decideFixture(t, 200, `{"kind":"break-glass","id":"bg_g1","status":"approved","session":"`+session+`","grantExpiresAt":1900000000}`)
+	got, err := Give(context.Background(), KindBreakGlass, session, 120)
+	if err != nil || got.ID != "bg_g1" || got.Status != "approved" || got.GrantExpiresAt != 1900000000 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	r := *seen
+	if r.Method != "POST" || r.URL.String() != GiveURL || r.Header.Get("Authorization") != "" {
+		t.Fatalf("sent %s %s with Authorization %q", r.Method, r.URL, r.Header.Get("Authorization"))
+	}
+	var body map[string]any
+	json.NewDecoder(r.Body).Decode(&body)
+	if body["kind"] != "break-glass" || body["session"] != session || body["minutes"] != float64(120) {
+		t.Fatalf("body %v", body)
+	}
+	payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(body["assertion"].(string), ".")[1])
+	var claims map[string]any
+	json.Unmarshal(payload, &claims)
+	// The same vector is in src/break-glass.test.ts: both sides must hash the same bytes.
+	if claims["aud"] != "https://auth.romaine.life/api/approvals/give" ||
+		claims["request_hash"] != "f38706166fa889af8fa567741e01776672fdab574ac1885ec68a52c2826b4c20" {
+		t.Fatalf("claims %v", claims)
+	}
+}
+
+func TestGiveRefusesAnotherKindUnsentAndAnUnapprovedAnswer(t *testing.T) {
+	seen := decideFixture(t, 200, `{"kind":"break-glass","id":"","status":"pending"}`)
+	if _, err := Give(context.Background(), KindAzureAccess, "s-1", 60); err == nil || *seen != nil {
+		t.Fatalf("kind azure-access: %v, sent %v", err, *seen != nil)
+	}
+	if _, err := Give(context.Background(), KindBreakGlass, "s-1", 60); err == nil {
+		t.Fatal("an answer that isn't an approved grant was taken as one")
+	}
+}

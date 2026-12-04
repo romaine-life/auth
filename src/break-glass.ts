@@ -13,30 +13,126 @@
 //
 // It runs on Azure access's grant machinery (src/azure-access.ts): the same request rules
 // (a reason, 15 to 480 minutes, 60 by default), statuses, held status requests and refusals.
+//
+// Scoped grants (ATC-293): a request may name a scope, one group of owner-guard's service
+// clients and, for most, a target ("ssh upstairspc", "gh romaine-life/*", "cluster"). The
+// grant then lets the session run only that past owner-guard (owner-guard does the matching),
+// and the cluster token is signed only for a full grant or one scoped to "cluster". A request
+// without a scope is a full break-glass request (phase 1). A full grant is also what Nelson
+// gives a session from its window (POST /api/approvals/give), with no request from it.
 
-import { AzureAccessError, parseAzureAccessRequest, SESSION_ID } from "./azure-access.js";
+import { createHash } from "node:crypto";
+import { AZURE_GRANT_MAX_MINUTES, AZURE_GRANT_MIN_MINUTES, AzureAccessError, parseAzureAccessRequest, SESSION_ID } from "./azure-access.js";
 
 /** The audience of the cluster's break-glass token, which its API server requires. */
 export const BREAK_GLASS_AUDIENCE = "home-cluster-break-glass";
 /** A cluster token lives at most this long, and never past its grant. */
 export const BREAK_GLASS_TOKEN_TTL_SECONDS = 10 * 60;
 
-/** A Claude session id: a UUID today; kept to characters safe in a log line and a page. */
+/** The scope whose grant lets the machine sign the home cluster's token. */
+export const CLUSTER_SCOPE = "cluster";
+
+/** A scope's groups, mirroring owner-guard's service clients (its src/service.rs), and
+ *  whether each needs a target: ssh's host, web's URL host, gh's and tea's owner/repo. The
+ *  rest name one client, or a set with no single target. */
+export const SCOPE_GROUPS: Readonly<Record<string, { target: boolean }>> = {
+  ssh: { target: true },
+  web: { target: true },
+  gh: { target: true },
+  tea: { target: true },
+  cluster: { target: false },
+  openproject: { target: false },
+  argocd: { target: false },
+  tofu: { target: false },
+  adb: { target: false },
+};
+
+/** A target: 1 to 200 characters a host, URL host or owner/repo is written in, with `*`
+ *  matching any run of characters. */
+const SCOPE_TARGET = /^[A-Za-z0-9._*:/@-]{1,200}$/;
+
+/** A scope as a request names it, `<group>` or `<group> <target>`, normalized to one space
+ *  between them; any other is refused 400 invalid_request. */
+export function parseScope(raw: unknown): string {
+  const words = typeof raw === "string" ? raw.trim().split(/\s+/) : [];
+  const [group, target, ...rest] = words;
+  const rule = group && Object.hasOwn(SCOPE_GROUPS, group) ? SCOPE_GROUPS[group] : undefined;
+  if (!rule || rest.length > 0) {
+    throw new AzureAccessError("invalid_request", 400,
+      `scope must be "<group>" or "<group> <target>", the group one of ${Object.keys(SCOPE_GROUPS).join(", ")}`);
+  }
+  if (rule.target && target === undefined) {
+    throw new AzureAccessError("invalid_request", 400, `scope "${group}" needs a target: "${group} <target>"`);
+  }
+  if (!rule.target && target !== undefined) {
+    throw new AzureAccessError("invalid_request", 400, `scope "${group}" takes no target`);
+  }
+  if (target !== undefined && !SCOPE_TARGET.test(target)) {
+    throw new AzureAccessError("invalid_request", 400, "a scope's target is 1 to 200 characters of letters, digits and . _ * : / @ -");
+  }
+  return target === undefined ? group : `${group} ${target}`;
+}
+
+/** Whether a grant of this scope (null: a full grant) lets the machine's device-token
+ *  exchange sign the home cluster's cluster-admin token. */
+export function scopeSignsClusterToken(scope: string | null): boolean {
+  return scope === null || scope === CLUSTER_SCOPE;
+}
 
 export interface BreakGlassRequest {
   reason: string;
   minutes: number;
   session: string;
+  /** null for a full break-glass request. */
+  scope: string | null;
 }
 
-/** The request a machine files: a reason, a duration in minutes, and the Claude session the
- *  grant is for. Refusals are AzureAccessError, as for every grant route. */
+/** The request a machine files: a reason, a duration in minutes, the Claude session the
+ *  grant is for, and optionally its scope. Refusals are AzureAccessError, as for every grant
+ *  route. */
 export function parseBreakGlassRequest(body: Record<string, unknown>): BreakGlassRequest {
   const { reason, minutes } = parseAzureAccessRequest({ ...body, session: undefined });
-  const session = typeof body.session === "string" ? body.session.trim() : "";
+  const session = parseSession(body.session);
+  const scope = body.scope === undefined || body.scope === null ? null : parseScope(body.scope);
+  return { reason, minutes, session, scope };
+}
+
+/** A Claude session id: a UUID today; kept to characters safe in a log line and a page. */
+function parseSession(raw: unknown): string {
+  const session = typeof raw === "string" ? raw.trim() : "";
   if (!session) throw new AzureAccessError("invalid_request", 400, "session is required: the Claude session id the grant is for");
   if (!SESSION_ID.test(session)) throw new AzureAccessError("invalid_request", 400, "session isn't a Claude session id");
-  return { reason, minutes, session };
+  return session;
+}
+
+/** Where a give's device assertion is addressed. */
+export const APPROVAL_GIVE_URL = "https://auth.romaine.life/api/approvals/give";
+
+export interface BreakGlassGive {
+  kind: "break-glass";
+  session: string;
+  minutes: number;
+}
+
+/** What Nelson gives from a session's window (POST /api/approvals/give): full break-glass for
+ *  that session, for 15 to 480 minutes. Only kind "break-glass". */
+export function parseBreakGlassGive(body: Record<string, unknown>): BreakGlassGive {
+  if (body.kind !== "break-glass") throw new AzureAccessError("invalid_request", 400, 'kind must be "break-glass"');
+  const session = parseSession(body.session);
+  const { minutes } = body;
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < AZURE_GRANT_MIN_MINUTES || minutes > AZURE_GRANT_MAX_MINUTES) {
+    throw new AzureAccessError("invalid_request", 400, `minutes must be a whole number from ${AZURE_GRANT_MIN_MINUTES} to ${AZURE_GRANT_MAX_MINUTES}`);
+  }
+  return { kind: "break-glass", session, minutes };
+}
+
+/** The request_hash a give's assertion must carry: the hexadecimal SHA-256 of the sorted-key
+ *  JSON {kind, minutes, session}, minutes as a decimal string, as Go's client signs a
+ *  map[string]string. */
+export function breakGlassGiveHash(give: BreakGlassGive): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ kind: give.kind, minutes: String(give.minutes), session: give.session }))
+    .digest("hex");
 }
 
 /** How long a cluster token minted now may live: ten minutes, or less when the grant ends
@@ -66,4 +162,5 @@ CREATE TABLE IF NOT EXISTS "break_glass_grant" (
   "token_count" integer NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS "break_glass_grant_machine" ON "break_glass_grant" ("machine_subject", "status");
+ALTER TABLE "break_glass_grant" ADD COLUMN IF NOT EXISTS "scope" text;
 `;

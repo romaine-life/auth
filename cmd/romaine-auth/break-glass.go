@@ -12,7 +12,7 @@ import (
 	"github.com/romaine-life/auth/internal/client"
 )
 
-const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--minutes N] [--no-wait] (ask for a grant and wait for the decision; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session)"
+const breakGlassUsage = "use break-glass request --reason TEXT --session ID [--scope TEXT] [--minutes N] [--no-wait] (ask for a grant and wait for the decision; --scope asks for that scope alone, \"<group>\" or \"<group> <target>\"; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes, scope} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] [--all] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session; --all prints every grant it holds, scoped ones included, --json as one array)"
 
 // runBreakGlass is `romaine-auth break-glass`: a Claude session's grant past owner-guard, as
 // cluster-admin on the home cluster, on an administrator's approval (AHT-209).
@@ -26,6 +26,7 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		reason := flags.String("reason", "", "what the grant is for, shown to the approver (required)")
 		session := flags.String("session", "", "the Claude session id the grant is for (required)")
 		minutes := flags.Int("minutes", 60, "how long the grant lasts, 15 to 480")
+		scope := flags.String("scope", "", "the scope asked for, \"<group>\" or \"<group> <target>\" (\"ssh upstairspc\", \"cluster\"); without it, full break-glass (ATC-293)")
 		noWait := flags.Bool("no-wait", false, "file the request, print it as one JSON line and return (AGT-74)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -33,16 +34,21 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		if strings.TrimSpace(*reason) == "" || strings.TrimSpace(*session) == "" || flags.NArg() != 0 {
 			return errors.New("break-glass request requires --reason TEXT and --session ID")
 		}
-		req, err := client.RequestBreakGlass(ctx, *reason, *session, *minutes)
+		req, err := client.RequestBreakGlass(ctx, *reason, *session, *minutes, strings.TrimSpace(*scope))
 		if err != nil {
 			return err
 		}
 		if *noWait {
 			return printJSON(Pending{Kind: client.KindBreakGlass, ID: req.ID, ApproveURL: req.ApproveURL,
-				RequestExpiresAt: req.RequestExpiresAt, Reason: requestReason(req.Reason, *reason), Minutes: req.Minutes})
+				RequestExpiresAt: req.RequestExpiresAt, Reason: requestReason(req.Reason, *reason), Minutes: req.Minutes,
+				Scope: req.Scope})
 		}
-		fmt.Fprintf(os.Stderr, "Requested break-glass for %d minutes. Approve it at %s (the request lapses at %s).\n",
-			req.Minutes, req.ApproveURL, client.FormatUnix(req.RequestExpiresAt))
+		what := "break-glass"
+		if req.Scope != "" {
+			what = req.Scope
+		}
+		fmt.Fprintf(os.Stderr, "Requested %s for %d minutes. Approve it at %s (the request lapses at %s).\n",
+			what, req.Minutes, req.ApproveURL, client.FormatUnix(req.RequestExpiresAt))
 		fmt.Fprintln(os.Stderr, "Waiting for the decision...")
 		decided, err := client.WaitBreakGlass(ctx, req.ID)
 		if err != nil {
@@ -58,13 +64,21 @@ func runBreakGlass(ctx context.Context, args []string) error {
 	case "status":
 		flags := flag.NewFlagSet("break-glass status", flag.ContinueOnError)
 		session := flags.String("session", "", "the Claude session id (required)")
-		asJSON := flags.Bool("json", false, "print the grant as JSON: {id, kind, session, grantExpiresAt}")
+		asJSON := flags.Bool("json", false, "print the grant as JSON: {id, kind, session, grantExpiresAt}, with --all an array of them")
 		azure := flags.Bool("azure", false, "count an Azure grant naming the session, kind \"azure\" (AHT-225)")
+		all := flags.Bool("all", false, "every grant the session holds, scoped ones (kind \"scoped\", with scope) included (ATC-293)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		if strings.TrimSpace(*session) == "" || flags.NArg() != 0 {
 			return errors.New("break-glass status requires --session ID")
+		}
+		if *all {
+			grants, err := client.SessionGrants(ctx, strings.TrimSpace(*session), *azure)
+			if err != nil {
+				return err
+			}
+			return printGrants(*session, grants, *asJSON)
 		}
 		grant, err := client.SessionBreakGlass(ctx, strings.TrimSpace(*session), *azure)
 		if err != nil {
@@ -88,6 +102,50 @@ func runBreakGlass(ctx context.Context, args []string) error {
 		return errors.New(breakGlassUsage)
 	}
 }
+
+// printGrants is `break-glass status --all`: every grant the session holds, as one JSON array
+// or a line each, and an error (exit 1) when it holds none.
+func printGrants(session string, grants []client.BreakGlassGrant, asJSON bool) error {
+	if len(grants) == 0 {
+		return fmt.Errorf("session %s has no active grant", session)
+	}
+	if asJSON {
+		return printJSON(grants)
+	}
+	for _, g := range grants {
+		what := map[string]string{"break-glass": "Break-glass grant", "azure": "Azure grant", "scoped": "Grant for " + g.Scope}[g.Kind]
+		if what == "" {
+			what = g.Kind + " grant"
+		}
+		fmt.Fprintf(out, "%s %s for session %s until %s.\n", what, g.ID, g.Session, client.FormatUnix(g.GrantExpiresAt))
+	}
+	return nil
+}
+
+// runGive is `romaine-auth give --kind break-glass --session ID --minutes N`: Nelson giving a
+// session full break-glass from its window's menu (ATC-293), signed with this PC's device key.
+// It prints auth's answer as one JSON line, {kind, id, status, session, grantExpiresAt}, and
+// exits 0 on a grant.
+func runGive(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("give", flag.ContinueOnError)
+	kind := flags.String("kind", "", "break-glass (required)")
+	session := flags.String("session", "", "the Claude session id given it (required)")
+	minutes := flags.Int("minutes", 0, "how long the grant lasts, 15 to 480 (required)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *kind != client.KindBreakGlass || strings.TrimSpace(*session) == "" || *minutes == 0 || flags.NArg() != 0 {
+		return errors.New("give --kind break-glass --session ID --minutes N")
+	}
+	g, err := give(ctx, *kind, strings.TrimSpace(*session), *minutes)
+	if err != nil {
+		return err
+	}
+	return printJSON(g)
+}
+
+// give is how runGive reaches auth; tests replace it.
+var give = client.Give
 
 // runCluster is `romaine-auth cluster token`: the home cluster's break-glass token as a
 // kubeconfig exec plugin's ExecCredential, while this machine holds an active grant.

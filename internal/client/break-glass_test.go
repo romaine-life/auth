@@ -13,7 +13,7 @@ import (
 
 func TestBreakGlassRequestSendsSessionWithMachineToken(t *testing.T) {
 	seen := azureFixture(t, `{"id":"bg_1","status":"pending","session":"s-1","minutes":60,"approveUrl":"https://auth.romaine.life/break-glass/bg_1","requestExpiresAt":1900000000}`)
-	req, err := RequestBreakGlass(context.Background(), "move the runner keys", "s-1", 60)
+	req, err := RequestBreakGlass(context.Background(), "move the runner keys", "s-1", 60, "")
 	if err != nil || req.ID != "bg_1" || req.ApproveURL != "https://auth.romaine.life/break-glass/bg_1" || req.RequestExpiresAt != 1900000000 {
 		t.Fatalf("got %+v, %v", req, err)
 	}
@@ -25,6 +25,42 @@ func TestBreakGlassRequestSendsSessionWithMachineToken(t *testing.T) {
 	json.NewDecoder(r.Body).Decode(&body)
 	if body["reason"] != "move the runner keys" || body["session"] != "s-1" || body["minutes"] != float64(60) {
 		t.Fatalf("body %v", body)
+	}
+	if _, sent := body["scope"]; sent {
+		t.Fatalf("a full request sent a scope: %v", body)
+	}
+}
+
+func TestBreakGlassRequestSendsItsScope(t *testing.T) {
+	seen := azureFixture(t, `{"id":"bg_1","status":"pending","session":"s-1","minutes":60,"scope":"ssh upstairspc"}`)
+	req, err := RequestBreakGlass(context.Background(), "x", "s-1", 60, "ssh upstairspc")
+	if err != nil || req.Scope != "ssh upstairspc" {
+		t.Fatalf("got %+v, %v", req, err)
+	}
+	var body map[string]any
+	json.NewDecoder((*seen)[0].Body).Decode(&body)
+	if body["scope"] != "ssh upstairspc" {
+		t.Fatalf("body %v", body)
+	}
+}
+
+// The single grant an owner-guard that predates scoped grants reads is never a scoped one;
+// every grant, scoped ones included, is SessionGrants' (ATC-293).
+func TestSessionBreakGlassNeverReturnsAScopedGrant(t *testing.T) {
+	answer := `[{"id":"bg_1","kind":"scoped","scope":"ssh upstairspc","session":"s-1","grantExpiresAt":900},{"id":"aza_1","kind":"azure","session":"s-1","grantExpiresAt":100},{"id":"bg_2","kind":"scoped","scope":"cluster","session":"s-2","grantExpiresAt":900}]`
+	scopedOnly := `[{"id":"bg_1","kind":"scoped","scope":"ssh upstairspc","session":"s-1","grantExpiresAt":900}]`
+	azureFixture(t, answer, scopedOnly, answer)
+	got, err := SessionBreakGlass(context.Background(), "s-1", true)
+	if err != nil || got == nil || got.ID != "aza_1" {
+		t.Fatalf("with a scoped and an Azure grant got %+v, %v", got, err)
+	}
+	got, err = SessionBreakGlass(context.Background(), "s-1", true)
+	if err != nil || got != nil {
+		t.Fatalf("with a scoped grant alone got %+v, %v", got, err)
+	}
+	all, err := SessionGrants(context.Background(), "s-1", true)
+	if err != nil || len(all) != 2 || all[0].ID != "bg_1" || all[0].Kind != "scoped" || all[0].Scope != "ssh upstairspc" || all[1].ID != "aza_1" {
+		t.Fatalf("every grant of s-1: %+v, %v", all, err)
 	}
 }
 
