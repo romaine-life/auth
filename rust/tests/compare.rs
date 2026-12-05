@@ -5,7 +5,8 @@
 //! This one program plays every part. Copied as `ssh`, `sshd`, `az`, `tailscale`, `open`, `id`
 //! and `systemctl` into a case's `bin` folder, it is that program: it writes what it was run
 //! with to the case's log and answers from the case's script. Run by `cargo test`, it is the
-//! driver: it serves auth's, OpenBao's, OpenProject's and Tailscale's APIs on 127.0.0.1:47390,
+//! driver: it serves auth's, OpenBao's, OpenProject's and Tailscale's APIs on 127.0.0.1:47390 (29390 on
+//! Linux, below its ephemeral ports),
 //! runs every case in `compare/cases.rs` in a sandbox of its own (its home, config folder,
 //! temporary folder and sshd folder), and records the exit code, standard output and error,
 //! every request each service got, every stand-in program run, and every file left behind.
@@ -36,22 +37,35 @@ use serde_json::{Value, json};
 
 pub use cases::{Case, Reply, Route};
 
-pub const PORT: u16 = 47390;
+/// The stand-in services' port: outside the system's range for outgoing connections' own
+/// ports (Windows 49152 and up, Linux 32768 to 60999), so nothing else takes it.
+pub const PORT: u16 = if cfg!(windows) { 47390 } else { 29390 };
+
+/// The port a build for `goos` serves its stand-ins on (a Go build for Linux is made on
+/// Windows).
+fn port_for(goos: &str) -> u16 {
+    if goos == "windows" { 47390 } else { 29390 }
+}
 const GO_REF_DEFAULT: &str = "e35752f";
 const AUTH_CLIENT_TAG: &str = "v0.1.11";
 
 /// The services' addresses in both builds.
-const PATCHES: [(&str, &str); 3] = [
-    ("https://auth.romaine.life", "http://127.0.0.1:47390/auth"),
-    (
-        "https://bao.home.romaine.life",
-        "http://127.0.0.1:47390/bao",
-    ),
-    (
-        "https://openproject.home.romaine.life",
-        "http://127.0.0.1:47390/op",
-    ),
-];
+fn patches(port: u16) -> [(&'static str, String); 3] {
+    [
+        (
+            "https://auth.romaine.life",
+            format!("http://127.0.0.1:{port}/auth"),
+        ),
+        (
+            "https://bao.home.romaine.life",
+            format!("http://127.0.0.1:{port}/bao"),
+        ),
+        (
+            "https://openproject.home.romaine.life",
+            format!("http://127.0.0.1:{port}/op"),
+        ),
+    ]
+}
 
 const STANDINS: [&str; 7] = ["ssh", "sshd", "az", "tailscale", "open", "id", "systemctl"];
 
@@ -98,8 +112,8 @@ fn run_ok(cmd: &mut Command, what: &str) {
 // ------------------------------------------------------------------ building both programs
 
 /// auth-client's source at the tag both take, with the services' addresses patched.
-fn patched_auth_client() -> PathBuf {
-    let dir = work().join("auth-client");
+fn patched_auth_client(port: u16) -> PathBuf {
+    let dir = work().join(format!("auth-client-{port}"));
     if !dir.join(".patched").exists() {
         let _ = std::fs::remove_dir_all(&dir);
         run_ok(
@@ -116,14 +130,14 @@ fn patched_auth_client() -> PathBuf {
                 .arg(&dir),
             "cloning auth-client",
         );
-        patch_tree(&dir, &["go", "rs"]);
+        patch_tree(&dir, &["go", "rs"], port);
         std::fs::write(dir.join(".patched"), "").unwrap();
     }
     dir
 }
 
 /// Every source file under `dir` with the services' addresses at the stand-in.
-fn patch_tree(dir: &Path, exts: &[&str]) {
+fn patch_tree(dir: &Path, exts: &[&str], port: u16) {
     for entry in walk(dir) {
         let ext = entry
             .extension()
@@ -134,8 +148,8 @@ fn patch_tree(dir: &Path, exts: &[&str]) {
         }
         let text = std::fs::read_to_string(&entry).unwrap_or_default();
         let mut patched = text.clone();
-        for (from, to) in PATCHES {
-            patched = patched.replace(from, to);
+        for (from, to) in patches(port) {
+            patched = patched.replace(from, &to);
         }
         if patched != text {
             std::fs::write(&entry, patched).unwrap();
@@ -176,7 +190,7 @@ fn build_rust() -> PathBuf {
     if let Ok(p) = std::env::var("AUTH_COMPARE_RUST") {
         return PathBuf::from(p);
     }
-    let client = patched_auth_client();
+    let client = patched_auth_client(PORT);
     let ws = work().join("rust-build");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -294,7 +308,9 @@ fn build_go(out: &Path) {
         Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(&src),
         "tar",
     );
-    patch_tree(&src, &["go"]);
+    let goos = std::env::var("GOOS").unwrap_or_else(|_| os().to_string());
+    let port = port_for(&goos);
+    patch_tree(&src, &["go"], port);
     let client = src.join("internal/client");
     std::fs::write(client.join("compare_seams.go"), GO_SEAMS).unwrap();
     edit(
@@ -312,7 +328,7 @@ fn build_go(out: &Path) {
         "\"/usr/bin/id\"",
         "compareID()",
     );
-    let ac = patched_auth_client();
+    let ac = patched_auth_client(port);
     run_ok(
         Command::new("go")
             .current_dir(&src)
@@ -845,7 +861,7 @@ fn run_case(
     if case.registered {
         std::fs::write(
             sb.path("home/.romaine-device.json"),
-            r#"{"device_id":"dev_test","name":"testpc","token_url":"http://127.0.0.1:47390/auth/api/auth/device/token","machine_subject":"device:owner/testpc"}"#,
+            format!(r#"{{"device_id":"dev_test","name":"testpc","token_url":"http://127.0.0.1:{PORT}/auth/api/auth/device/token","machine_subject":"device:owner/testpc"}}"#),
         )
         .unwrap();
     }
@@ -906,7 +922,10 @@ fn run_case(
         .env("COMPARE_ID", bin.join(exe_name("id")))
         .env("COMPARE_SSHD", bin.join(exe_name("sshd")))
         .env("COMPARE_SSH_ROOT", root.join("sshroot"))
-        .env("COMPARE_TAILSCALE_API", "http://127.0.0.1:47390/ts/api/v2");
+        .env(
+            "COMPARE_TAILSCALE_API",
+            format!("http://127.0.0.1:{PORT}/ts/api/v2"),
+        );
     for (k, v) in &case.env {
         cmd.env(k, sb.fill(v));
     }

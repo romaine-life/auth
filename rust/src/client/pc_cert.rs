@@ -4,6 +4,9 @@
 //! pc-cert_other.go. The certificate is written byte for byte as Go's
 //! `x509.CreateCertificate` writes it from the Go's template.
 
+// Only Windows installs the certificate; elsewhere its pieces are kept for their tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use base64::Engine;
 use sha2::{Digest, Sha256};
 

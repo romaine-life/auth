@@ -172,7 +172,12 @@ fn human_jwt() -> String {
 }
 
 const TOKEN: &str = "/auth/api/auth/device/token";
-const TOKEN_URL: &str = "http://127.0.0.1:47390/auth/api/auth/device/token";
+fn token_url() -> String {
+    format!(
+        "http://127.0.0.1:{}/auth/api/auth/device/token",
+        crate::PORT
+    )
+}
 const GRANT_END: i64 = 1767225600;
 const LAPSE: i64 = 1767222000;
 
@@ -462,7 +467,7 @@ fn token_cases() -> Vec<Case> {
 fn sign_in_cases() -> Vec<Case> {
     let ok_calls = json!({"*": {"calls": [{"state": "ok", "code": "c1"}]}});
     let user_token = json!({"token": human_jwt(), "expires_at": 1}).to_string();
-    let enrolled = json!({"device_id": "dev_new", "name": "newpc", "token_url": TOKEN_URL, "machine_subject": "device:owner/newpc"}).to_string();
+    let enrolled = json!({"device_id": "dev_new", "name": "newpc", "token_url": token_url(), "machine_subject": "device:owner/newpc"}).to_string();
     vec![
         c("user-login", &["user-login"]).script("open", ok_calls.clone()).r("POST", "/auth/api/auth/cli/user-token", 200, &user_token),
         c("user-login callbacks", &["user-login"])
@@ -622,7 +627,7 @@ fn grant_cases() -> Vec<Case> {
 
 fn agent_cases() -> Vec<Case> {
     let jwk = r#"{"kty":"EC","crv":"P-256","x":"xx","y":"yy"}"#;
-    let reg = json!({"device_id": "dev_agent", "name": "agent-testpc", "token_url": TOKEN_URL, "machine_subject": "device:owner/agent-testpc"});
+    let reg = json!({"device_id": "dev_agent", "name": "agent-testpc", "token_url": token_url(), "machine_subject": "device:owner/agent-testpc"});
     let pending = json!({"id": "ad1", "status": "pending", "pc": "testpc", "name": "agent-testpc", "approve_url": "https://auth/approve/ad1", "request_expires_at": LAPSE}).to_string();
     let approved = json!({"id": "ad1", "status": "approved", "pc": "testpc", "name": "agent-testpc", "decided_by": "nelson", "request_expires_at": LAPSE, "registration": reg}).to_string();
     let agent_token =
@@ -661,7 +666,7 @@ fn agent_cases() -> Vec<Case> {
             .on(WINDOWS),
         c("agent-device adopt enrolled as another", &["agent-device", "adopt", "--registration", "{S}/in/reg.json"]).file("in/reg.json", &reg.to_string()),
         c("agent-device adopt not an agent", &["agent-device", "adopt", "--registration", "{S}/in/reg.json"])
-            .file("in/reg.json", &json!({"device_id": "d", "name": "testpc", "token_url": TOKEN_URL, "machine_subject": "device:owner/testpc"}).to_string()),
+            .file("in/reg.json", &json!({"device_id": "d", "name": "testpc", "token_url": token_url(), "machine_subject": "device:owner/testpc"}).to_string()),
         c("agent-device adopt not json", &["agent-device", "adopt", "--registration", "{S}/in/reg.json"]).file("in/reg.json", "[1,"),
     ]
 }
