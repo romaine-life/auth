@@ -102,6 +102,7 @@ test("the shipped rules let in a release job and pipeline-templates' own deliver
     releaseJob,
     { ...releaseJob, event_name: "workflow_dispatch" },
     { ...releaseJob, repository: "nelsong6/spt", ref: "refs/heads/master" },
+    { ...releaseJob, repository: "ordos/shows" },
     { ...releaseJob, repository: "romaine-life/pipeline-templates", workflow: "deliver.yml", event_name: "workflow_dispatch" },
   ];
   for (const claims of accepted) {
@@ -115,6 +116,7 @@ test("a job the rules don't name is refused, and the refusal carries its claims"
   const refused: Array<[string, Record<string, unknown>]> = [
     ["another owner's repository", { ...releaseJob, repository: "stranger/at-home-tools" }],
     ["a repository name that only starts like ours", { ...releaseJob, repository: "romaine-life-evil/x" }],
+    ["an owner name that only starts like ordos", { ...releaseJob, repository: "ordosx/x" }],
     ["a deeper repository path", { ...releaseJob, repository: "romaine-life/a/b" }],
     ["a branch", { ...releaseJob, ref: "refs/heads/feature" }],
     ["a tag", { ...releaseJob, ref: "refs/tags/v1.0.0" }],
