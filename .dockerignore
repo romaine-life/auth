@@ -9,3 +9,7 @@ dist
 .dockerignore
 .env
 .env.*
+target
+rust
+Cargo.toml
+Cargo.lock
