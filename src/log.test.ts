@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
-import { parse, type Entry } from "@romaine-life/logline";
+import { parse, type Entry } from "@ordos/logline";
 import { betterAuthLogger, errorText, log, outside, OUTSIDE_LIMIT, requestLog } from "./log.js";
 
 // The lines auth writes to stdout while fn runs, each read back with logline's parse: a line

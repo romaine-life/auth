@@ -19,7 +19,7 @@ import (
 	"os/exec"
 	"time"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // AzureRequest is a request for Azure access and, once decided, its grant.

@@ -14,7 +14,7 @@ import (
 	"math/big"
 	"time"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // PCCertName is the subject and issuer of every PC sign-in certificate. It is the same

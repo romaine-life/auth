@@ -13,7 +13,7 @@ import (
 	"runtime"
 	"strings"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 	"golang.org/x/crypto/ssh"
 )
 

@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // DecideURL is where a decision is posted; its assertion is addressed there.

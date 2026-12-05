@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 type transport func(*http.Request) (*http.Response, error)

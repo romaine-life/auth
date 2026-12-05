@@ -1,4 +1,4 @@
-package main
+package romaineauth
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/romaine-life/auth/internal/client"
+	"forgejo.romaine.life/ordos/auth/internal/client"
 )
 
 const azureUsage = "use azure request --reason TEXT [--session ID] [--minutes N] [--no-wait] (ask for Azure access, wait for approval, then sign in; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes} and returns, and azure login signs in once it is approved), azure wait ID [--json] (follow a request to its decision), or azure login (sign in while a grant lasts)"

@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 const agentSubject = "device:owner/agent-testpc"

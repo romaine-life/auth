@@ -1,4 +1,4 @@
-// auth's log: the estate's one log line (romaine-life/logline, AHT-204) on stdout, which the
+// auth's log: the estate's one log line (ordos/logline, AHT-204) on stdout, which the
 // cluster ships.
 //
 //   2026-11-26T14:02:11.408-08:00 pid=1 info request method=GET path=/health status=200 ms=1
@@ -7,7 +7,7 @@
 // code, cookie, certificate or Authorization value is never passed to the log at all, and
 // any text from outside auth (an error, an upstream body, a request path) goes through
 // `outside` or `errorText`, which mask what looks like a credential.
-import { Logger, redact } from "@romaine-life/logline";
+import { Logger, redact } from "@ordos/logline";
 import type { MiddlewareHandler } from "hono";
 
 const stdout = Logger.stream(process.stdout);

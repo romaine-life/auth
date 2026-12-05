@@ -16,7 +16,7 @@ builds:
     flags: [-p=4, -trimpath]
     ldflags: >-
       -s -w
-      {{ if isEnvSet "VERSION" }}-X main.version={{ .Env.VERSION }}{{ end }}
-      {{ if isEnvSet "GITHUB_REPOSITORY" }}-X main.buildRepo={{ .Env.GITHUB_REPOSITORY }}{{ end }}
-      {{ if isEnvSet "GITHUB_SERVER_URL" }}-X main.buildServer={{ .Env.GITHUB_SERVER_URL }}{{ end }}
-      -X main.buildTime={{ .Now.UTC.Format "2006-01-02T15:04:05.000Z" }}
+      {{ if isEnvSet "VERSION" }}-X forgejo.romaine.life/ordos/buildinfo.version={{ .Env.VERSION }}{{ end }}
+      {{ if isEnvSet "GITHUB_REPOSITORY" }}-X forgejo.romaine.life/ordos/buildinfo.buildRepo={{ .Env.GITHUB_REPOSITORY }}{{ end }}
+      {{ if isEnvSet "GITHUB_SERVER_URL" }}-X forgejo.romaine.life/ordos/buildinfo.buildServer={{ .Env.GITHUB_SERVER_URL }}{{ end }}
+      -X forgejo.romaine.life/ordos/buildinfo.buildTime={{ .Now.UTC.Format "2006-01-02T15:04:05.000Z" }}

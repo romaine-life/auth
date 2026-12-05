@@ -47,7 +47,7 @@ Nelson accepted that (AUT-13); a separate Windows account for agents is the fix 
 matters.
 
 Home tools sign in as their machine with
-[auth-client](https://forgejo.romaine.life/romaine-life/auth-client), the Go library that was
+[auth-client](https://forgejo.romaine.life/ordos/auth-client), the Go library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
 token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
 commands are `internal/client`, built on it, so a release of this repository reaches no other
@@ -64,7 +64,7 @@ romaine-auth whoami
 romaine-auth user-login
 romaine-auth whoami --human
 romaine-auth ssh --user nelson nelsonpc hostname
-romaine-auth ssh -t --user nelson nelsonpc tmux -L at attach
+romaine-auth ssh -t --user nelson nelsonpc ordos -L at session attach
 romaine-auth op get /api/v3/users/me
 romaine-auth bao get secret/data/home/ntfy
 romaine-auth home-token --role shows --out FILE
@@ -73,10 +73,10 @@ romaine-auth version
 
 `bao` (auth-client's `BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
 
-`ssh` (`client.SSH`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `tmux attach` needs (AUT-12).
+`ssh` (`client.SSH`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12).
 
 Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
-goes through [netclient](https://forgejo.romaine.life/romaine-life/netclient), the home
+goes through [netclient](https://forgejo.romaine.life/ordos/netclient), the home
 tools' client for slow, lossy links (a hotel Wi-Fi at 250 ms and heavy loss, with the
 tunnel home up). No call has a total-duration cap. Connecting and the TLS handshake are
 bounded at 30 seconds each and the wait for response headers at 60; a response body fails
@@ -138,7 +138,7 @@ tokens until their original 24-hour expiry.
 - **Better Auth** for the OAuth/OIDC flow, session storage, custom user fields, and JWT issuance
 - **Drizzle** (postgres-js driver) against a **CloudNativePG** Postgres cluster running in this app's namespace
 - All secrets injected via env: DB creds come from CNPG's auto-managed `auth-db-app` Secret; OAuth client secrets and `BETTER_AUTH_SECRET` arrive via an ExternalSecret synced from the auth-owned `ng6-auth` Key Vault. The pod itself has no direct Azure dependencies
-- **Logs**: the estate's one log line ([romaine-life/logline](https://forgejo.romaine.life/romaine-life/logline), `@romaine-life/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
+- **Logs**: the estate's one log line ([ordos/logline](https://forgejo.romaine.life/ordos/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
 
 ## Endpoints
 

@@ -4,7 +4,7 @@ FROM artifacts.home.romaine.life/dockerhub/library/node:22-alpine@sha256:1314fb3
 WORKDIR /app
 ENV NPM_CONFIG_REGISTRY=https://artifacts.home.romaine.life/npm/npm/
 
-# @romaine-life/logline comes from Forgejo's npm registry (.npmrc), read with CI's sign-in.
+# @ordos/logline comes from Forgejo's npm registry (.npmrc), read with CI's sign-in.
 COPY package*.json .npmrc ./
 RUN --mount=type=secret,id=FORGEJO_PACKAGES_TOKEN,env=FORGEJO_PACKAGES_TOKEN npm ci
 

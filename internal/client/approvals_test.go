@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // decideFixture answers the decide endpoint with status and answer, and records the request.

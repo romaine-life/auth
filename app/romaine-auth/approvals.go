@@ -1,4 +1,4 @@
-package main
+package romaineauth
 
 // The pieces strip-owner and at-claude use to present a grant request to Nelson in the
 // session's window and act on his decision (AGT-74): `request --no-wait` files it and prints
@@ -15,7 +15,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/romaine-life/auth/internal/client"
+	"forgejo.romaine.life/ordos/auth/internal/client"
 )
 
 // Pending is the line `request --no-wait` prints: what a window needs to present the request.

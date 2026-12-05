@@ -7,7 +7,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func openBrowser(target string) error {
+func openOutsideWorld(target string) error {
 	verb, err := windows.UTF16PtrFromString("open")
 	if err != nil {
 		return err

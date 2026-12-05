@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 func TestBreakGlassRequestSendsSessionWithMachineToken(t *testing.T) {

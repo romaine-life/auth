@@ -1,4 +1,4 @@
-package main
+package romaineauth
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/romaine-life/auth/internal/client"
+	"forgejo.romaine.life/ordos/auth/internal/client"
 )
 
 func capture(t *testing.T) *bytes.Buffer {

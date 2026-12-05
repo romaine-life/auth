@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 func SetMachineGrants(ctx context.Context, subject string, apps json.RawMessage) error {

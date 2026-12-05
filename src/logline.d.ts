@@ -1,5 +1,5 @@
-// Types for @romaine-life/logline (romaine-life/logline js/logline.mjs), which ships none.
-declare module "@romaine-life/logline" {
+// Types for @ordos/logline (ordos/logline js/logline.mjs), which ships none.
+declare module "@ordos/logline" {
   export type Level = "info" | "warn" | "error";
   /** An object, or [key, value] pairs; a value is written with String(). */
   export type Fields = Record<string, unknown> | ReadonlyArray<readonly [string, unknown]>;

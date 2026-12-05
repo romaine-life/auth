@@ -7,7 +7,7 @@ import (
 	"runtime"
 )
 
-func openBrowser(target string) error {
+func openOutsideWorld(target string) error {
 	program := "xdg-open"
 	if runtime.GOOS == "darwin" {
 		program = "/usr/bin/open"

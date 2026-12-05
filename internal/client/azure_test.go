@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // azureFixture answers auth's Azure access routes from a list, one answer per call, and

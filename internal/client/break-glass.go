@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"time"
 
-	authclient "forgejo.romaine.life/romaine-life/auth-client"
+	authclient "forgejo.romaine.life/ordos/auth-client"
 )
 
 // BreakGlassAudience is the device-token exchange's audience for the cluster token.
