@@ -1,0 +1,6 @@
+# romaine-auth's Rust crate (rust/) as a workspace from the repository root, where CI and
+# Cargo git dependencies (ordos) look. The rest of the repository is auth's service
+# (TypeScript, src/), which Cargo never reads.
+[workspace]
+members = ["rust"]
+resolver = "3"

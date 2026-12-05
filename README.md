@@ -47,13 +47,15 @@ Nelson accepted that (AUT-13); a separate Windows account for agents is the fix 
 matters.
 
 Home tools sign in as their machine with
-[auth-client](https://forgejo.romaine.life/ordos/auth-client), the Go library that was
+[auth-client](https://forgejo.romaine.life/ordos/auth-client), the library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
 token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
-commands are `internal/client`, built on it, so a release of this repository reaches no other
-tool. Both use the Windows TPM key, macOS Keychain or Linux KWallet/Secret Service credential. There is no
-plaintext key fallback. The TPM takes one command at a time and turns the rest away
-while busy, so on Windows a busy answer is retried for up to ten seconds (AUT-5). `user-login` stores personal credentials in `user-token.json`;
+commands are the Rust crate in `rust/`, built on auth-client's crate, so a release of this
+repository reaches no other tool. The machine key is the Windows TPM key; there is no
+plaintext key fallback, and on Linux and macOS a command that needs the key answers that
+machine authentication in Rust is available on Windows only (auth-client keeps no Linux or
+macOS key store: nothing at home calls one). The TPM takes one command at a time and turns the
+rest away while busy, so a busy answer is retried for up to ten seconds (AUT-5). `user-login` stores personal credentials in `user-token.json`;
 machine refresh uses `machine-token.json`. Neither reads the old mixed
 `auth-token.json`, and machine renewal never updates a human credential.
 
@@ -73,7 +75,20 @@ romaine-auth version
 
 `bao` (auth-client's `BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
 
-`ssh` (`client.SSH`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12).
+`ssh` (`client::ssh`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12).
+
+`romaine-auth` is Rust since AUT-18 (ATT-52), carried over from its Go one function at a time:
+`rust/src/cmd` is the command line (each command's flags read and worded by goflag, as Go's
+`flag` package did) and `rust/src/client` its calls. In the world it is ordos's romaine-auth
+role, `romaine_auth::run` (`ordos.toml`); `rust/src/main.rs` is the program on its own, for
+this repository's tests. `cargo test` runs its unit tests and `rust/tests/compare.rs`, which
+runs every case in `rust/tests/compare/cases.rs` (257 on Windows, 239 on Linux) against
+stand-in auth, OpenBao, OpenProject and Tailscale services and stand-in ssh, sshd, az,
+tailscale, browser, id and systemctl programs, and checks the exit code, output, every request
+and program run and every file left with the Go's answers in `rust/compare/go-<os>.jsonl`. How
+to record those again is at the top of `compare.rs`. Every case is the Go's but one, stated
+there: a `grant` file's string escapes are sent as Go escapes the characters, where Go's
+Marshal kept them as written.
 
 Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
 goes through [netclient](https://forgejo.romaine.life/ordos/netclient), the home
@@ -856,7 +871,7 @@ npm run dev
 ArgoCD renders the Helm chart in [k8s/](k8s/) (Application manifest lives in
 `infra-bootstrap/k8s/apps/auth.yaml`). The pipeline is:
 
-1. CI comes from pipeline-templates' suites (its `fleet.json` entry). A merge that changes the server or the clients releases v0.1.N: the native clients (Windows signed), the Go module's tag, and the image, self-tested and pushed to `romainecr`; the release opens a checked PR updating `k8s/values.yaml`.
+1. CI comes from pipeline-templates' suites (its `fleet.json` entry). A merge that changes the server or `romaine-auth` releases v0.1.N: the crate's tag, which ordos links as its romaine-auth role, and the image, self-tested and pushed to `romainecr`; the release opens a checked PR updating `k8s/values.yaml`.
 2. After that image pin merges, ArgoCD rolls the Deployment.
 3. CNPG manages the Postgres cluster lifecycle alongside
 

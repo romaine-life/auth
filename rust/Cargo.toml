@@ -1,0 +1,81 @@
+[package]
+name = "romaine-auth"
+version = "0.1.0"
+edition = "2024"
+description = "romaine-auth: a home machine's sign-ins, grants and SSH trust with auth.romaine.life"
+license = "MIT"
+repository = "https://forgejo.romaine.life/ordos/auth"
+publish = false
+
+# ordos's romaine-auth role is this library's run (ordos.toml); the program on its own is
+# src/main.rs, for this repository's tests and development.
+[lib]
+name = "romaine_auth"
+
+[[bin]]
+name = "romaine-auth"
+path = "src/main.rs"
+
+# The side-by-side comparison with the Go program it replaced (AUT-18): it plays the
+# stand-in services and programs and drives both builds, so it has no test harness of its own.
+[[test]]
+name = "compare"
+path = "tests/compare.rs"
+harness = false
+
+[features]
+# Only the comparison's builds (tests/compare.rs): the programs romaine-auth starts and the
+# folders it changes (ssh, sshd, tailscale, az, id, the browser, sshd's folder) are the
+# stand-ins the environment names. Never in a release or in ordos.
+compare = []
+
+[dependencies]
+# The machine's key, its assertions, auth's token exchange, home tokens, OpenBao and
+# OpenProject calls and the credential files, as the Go's authclient.
+auth-client = { git = "https://forgejo.romaine.life/ordos/auth-client", tag = "v0.1.11" }
+# `version` answers with the release, as the Go program's buildinfo.Current did.
+buildinfo = { git = "https://forgejo.romaine.life/ordos/buildinfo", tag = "v0.1.10" }
+# Each command's flags, parsed and worded as Go's flag package does.
+goflag = { git = "https://forgejo.romaine.life/ordos/goflag", tag = "v0.1.3" }
+# Requests and answers read and written as Go's encoding/json does.
+gojson = { git = "https://forgejo.romaine.life/ordos/gojson", tag = "v0.1.0" }
+# Go's file calls and their errors' words (ReadFile, CreateTemp, Rename, ReadDir, Remove).
+goos = { git = "https://forgejo.romaine.life/ordos/goos", tag = "v0.1.8" }
+# Go's path/filepath: Clean, Join, Dir, as the Go joined sshd's and the SSH key's paths.
+gopath = { git = "https://forgejo.romaine.life/ordos/gopath", tag = "v0.1.4" }
+# Go's strings.Fields, TrimSpace, EqualFold, ToLower and %q, by Go's own tables.
+gostrings = { git = "https://forgejo.romaine.life/ordos/gostrings", tag = "v0.1.4" }
+# A grant's end on the PC's clock ("3:04 PM") and a token's expiry (RFC 3339), as Go writes them.
+gotime = { git = "https://forgejo.romaine.life/ordos/gotime", tag = "v0.1.5" }
+# Every call to auth and Tailscale, built for slow, lossy links, as the Go's netclient.
+netclient = { git = "https://forgejo.romaine.life/ordos/netclient", tag = "v0.1.8" }
+# The world's language: the sign-in page is handed to the PC through the world (OutsideOpen).
+at-language = { git = "https://forgejo.romaine.life/ordos/language", tag = "v0.1.0" }
+base64 = "0.22"
+# The fresh SSH key each `ssh` signs in with.
+ed25519-dalek = "2.2"
+# Random text for the personal sign-in's verifier and state, and temporary names.
+getrandom = "0.3"
+serde = { version = "1.0.229", features = ["derive"] }
+# auth's answers to an exchange, as auth-client hands them back.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10.9"
+# OpenSSH's key and certificate formats: the fresh SSH key, auth's certificate and SSH CA.
+ssh-key = { version = "0.6.7", features = ["ed25519", "std", "getrandom"] }
+# The PC sign-in certificate's existing copies, read as X.509.
+x509-cert = { version = "0.2.5", features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+# The certificate store, the TPM key's certificate link, the sshd service, the folders' ACLs,
+# an elevated token, the console's Ctrl+C and the shell's open.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Console", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+serde_json = "1"
+ssh-key = { version = "0.6.7", features = ["ed25519", "std", "getrandom"] }
+

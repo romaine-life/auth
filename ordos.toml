@@ -1,10 +1,12 @@
 # auth's roles in ordos, the world (ordos.md 1.3). The format and every role: the ordos repo's
 # docs/join/roles.md. Replaces at-app.json at the cutover; ordos's build reads it from this
-# repo's source at the tag it links.
+# repo's source at the tag it links. romaine-auth is Rust since AUT-18: its role is the crate's
+# run function (rust/), where it was the Go package app/romaine-auth.
 schema = 1
 
 [[role]]
 name = "romaine-auth"
-language = "go"
-package = "forgejo.romaine.life/ordos/auth/app/romaine-auth"
+language = "rust"
+crate = "romaine-auth"
+function = "romaine_auth::run"
 kind = "person"
