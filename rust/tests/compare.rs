@@ -972,6 +972,23 @@ fn run_case(
 
 // ------------------------------------------------------------------ the driver
 
+/// Whether this runs as an elevated administrator on Windows (CI runners do), where the
+/// cases written for a plain user's refusal take the administrator's path instead.
+fn is_elevated() -> bool {
+    cfg!(windows)
+        && Command::new(
+            Path::new(&std::env::var("SystemRoot").unwrap_or_default())
+                .join(r"System32\whoami.exe"),
+        )
+        .arg("/groups")
+        .output()
+        .map(|o| {
+            let t = String::from_utf8_lossy(&o.stdout);
+            t.contains("S-1-16-12288") || t.contains("S-1-16-16384")
+        })
+        .unwrap_or(false)
+}
+
 fn is_root() -> bool {
     !cfg!(unix)
         || Command::new("id")
@@ -1025,7 +1042,10 @@ fn driver() -> i32 {
         if only.as_deref().is_some_and(|o| !case.name.contains(o)) {
             continue;
         }
-        if (case.needs_key() && !has_key) || (case.needs_root() && !is_root()) {
+        if (case.needs_key() && !has_key)
+            || (case.needs_root() && !is_root())
+            || (case.needs_plain_user() && is_elevated())
+        {
             skipped += 1;
             continue;
         }
@@ -1051,7 +1071,7 @@ fn driver() -> i32 {
         }
     }
     println!(
-        "{} cases on {}: {same} identical, {known} known differences, {differ} different, {missing} not recorded, {skipped} left out (they sign with this machine's key or need root)",
+        "{} cases on {}: {same} identical, {known} known differences, {differ} different, {missing} not recorded, {skipped} left out (they sign with this machine's key, need root, or need a user who isn't elevated)",
         cases.len(),
         os()
     );

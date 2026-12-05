@@ -82,6 +82,11 @@ impl Case {
                 && self.args.len() > 2)
     }
 
+    /// Whether the case is a Windows user's refusal for want of elevation.
+    pub fn needs_plain_user(&self) -> bool {
+        self.name.ends_with("needs admin")
+    }
+
     /// Whether the case runs ssh-host's root paths (the Linux cases), which need root.
     pub fn needs_root(&self) -> bool {
         self.on == LINUX
