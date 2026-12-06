@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "romaine-auth"
-version = "0.1.96"
+version = "0.1.97"
 dependencies = [
  "at-language",
  "auth-client",
