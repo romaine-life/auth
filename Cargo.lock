@@ -33,16 +33,16 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth-client"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/auth-client#d1937bfdedf82ceca02038a5491f874c22f85690"
+version = "0.1.12"
+source = "git+https://forgejo.romaine.life/ordos/auth-client#f6e69cf5d14a99531167018d55243c35956915ad"
 dependencies = [
  "base64",
  "fastrand",
  "getrandom 0.3.4",
- "gojson 0.1.0 (git+https://forgejo.romaine.life/ordos/gojson?tag=v0.1.0)",
- "gostrings 0.1.0 (git+https://forgejo.romaine.life/ordos/gostrings?tag=v0.1.4)",
- "gotime 0.1.0 (git+https://forgejo.romaine.life/ordos/gotime?tag=v0.1.5)",
- "netclient 0.1.0 (git+https://forgejo.romaine.life/ordos/netclient?tag=v0.1.8)",
+ "gojson 0.1.0 (git+https://forgejo.romaine.life/ordos/gojson)",
+ "gostrings 0.1.0 (git+https://forgejo.romaine.life/ordos/gostrings)",
+ "gotime 0.1.0 (git+https://forgejo.romaine.life/ordos/gotime)",
+ "netclient",
  "p256",
  "serde",
  "serde_json",
@@ -358,7 +358,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -561,16 +561,6 @@ dependencies = [
 [[package]]
 name = "gojson"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gojson?tag=v0.1.0#def8d9d9c4c131876fff612f879ad99a5e05a18e"
-dependencies = [
- "base64",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gojson"
-version = "0.1.0"
 source = "git+https://forgejo.romaine.life/ordos/gojson?tag=v0.1.3#e438fe05d94c3f91463af18eb44126acbb3d1676"
 dependencies = [
  "base64",
@@ -631,27 +621,12 @@ dependencies = [
 [[package]]
 name = "gostrings"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gostrings?tag=v0.1.4#0cfa9cbfa783b97826a1e70c20c684c9e9447a2b"
-
-[[package]]
-name = "gostrings"
-version = "0.1.0"
 source = "git+https://forgejo.romaine.life/ordos/gostrings?tag=v0.1.7#324b93a86544bc82c9b32c5fd41f71042534157a"
 
 [[package]]
 name = "gostrings"
 version = "0.1.0"
 source = "git+https://forgejo.romaine.life/ordos/gostrings#324b93a86544bc82c9b32c5fd41f71042534157a"
-
-[[package]]
-name = "gotime"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gotime?tag=v0.1.5#3a370f54bb0d888311bc33254c73b3c3d6940047"
-dependencies = [
- "gojson 0.1.0 (git+https://forgejo.romaine.life/ordos/gojson?tag=v0.1.0)",
- "serde",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "gotime"
@@ -1084,29 +1059,6 @@ dependencies = [
 [[package]]
 name = "netclient"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/netclient?tag=v0.1.8#dde84620377d58dc534845c5525075a74b2e1456"
-dependencies = [
- "bytes",
- "fastrand",
- "flate2",
- "futures",
- "gostrings 0.1.0 (git+https://forgejo.romaine.life/ordos/gostrings?tag=v0.1.4)",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rustls",
- "rustls-platform-verifier",
- "socket2",
- "tokio",
- "tokio-rustls",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "netclient"
-version = "0.1.0"
 source = "git+https://forgejo.romaine.life/ordos/netclient#2af789c2092609dd7a3f988f4aa51f51f9118f5d"
 dependencies = [
  "bytes",
@@ -1423,8 +1375,7 @@ dependencies = [
  "gostrings 0.1.0 (git+https://forgejo.romaine.life/ordos/gostrings)",
  "gotime 0.1.0 (git+https://forgejo.romaine.life/ordos/gotime)",
  "libc",
- "netclient 0.1.0 (git+https://forgejo.romaine.life/ordos/netclient)",
- "p256",
+ "netclient",
  "serde",
  "serde_json",
  "sha2",
@@ -1517,7 +1468,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1731,7 +1682,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2068,7 +2019,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
