@@ -7,12 +7,6 @@ use crate::Error;
 
 /// Go's hostPaths: the host's sshd configuration folder and sshd program.
 pub(crate) fn host_paths() -> (String, String) {
-    if let (Some(root), Some(sshd)) = (
-        crate::seams::program("COMPARE_SSH_ROOT"),
-        crate::seams::program("COMPARE_SSHD"),
-    ) {
-        return (root, sshd);
-    }
     if cfg!(windows) {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         (

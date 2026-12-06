@@ -81,14 +81,9 @@ romaine-auth version
 `rust/src/cmd` is the command line (each command's flags read and worded by goflag, as Go's
 `flag` package did) and `rust/src/client` its calls. In the world it is ordos's romaine-auth
 role, `romaine_auth::run` (`ordos.toml`); `rust/src/main.rs` is the program on its own, for
-this repository's tests. `cargo test` runs its unit tests and `rust/tests/compare.rs`, which
-runs every case in `rust/tests/compare/cases.rs` (257 on Windows, 239 on Linux) against
-stand-in auth, OpenBao, OpenProject and Tailscale services and stand-in ssh, sshd, az,
-tailscale, browser, id and systemctl programs, and checks the exit code, output, every request
-and program run and every file left with the Go's answers in `rust/compare/go-<os>.jsonl`. How
-to record those again is at the top of `compare.rs`. Every case is the Go's but one, stated
-there: a `grant` file's string escapes are sent as Go escapes the characters, where Go's
-Marshal kept them as written.
+this repository's tests. `cargo test` runs its unit tests. One difference from the
+Go: a `grant` file's string escapes are sent as Go escapes the characters, where Go's Marshal
+kept them as written.
 
 Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
 goes through [netclient](https://forgejo.romaine.life/ordos/netclient), the home

@@ -15,7 +15,6 @@ mod client;
 mod cmd;
 mod exec;
 mod gojs;
-mod seams;
 mod signal;
 
 /// What a command fails with: printed as `romaine-auth: <it>`, exit 1.

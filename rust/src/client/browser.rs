@@ -10,9 +10,6 @@ use crate::Error;
 /// ordos-windows-apps-handed-to-windows). A romaine-auth in no world (a task or service past
 /// the fence) has no container to leave and opens it as the PC does.
 pub(super) fn open_browser(target: &str) -> Result<(), Error> {
-    if let Some(open) = crate::seams::program("COMPARE_OPEN") {
-        return crate::seams::run_quiet(&open, &[target]);
-    }
     let mine = match World::connect_caller() {
         Ok(mine) => mine,
         // Go's ErrNoWorld, alone or with the worlds it couldn't ask.
