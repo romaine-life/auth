@@ -111,22 +111,25 @@ fn run_ok(cmd: &mut Command, what: &str) {
 
 // ------------------------------------------------------------------ building both programs
 
-/// auth-client's source at the tag both take, with the services' addresses patched.
-fn patched_auth_client(port: u16) -> PathBuf {
-    let dir = work().join(format!("auth-client-{port}"));
+/// auth-client's source with the services' addresses patched: at `reference` (a tag or branch),
+/// or at its default branch for None. The Go build takes the tag its Go was compared at; the Rust
+/// build takes auth-client's main, which names its neighbours by repository alone as romaine-auth
+/// does (kb world-components-no-version-pins), so the build holds one copy of each.
+fn patched_auth_client(port: u16, reference: Option<&str>) -> PathBuf {
+    let dir = work().join(format!(
+        "auth-client-{}-{port}",
+        reference.unwrap_or("main")
+    ));
     if !dir.join(".patched").exists() {
         let _ = std::fs::remove_dir_all(&dir);
+        let mut clone = Command::new("git");
+        clone.args(["clone", "-q", "--depth", "1"]);
+        if let Some(reference) = reference {
+            clone.args(["--branch", reference]);
+        }
         run_ok(
-            Command::new("git")
-                .args([
-                    "clone",
-                    "-q",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    AUTH_CLIENT_TAG,
-                    "https://forgejo.romaine.life/ordos/auth-client",
-                ])
+            clone
+                .arg("https://forgejo.romaine.life/ordos/auth-client")
                 .arg(&dir),
             "cloning auth-client",
         );
@@ -134,6 +137,15 @@ fn patched_auth_client(port: u16) -> PathBuf {
         std::fs::write(dir.join(".patched"), "").unwrap();
     }
     dir
+}
+
+/// The patch file CI builds a pull request with when it has companions (pipeline-templates
+/// suites/rust/companions.mjs, written under the runner's temp folder): the nested compare build
+/// takes it too, so it builds with the same neighbours as the test that runs it.
+fn companion_patch() -> Option<PathBuf> {
+    let temp = std::env::var_os("RUNNER_TEMP")?;
+    let file = Path::new(&temp).join("companions").join("patch-root.toml");
+    file.exists().then_some(file)
 }
 
 /// Every source file under `dir` with the services' addresses at the stand-in.
@@ -190,7 +202,7 @@ fn build_rust() -> PathBuf {
     if let Ok(p) = std::env::var("AUTH_COMPARE_RUST") {
         return PathBuf::from(p);
     }
-    let client = patched_auth_client(PORT);
+    let client = patched_auth_client(PORT, None);
     let ws = work().join("rust-build");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -211,13 +223,15 @@ path = "src/main.rs"
 [dependencies]
 romaine-auth = {{ path = {crate_dir:?}, features = ["compare"] }}
 
-[patch."https://forgejo.romaine.life/ordos/auth-client"]
-auth-client = {{ path = {client:?} }}
-
 [workspace]
 "#,
         crate_dir = crate_dir.to_string_lossy(),
-        client = client.join("rust").to_string_lossy(),
+    );
+    // auth-client's patch is given last on the command line, so it wins over a companion patch of
+    // auth-client in CI's file.
+    let client_patch = format!(
+        "patch.\"https://forgejo.romaine.life/ordos/auth-client\".auth-client.path='{}'",
+        client.join("rust").to_string_lossy()
     );
     std::fs::write(ws.join("Cargo.toml"), toml).unwrap();
     std::fs::write(
@@ -231,7 +245,15 @@ auth-client = {{ path = {client:?} }}
     }
     run_ok(
         Command::new(env!("CARGO"))
-            .args(["build", "-q", "-j", "4", "--manifest-path"])
+            .args(["build", "-q", "-j", "4"])
+            .args(
+                companion_patch()
+                    .map(|file| vec!["--config".into(), file.into_os_string()])
+                    .unwrap_or_default(),
+            )
+            .arg("--config")
+            .arg(&client_patch)
+            .arg("--manifest-path")
             .arg(ws.join("Cargo.toml"))
             .arg("--target-dir")
             .arg(work().join("rust-target")),
@@ -328,7 +350,7 @@ fn build_go(out: &Path) {
         "\"/usr/bin/id\"",
         "compareID()",
     );
-    let ac = patched_auth_client(port);
+    let ac = patched_auth_client(port, Some(AUTH_CLIENT_TAG));
     run_ok(
         Command::new("go")
             .current_dir(&src)
