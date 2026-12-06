@@ -149,9 +149,8 @@ pub(crate) fn azure_login(cancel: &Cancel, t: &AzureToken) -> Result<(), Error> 
         "--output",
         "none",
     ];
-    let program = crate::seams::program("COMPARE_AZ").unwrap_or_else(|| "az".to_string());
     let run = || -> Result<(), String> {
-        let path = crate::exec::look_path(&program)?;
+        let path = crate::exec::look_path("az")?;
         let mut cmd = std::process::Command::new(path);
         cmd.args(args)
             .stdout(std::io::stderr())

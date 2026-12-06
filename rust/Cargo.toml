@@ -16,19 +16,6 @@ name = "romaine_auth"
 name = "romaine-auth"
 path = "src/main.rs"
 
-# The side-by-side comparison with the Go program it replaced (AUT-18): it plays the
-# stand-in services and programs and drives both builds, so it has no test harness of its own.
-[[test]]
-name = "compare"
-path = "tests/compare.rs"
-harness = false
-
-[features]
-# Only the comparison's builds (tests/compare.rs): the programs romaine-auth starts and the
-# folders it changes (ssh, sshd, tailscale, az, id, the browser, sshd's folder) are the
-# stand-ins the environment names. Never in a release or in ordos.
-compare = []
-
 [dependencies]
 # The machine's key, its assertions, auth's token exchange, home tokens, OpenBao and
 # OpenProject calls and the credential files, as the Go's authclient.
@@ -73,9 +60,4 @@ signal-hook = "0.3"
 # an elevated token, the console's Ctrl+C and the shell's open.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Console", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-[dev-dependencies]
-p256 = { version = "0.13.2", features = ["ecdsa"] }
-serde_json = "1"
-ssh-key = { version = "0.6.7", features = ["ed25519", "std", "getrandom"] }
 

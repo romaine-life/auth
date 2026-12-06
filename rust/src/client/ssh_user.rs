@@ -65,8 +65,7 @@ pub(crate) fn install_ssh_user_trust(
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return fail("account SSH trust requires macOS or Linux");
     }
-    let id = crate::seams::program("COMPARE_ID").unwrap_or_else(|| "/usr/bin/id".to_string());
-    let out = std::process::Command::new(id)
+    let out = std::process::Command::new("/usr/bin/id")
         .arg("-un")
         .stderr(std::process::Stdio::null())
         .output();

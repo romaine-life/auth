@@ -3,8 +3,7 @@
 //! the machine, opens SSH with a short-lived certificate, installs SSH trust on a host, asks
 //! for Azure and break-glass grants and decides them, enrolls the agents' own account, joins
 //! the tailnet and keeps the PC sign-in certificate. Each part is the Go program's
-//! (app/romaine-auth and internal/client before AUT-18) carried over one function at a time,
-//! compared with it in tests/compare.rs.
+//! (app/romaine-auth and internal/client before AUT-18) carried over one function at a time.
 //!
 //! In the world it is ordos's romaine-auth role: [`run`] with the role's arguments.
 
@@ -15,7 +14,6 @@ mod client;
 mod cmd;
 mod exec;
 mod gojs;
-mod seams;
 mod signal;
 
 /// What a command fails with: printed as `romaine-auth: <it>`, exit 1.

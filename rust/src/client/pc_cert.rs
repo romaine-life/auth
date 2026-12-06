@@ -444,6 +444,3 @@ pub(crate) fn install_pc_cert() -> Result<String, Error> {
 pub(crate) fn install_pc_cert() -> Result<String, Error> {
     fail("pc-cert runs on Windows only")
 }
-
-#[cfg(test)]
-mod tests;

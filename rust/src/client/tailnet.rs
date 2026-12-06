@@ -37,11 +37,8 @@ pub(crate) fn get_tailscale_token(cancel: &Cancel) -> Result<TailscaleToken, Err
     Ok(out)
 }
 
-/// Tailscale's API (Go's TailscaleAPI, which its tests replaced).
-pub(crate) fn tailscale_api() -> String {
-    crate::seams::program("COMPARE_TAILSCALE_API")
-        .unwrap_or_else(|| "https://api.tailscale.com/api/v2".to_string())
-}
+/// Tailscale's API (Go's TailscaleAPI).
+const TAILSCALE_API: &str = "https://api.tailscale.com/api/v2";
 
 /// Go's tailscaleHTTP: follows redirects, as the default client it replaced did.
 fn tailscale_http() -> &'static netclient::Client {
@@ -126,7 +123,7 @@ fn tailscale_call<T: gojson::Decode + Default + Send>(
     content_type: &str,
     body: Vec<u8>,
 ) -> Result<T, Error> {
-    let mut req = netclient::Request::new(method, &format!("{}{path}", tailscale_api()))
+    let mut req = netclient::Request::new(method, &format!("{TAILSCALE_API}{path}"))
         .cancel_on(cancel)
         .body(body)
         .header("Content-Type", content_type);
@@ -148,9 +145,7 @@ fn tailscale_call<T: gojson::Decode + Default + Send>(
 
 /// Go's TailscaleCommand: the tailscale CLI's combined output, and its failure.
 fn tailscale_command(cancel: &Cancel, args: &[String]) -> (Vec<u8>, Result<(), String>) {
-    let program =
-        crate::seams::program("COMPARE_TAILSCALE").unwrap_or_else(|| "tailscale".to_string());
-    let path = match crate::exec::look_path(&program) {
+    let path = match crate::exec::look_path("tailscale") {
         Ok(p) => p,
         Err(e) => return (Vec::new(), Err(e)),
     };

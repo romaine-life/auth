@@ -96,15 +96,15 @@ pub(crate) fn ssh(
         drop(file);
         written?;
     }
-    let binary = match crate::seams::program("COMPARE_SSH") {
-        Some(p) => p,
-        None if cfg!(windows) => gopath::join(&[
+    let binary = if cfg!(windows) {
+        gopath::join(&[
             &std::env::var("SystemRoot").unwrap_or_default(),
             "System32",
             "OpenSSH",
             "ssh.exe",
-        ]),
-        None => "/usr/bin/ssh".to_string(),
+        ])
+    } else {
+        "/usr/bin/ssh".to_string()
     };
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(ssh_argv(&key_path, &cert_path, user, target, tty, args));
