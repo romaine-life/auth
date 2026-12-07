@@ -2,7 +2,7 @@ name: Checks
 
 # The check no suite runs here: this repository's file conventions (a trailing newline,
 # .yaml rather than .yml, no underscores in names but where a format expects them). It reads
-# every tracked file, so it runs on every change. The rust, web-app, release and tofu suites
+# every tracked file, so it runs on every change. The rust and release suites
 # run the rest (pipeline-templates fleet.json).
 
 on:
