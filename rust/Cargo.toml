@@ -1,6 +1,6 @@
 [package]
 name = "romaine-auth"
-version = "0.1.107"
+version = "0.1.108"
 edition = "2024"
 description = "romaine-auth: a home machine's sign-ins, grants and SSH trust with auth.romaine.life"
 license = "MIT"
