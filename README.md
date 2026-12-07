@@ -80,7 +80,7 @@ romaine-auth version
 `romaine-auth` is Rust since AUT-18 (ATT-52), carried over from its Go one function at a time:
 `rust/src/cmd` is the command line (each command's flags read and worded by goflag, as Go's
 `flag` package did) and `rust/src/client` its calls. In the world it is ordos's romaine-auth
-role, `romaine_auth::run` (ix/ix's `src/main.rs`); `rust/src/main.rs` is the program on its own, for
+role, `romaine_auth::run` (`ordos.toml`); `rust/src/main.rs` is the program on its own, for
 this repository's tests. `cargo test` runs its unit tests. One difference from the
 Go: a `grant` file's string escapes are sent as Go escapes the characters, where Go's Marshal
 kept them as written.
