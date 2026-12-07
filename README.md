@@ -308,7 +308,7 @@ The token is verified like the k8s exchanges' (RS256, the issuer's published key
 row of the claim rules must accept it. The rules are `forgejoActions.sshCertRules` in
 `k8s/values.yaml`: a row names a `repository` pattern and the exact `ref`, `event_name`
 and `workflow` values it accepts, and optionally `workflow_ref` patterns. As shipped: the
-release workflow (`release/ci.yml`) of any `nelsong6/*`, `romaine-life/*` or `ix/*` repository on
+release workflow (`release/ci.yml`) of any `nelsong6/*`, `romaine-life/*` or `ordos/*` repository on
 `refs/heads/main` or `refs/heads/master`, started by `push` or `workflow_dispatch`, and
 pipeline-templates' `deliver.yml` when dispatched on its `main`. A job no row accepts is
 refused, an empty or unreadable table refuses every job, and a pull request event is
