@@ -34,7 +34,7 @@ curl -fsSL -X POST "$GLIMMUNG/v1/projects" \
   -d @- <<'JSON'
 {
   "name": "auth",
-  "github_repo": "ordos/auth",
+  "github_repo": "ix/auth",
   "metadata": {
     "native_webapp": true,
     "native_standby_dns": {

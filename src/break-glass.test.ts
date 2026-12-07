@@ -80,7 +80,7 @@ test("a request names a scope, normalized", () => {
     ["web *.ups.com", "web *.ups.com"],
     ["web www.ups.com", "web www.ups.com"],
     ["gh romaine-life/*", "gh romaine-life/*"],
-    ["tea ordos/auth", "tea ordos/auth"],
+    ["tea ix/auth", "tea ix/auth"],
     ["ssh nelson@upstairspc:22", "ssh nelson@upstairspc:22"],
     ["cluster", "cluster"],
     ["openproject", "openproject"],

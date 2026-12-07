@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://forgejo.romaine.life/ix/auth"
 publish = false
 
-# ordos's romaine-auth role is this library's run (ix/ix's src/main.rs); the program on its own is
+# ix's romaine-auth role is this library's run (ix/ix's src/main.rs); the program on its own is
 # src/main.rs, for this repository's tests and development.
 [lib]
 name = "romaine_auth"

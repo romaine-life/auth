@@ -1,4 +1,4 @@
-// auth's log: the estate's one log line (ordos/logline, AHT-204) on stdout, which the
+// auth's log: the estate's one log line (ix/logline, AHT-204) on stdout, which the
 // cluster ships.
 //
 //   2026-11-26T14:02:11.408-08:00 pid=1 info request method=GET path=/health status=200 ms=1

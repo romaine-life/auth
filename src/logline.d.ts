@@ -1,4 +1,4 @@
-// Types for @ordos/logline (ordos/logline js/logline.mjs), which ships none.
+// Types for @ordos/logline (ix/logline js/logline.mjs), which ships none.
 declare module "@ordos/logline" {
   export type Level = "info" | "warn" | "error";
   /** An object, or [key, value] pairs; a value is written with String(). */

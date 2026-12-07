@@ -5,7 +5,7 @@
 //! the tailnet and keeps the PC sign-in certificate. Each part is the Go program's
 //! (app/romaine-auth and internal/client before AUT-18) carried over one function at a time.
 //!
-//! In the world it is ordos's romaine-auth role: [`run`] with the role's arguments.
+//! In the world it is ix's romaine-auth role: [`run`] with the role's arguments.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -24,7 +24,7 @@ pub(crate) fn fail<T>(text: impl Into<String>) -> Result<T, Error> {
     Err(text.into().into())
 }
 
-/// ordos's romaine-auth role: `args` are its arguments, after the role's name. It answers
+/// ix's romaine-auth role: `args` are its arguments, after the role's name. It answers
 /// 0, or 1 once it has printed why it failed.
 pub fn run(args: Vec<OsString>) -> i32 {
     // Go reads Windows' UTF-16 command line with U+FFFD for a lone surrogate.

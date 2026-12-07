@@ -66,7 +66,7 @@ romaine-auth whoami
 romaine-auth user-login
 romaine-auth whoami --human
 romaine-auth ssh --user nelson nelsonpc hostname
-romaine-auth ssh -t --user nelson nelsonpc ordos -L at session attach
+romaine-auth ssh -t --user nelson nelsonpc ix -L at session attach
 romaine-auth op get /api/v3/users/me
 romaine-auth bao get secret/data/home/ntfy
 romaine-auth home-token --role shows --out FILE
@@ -75,11 +75,11 @@ romaine-auth version
 
 `bao` (auth-client's `BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
 
-`ssh` (`client::ssh`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12).
+`ssh` (`client::ssh`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ix -L at session attach` needs (AUT-12).
 
 `romaine-auth` is Rust since AUT-18 (ATT-52), carried over from its Go one function at a time:
 `rust/src/cmd` is the command line (each command's flags read and worded by goflag, as Go's
-`flag` package did) and `rust/src/client` its calls. In the world it is ordos's romaine-auth
+`flag` package did) and `rust/src/client` its calls. In the world it is ix's romaine-auth
 role, `romaine_auth::run` (ix/ix's `src/main.rs`); `rust/src/main.rs` is the program on its own, for
 this repository's tests. `cargo test` runs its unit tests. One difference from the
 Go: a `grant` file's string escapes are sent as Go escapes the characters, where Go's Marshal
@@ -148,7 +148,7 @@ tokens until their original 24-hour expiry.
 - **Better Auth** for the OAuth/OIDC flow, session storage, custom user fields, and JWT issuance
 - **Drizzle** (postgres-js driver) against a **CloudNativePG** Postgres cluster running in this app's namespace
 - All secrets injected via env: DB creds come from CNPG's auto-managed `auth-db-app` Secret; OAuth client secrets and `BETTER_AUTH_SECRET` arrive via an ExternalSecret synced from the auth-owned `ng6-auth` Key Vault. The pod itself has no direct Azure dependencies
-- **Logs**: the estate's one log line ([ordos/logline](https://forgejo.romaine.life/ix/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
+- **Logs**: the estate's one log line ([ix/logline](https://forgejo.romaine.life/ix/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
 
 ## Endpoints
 
@@ -866,7 +866,7 @@ npm run dev
 ArgoCD renders the Helm chart in [k8s/](k8s/) (Application manifest lives in
 `infra-bootstrap/k8s/apps/auth.yaml`). The pipeline is:
 
-1. CI comes from pipeline-templates' suites (its `fleet.json` entry). A merge that changes the server or `romaine-auth` releases v0.1.N: the crate's tag, which ordos links as its romaine-auth role, and the image, self-tested and pushed to `romainecr`; the release opens a checked PR updating `k8s/values.yaml`.
+1. CI comes from pipeline-templates' suites (its `fleet.json` entry). A merge that changes the server or `romaine-auth` releases v0.1.N: the crate's tag, which ix links as its romaine-auth role, and the image, self-tested and pushed to `romainecr`; the release opens a checked PR updating `k8s/values.yaml`.
 2. After that image pin merges, ArgoCD rolls the Deployment.
 3. CNPG manages the Postgres cluster lifecycle alongside
 

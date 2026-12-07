@@ -117,7 +117,7 @@ test("a job the rules don't name is refused, and the refusal carries its claims"
     ["another owner's repository", { ...releaseJob, repository: "stranger/at-home-tools" }],
     ["a repository name that only starts like ours", { ...releaseJob, repository: "romaine-life-evil/x" }],
     ["an owner name that only starts like ix", { ...releaseJob, repository: "ixx/x" }],
-    ["the ordos organization, empty since its repositories moved to ix", { ...releaseJob, repository: "ordos/shows" }],
+    ["the ix organization, empty since its repositories moved to ix", { ...releaseJob, repository: "ix/shows" }],
     ["a deeper repository path", { ...releaseJob, repository: "romaine-life/a/b" }],
     ["a branch", { ...releaseJob, ref: "refs/heads/feature" }],
     ["a tag", { ...releaseJob, ref: "refs/tags/v1.0.0" }],

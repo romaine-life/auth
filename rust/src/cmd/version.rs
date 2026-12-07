@@ -3,7 +3,7 @@
 use std::io::Write;
 
 /// romaine-auth's stamp: buildinfo's, which the release suite sets while it builds and
-/// which ordos sets to this role's own when the role starts. A local build has none.
+/// which ix sets to this role's own when the role starts. A local build has none.
 pub(crate) fn print_version(out: &mut dyn Write) {
     let version = buildinfo::tag();
     if version.is_empty() {
