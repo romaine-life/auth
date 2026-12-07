@@ -1,13 +1,13 @@
 [package]
 name = "romaine-auth"
-version = "0.1.114"
+version = "0.1.115"
 edition = "2024"
 description = "romaine-auth: a home machine's sign-ins, grants and SSH trust with auth.romaine.life"
 license = "MIT"
 repository = "https://forgejo.romaine.life/ix/auth"
 publish = false
 
-# ordos's romaine-auth role is this library's run (ordos.toml); the program on its own is
+# ordos's romaine-auth role is this library's run (ix/ix's src/main.rs); the program on its own is
 # src/main.rs, for this repository's tests and development.
 [lib]
 name = "romaine_auth"
