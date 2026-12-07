@@ -23,7 +23,7 @@
   "dependencies": {
     "@better-auth/oauth-provider": "^1.6.27",
     "@hono/node-server": "^1.13.0",
-    "@ordos/logline": "0.1.11",
+    "@ordos/logline": "0.1.12",
     "better-auth": "^1.6.27",
     "hono": "^4.6.0",
     "jose": "^6.1.3",
