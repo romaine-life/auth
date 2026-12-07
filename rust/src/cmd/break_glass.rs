@@ -17,7 +17,7 @@ use crate::{Error, eprint, fail, println};
 const BREAK_GLASS_USAGE: &str = "use break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] (ask for a scoped grant and wait for the decision; --scope is the scope asked for, \"<group>\" or \"<group> <target>\", since full break-glass is Nelson's to give; --no-wait prints one JSON line {kind, id, approveUrl, requestExpiresAt, reason, minutes, scope} and returns), break-glass wait ID [--json] (follow a request to its decision), or break-glass status --session ID [--json] [--azure] [--all] (exit 0 with the session's active grant, 1 with none; --azure counts an Azure grant naming the session; --all prints every grant it holds, scoped ones included, --json as one array)";
 
 fn trim(s: &str) -> String {
-    gostrings::strings::trim_space(s).to_string()
+    s.trim().to_string()
 }
 
 /// Go's runBreakGlass.

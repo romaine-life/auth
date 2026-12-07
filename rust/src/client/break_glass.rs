@@ -227,8 +227,8 @@ pub(crate) fn give(
     let out: Given = azure_call(cancel, "POST", &give_url(), "", Some(&body))?;
     if out.status != "approved" || out.id.is_empty() {
         return fail(format!(
-            "auth answered the give with status {}",
-            gostrings::strconv::quote(&out.status)
+            "auth answered the give with status {:?}",
+            out.status,
         ));
     }
     Ok(out)

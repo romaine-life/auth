@@ -136,7 +136,7 @@ fn tailscale_call<T: gojson::Decode + Default + Send>(
         return fail(format!(
             "{method} {path}: {} {}",
             resp.status_line(),
-            gostrings::strings::trim_space(&String::from_utf8_lossy(&msg))
+            String::from_utf8_lossy(&msg).trim()
         ));
     }
     let (data, read_err) = super::azure::read_up_to(resp.body(), u64::MAX);
@@ -180,7 +180,7 @@ pub(crate) struct TailnetState {
 }
 
 fn trimmed(out: &[u8]) -> String {
-    gostrings::strings::trim_space(&String::from_utf8_lossy(out)).to_string()
+    String::from_utf8_lossy(out).trim().to_string()
 }
 
 /// Go's ReadTailnetState: the node's state and the prefs `tailscale up` must restate.

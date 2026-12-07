@@ -57,7 +57,7 @@ pub(crate) fn request_reason(echoed: &str, sent: &str) -> String {
     if !echoed.is_empty() {
         return echoed.to_string();
     }
-    gostrings::strings::fields(sent).join(" ")
+    sent.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Go's splitID: a leading ID taken off the arguments, so `wait ID --json` and

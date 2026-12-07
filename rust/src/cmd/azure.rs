@@ -38,15 +38,11 @@ pub(crate) fn run_azure(cancel: &Cancel, args: &[String]) -> Result<(), Error> {
                 "file the request, print it as one JSON line and return, without signing in (AGT-74)",
             );
             parse(&mut fs, &args[1..])?;
-            if gostrings::strings::trim_space(&reason.get()).is_empty() || fs.narg() != 0 {
+            if reason.get().trim().is_empty() || fs.narg() != 0 {
                 return fail("azure request requires --reason TEXT");
             }
-            let req = request_azure_access(
-                cancel,
-                &reason.get(),
-                gostrings::strings::trim_space(&session.get()),
-                minutes.get(),
-            )?;
+            let req =
+                request_azure_access(cancel, &reason.get(), session.get().trim(), minutes.get())?;
             if no_wait.get() {
                 return print_json(&Pending {
                     kind: KIND_AZURE_ACCESS.to_string(),

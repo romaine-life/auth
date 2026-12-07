@@ -12,15 +12,9 @@ use authclient::Cancel;
 pub(crate) fn look_path(name: &str) -> Result<PathBuf, String> {
     let not_found = || {
         if cfg!(windows) {
-            format!(
-                "exec: {}: executable file not found in %PATH%",
-                gostrings::strconv::quote(name)
-            )
+            format!("exec: {name:?}: executable file not found in %PATH%",)
         } else {
-            format!(
-                "exec: {}: executable file not found in $PATH",
-                gostrings::strconv::quote(name)
-            )
+            format!("exec: {name:?}: executable file not found in $PATH",)
         }
     };
     let has_sep = if cfg!(windows) {
@@ -29,13 +23,8 @@ pub(crate) fn look_path(name: &str) -> Result<PathBuf, String> {
         name.contains('/')
     };
     if has_sep {
-        return find_executable(Path::new(name)).ok_or_else(|| {
-            format!(
-                "exec: {}: {}",
-                gostrings::strconv::quote(name),
-                missing_text()
-            )
-        });
+        return find_executable(Path::new(name))
+            .ok_or_else(|| format!("exec: {:?}: {}", name, missing_text(),));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {

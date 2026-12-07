@@ -2,7 +2,6 @@
 //! of an OS login. The Go's ssh-host.go.
 
 use authclient::Cancel;
-use gostrings::strings::{equal_fold, fields, to_lower, trim_space};
 
 use super::ssh_system::{host_paths, hostname, protect_host_path, reload_ssh, require_host_admin};
 use super::sshwire::{PublicKey, authorized_key_line, parse_authorized_key};
@@ -116,18 +115,19 @@ pub(crate) fn without_trust_block(original: &str) -> Result<String, Error> {
 /// auth_principals\%u in sshd's own folder. It is removed rather than reconciled (ATR-2);
 /// anything else naming a CA or principals still stops the install.
 fn retired_glimmung_trust(line: &str, root: &str) -> bool {
-    let line = trim_space(line);
+    let line = line.trim();
     if line == "# auth.romaine.life is the sole SSH CA issuer (glimmung remote-host execution)" {
         return true;
     }
-    let words = fields(line);
+    let words = line.split_whitespace().collect::<Vec<_>>();
     if words.len() != 2 {
         return false;
     }
-    let path = to_lower(&words[1].trim_matches('"').replace('\\', "/"));
-    let dir = to_lower(&root.replace('\\', "/")) + "/";
-    (equal_fold(words[0], "TrustedUserCAKeys") && path == dir.clone() + "auth-ca.pub")
-        || (equal_fold(words[0], "AuthorizedPrincipalsFile") && path == dir + "auth_principals/%u")
+    let path = words[1].trim_matches('"').replace('\\', "/").to_lowercase();
+    let dir = root.replace('\\', "/").to_lowercase() + "/";
+    (words[0].eq_ignore_ascii_case("TrustedUserCAKeys") && path == dir.clone() + "auth-ca.pub")
+        || (words[0].eq_ignore_ascii_case("AuthorizedPrincipalsFile")
+            && path == dir + "auth_principals/%u")
 }
 
 fn without_retired_trust(body: &str, root: &str) -> String {
@@ -142,9 +142,11 @@ pub(crate) fn ssh_config(original: &str, root: &str) -> Result<String, Error> {
     let body = without_trust_block(original)?;
     let body = without_retired_trust(&body, root);
     for line in body.split('\n') {
-        let words = fields(line);
+        let words = line.split_whitespace().collect::<Vec<_>>();
         let Some(first) = words.first() else { continue };
-        if equal_fold(first, "TrustedUserCAKeys") || equal_fold(first, "AuthorizedPrincipalsFile") {
+        if first.eq_ignore_ascii_case("TrustedUserCAKeys")
+            || first.eq_ignore_ascii_case("AuthorizedPrincipalsFile")
+        {
             return fail(
                 "existing SSH CA/principal configuration must be reconciled before installing machine trust",
             );
@@ -168,7 +170,7 @@ pub(crate) fn validate_ssh_principals(
     if !valid_login(user) || principals.is_empty() {
         return fail("an OS user and explicit machine principals are required");
     }
-    let hostname = to_lower(hostname);
+    let hostname = hostname.to_lowercase();
     let shortname = hostname.split('.').next().unwrap_or("").to_string();
     let mut hosts = vec![
         hostname.clone(),
@@ -176,7 +178,7 @@ pub(crate) fn validate_ssh_principals(
         format!("{shortname}.local"),
     ];
     for name in names {
-        let name = to_lower(name);
+        let name = name.to_lowercase();
         if !valid_host_name(&name) {
             return fail("invalid host name");
         }
@@ -217,11 +219,11 @@ pub(crate) fn release_principal_line() -> String {
 pub(crate) fn principal_lines(data: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for line in data.split('\n') {
-        let line = trim_space(line);
+        let line = line.trim();
         if line.contains(RELEASE_PREFIX) {
             lines.push(line.to_string());
         } else {
-            lines.extend(fields(line).into_iter().map(String::from));
+            lines.extend(line.split_whitespace().map(String::from));
         }
     }
     lines
@@ -245,7 +247,7 @@ fn principal_line_parts(line: &str) -> (Vec<String>, String) {
             start = i + 1;
         } else if (c == b' ' || c == b'\t') && !quoted {
             options.push(line[start..i].to_string());
-            return (options, trim_space(&line[i..]).to_string());
+            return (options, line[i..].trim().to_string());
         }
         i += 1;
     }
@@ -315,7 +317,7 @@ pub(crate) fn fetch_ssh_ca(cancel: &Cancel) -> Result<[u8; 32], Error> {
     let ca = crate::read_limited(response.body(), 16384)?;
     match parse_authorized_key(&ca) {
         Some((PublicKey::Ed25519(key), rest))
-            if trim_space(&String::from_utf8_lossy(&rest)).is_empty() =>
+            if String::from_utf8_lossy(&rest).trim().is_empty() =>
         {
             Ok(key)
         }
@@ -326,7 +328,7 @@ pub(crate) fn fetch_ssh_ca(cancel: &Cancel) -> Result<[u8; 32], Error> {
 /// Go's hostLogin: the principals file name sshd looks up for an OS login (%u).
 fn host_login(user: &str) -> String {
     if cfg!(windows) {
-        to_lower(user)
+        user.to_lowercase()
     } else {
         user.to_string()
     }
@@ -344,7 +346,7 @@ pub(crate) fn principals_path(root: &str, user: &str) -> String {
 pub(crate) fn principals_path_on(goos_name: &str, root: &str, user: &str) -> String {
     let mut login = user.to_string();
     if goos_name == "windows" {
-        login = to_lower(user);
+        login = user.to_lowercase();
     }
     if goos_name == "windows" && domain_login(&login) {
         let (domain, name) = login.split_once('\\').unwrap_or((&login, ""));
@@ -592,7 +594,7 @@ fn apply_ssh_config(
     if err.is_err() {
         return fail(format!(
             "SSH configuration refused: {}",
-            trim_space(&String::from_utf8_lossy(&out))
+            String::from_utf8_lossy(&out).trim()
         ));
     }
     write_host_file(path, config.as_bytes())?;

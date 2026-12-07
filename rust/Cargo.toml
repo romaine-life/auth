@@ -30,8 +30,6 @@ gojson = { git = "https://forgejo.romaine.life/ix/gojson" }
 goos = { git = "https://forgejo.romaine.life/ix/goos" }
 # Go's path/filepath: Clean, Join, Dir, as the Go joined sshd's and the SSH key's paths.
 gopath = { git = "https://forgejo.romaine.life/ix/gopath" }
-# Go's strings.Fields, TrimSpace, EqualFold, ToLower and %q, by Go's own tables.
-gostrings = { git = "https://forgejo.romaine.life/ix/gostrings" }
 # A grant's end on the PC's clock ("3:04 PM") and a token's expiry (RFC 3339), as Go writes them.
 gotime = { git = "https://forgejo.romaine.life/ix/gotime" }
 # Every call to auth and Tailscale, built for slow, lossy links, as the Go's netclient.

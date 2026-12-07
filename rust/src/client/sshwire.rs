@@ -163,11 +163,6 @@ pub(crate) fn parse_public_key(blob: &[u8]) -> Option<PublicKey> {
     }
 }
 
-/// Go's bytes.TrimSpace.
-fn trim_space(b: &[u8]) -> &[u8] {
-    gostrings::strings::trim_space_bytes(b)
-}
-
 /// Go's base64.StdEncoding: padding required, stray bits after the last character allowed.
 fn std_decode(b: &[u8]) -> Option<Vec<u8>> {
     use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
@@ -184,7 +179,7 @@ fn index_any_space(b: &[u8]) -> Option<usize> {
 
 /// Go's parseAuthorizedKey: base64 up to the next space, then the key.
 fn authorized_key_body(b: &[u8]) -> Option<PublicKey> {
-    let b = trim_space(b);
+    let b = b.trim_ascii();
     let i = index_any_space(b).unwrap_or(b.len());
     // Go's StdEncoding skips line breaks; a line here has none.
     let key = std_decode(&b[..i])?;
@@ -203,7 +198,7 @@ pub(crate) fn parse_authorized_key(text: &[u8]) -> Option<(PublicKey, Vec<u8>)> 
         if let Some(end) = line.iter().position(|&c| c == b'\r') {
             line = &line[..end];
         }
-        let line = trim_space(line);
+        let line = line.trim_ascii();
         if line.is_empty() || line[0] == b'#' {
             input = rest;
             continue;

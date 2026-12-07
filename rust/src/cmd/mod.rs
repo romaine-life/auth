@@ -311,10 +311,7 @@ fn ssh_host(cancel: &Cancel, args: &[String]) -> Result<(), Error> {
         return Ok(());
     }
     if user_scope {
-        let principals: Vec<String> = gostrings::strings::fields(&data)
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect();
+        let principals: Vec<String> = data.split_whitespace().map(|s| s.to_string()).collect();
         return client::ssh_user::install_ssh_user_trust(cancel, &user, &principals);
     }
     client::ssh_host::install_ssh_host_trust(

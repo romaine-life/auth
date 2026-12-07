@@ -74,7 +74,7 @@ pub(crate) fn install_ssh_user_trust(
         _ => return fail("cannot determine current OS login"),
     };
     let _ = cancel;
-    if user != gostrings::strings::trim_space(&login) {
+    if user != login.trim() {
         return fail("account SSH trust can only be installed for the current OS login");
     }
     let hostname = super::ssh_system::hostname()?;
