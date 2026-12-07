@@ -254,7 +254,7 @@ forgejoActions:
   # (`forgejo ssh certificate refused`) carries repository, ref, workflow, workflow_ref
   # and event_name as the token had them, and the rule is corrected from that line.
   sshCertRules:
-    - {"repository": "^(nelsong6|romaine-life|ordos)/[A-Za-z0-9._-]+$", "refs": ["refs/heads/main", "refs/heads/master"], "events": ["push", "workflow_dispatch"], "workflows": ["release/ci.yml"]}
+    - {"repository": "^(nelsong6|romaine-life|ix)/[A-Za-z0-9._-]+$", "refs": ["refs/heads/main", "refs/heads/master"], "events": ["push", "workflow_dispatch"], "workflows": ["release/ci.yml"]}
     - {"repository": "romaine-life/pipeline-templates", "refs": ["refs/heads/main"], "events": ["workflow_dispatch"], "workflows": ["deliver.yml"]}
 
 # Azure access on approval (src/azure-access.ts, AUT-9): the azure-access user-assigned
