@@ -47,7 +47,7 @@ Nelson accepted that (AUT-13); a separate Windows account for agents is the fix 
 matters.
 
 Home tools sign in as their machine with
-[auth-client](https://forgejo.romaine.life/ordos/auth-client), the library that was
+[auth-client](https://forgejo.romaine.life/ix/auth-client), the library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
 token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
 commands are the Rust crate in `rust/`, built on auth-client's crate, so a release of this
@@ -91,7 +91,7 @@ there: a `grant` file's string escapes are sent as Go escapes the characters, wh
 Marshal kept them as written.
 
 Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
-goes through [netclient](https://forgejo.romaine.life/ordos/netclient), the home
+goes through [netclient](https://forgejo.romaine.life/ix/netclient), the home
 tools' client for slow, lossy links (a hotel Wi-Fi at 250 ms and heavy loss, with the
 tunnel home up). No call has a total-duration cap. Connecting and the TLS handshake are
 bounded at 30 seconds each and the wait for response headers at 60; a response body fails
@@ -153,7 +153,7 @@ tokens until their original 24-hour expiry.
 - **Better Auth** for the OAuth/OIDC flow, session storage, custom user fields, and JWT issuance
 - **Drizzle** (postgres-js driver) against a **CloudNativePG** Postgres cluster running in this app's namespace
 - All secrets injected via env: DB creds come from CNPG's auto-managed `auth-db-app` Secret; OAuth client secrets and `BETTER_AUTH_SECRET` arrive via an ExternalSecret synced from the auth-owned `ng6-auth` Key Vault. The pod itself has no direct Azure dependencies
-- **Logs**: the estate's one log line ([ordos/logline](https://forgejo.romaine.life/ordos/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
+- **Logs**: the estate's one log line ([ordos/logline](https://forgejo.romaine.life/ix/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
 
 ## Endpoints
 

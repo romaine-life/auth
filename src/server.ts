@@ -2937,7 +2937,7 @@ function footer() {
       <div class="footer-links">
         <a href="/api/auth/jwks">/api/auth/jwks</a>
         <a href="/api/auth/get-session">/api/auth/get-session</a>
-        <a href="https://forgejo.romaine.life/ordos/auth">source</a>
+        <a href="https://forgejo.romaine.life/ix/auth">source</a>
       </div>
       <div class="footer-sigil">NEXUS-7 · BUILD ${BUILD}</div>
     </div>

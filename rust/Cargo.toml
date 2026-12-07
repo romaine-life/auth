@@ -4,7 +4,7 @@ version = "0.1.97"
 edition = "2024"
 description = "romaine-auth: a home machine's sign-ins, grants and SSH trust with auth.romaine.life"
 license = "MIT"
-repository = "https://forgejo.romaine.life/ordos/auth"
+repository = "https://forgejo.romaine.life/ix/auth"
 publish = false
 
 # ordos's romaine-auth role is this library's run (ordos.toml); the program on its own is
@@ -32,25 +32,25 @@ compare = []
 [dependencies]
 # The machine's key, its assertions, auth's token exchange, home tokens, OpenBao and
 # OpenProject calls and the credential files, as the Go's authclient.
-auth-client = { git = "https://forgejo.romaine.life/ordos/auth-client" }
+auth-client = { git = "https://forgejo.romaine.life/ix/auth-client" }
 # `version` answers with the release, as the Go program's buildinfo.Current did.
-buildinfo = { git = "https://forgejo.romaine.life/ordos/buildinfo" }
+buildinfo = { git = "https://forgejo.romaine.life/ix/buildinfo" }
 # Each command's flags, parsed and worded as Go's flag package does.
-goflag = { git = "https://forgejo.romaine.life/ordos/goflag" }
+goflag = { git = "https://forgejo.romaine.life/ix/goflag" }
 # Requests and answers read and written as Go's encoding/json does.
-gojson = { git = "https://forgejo.romaine.life/ordos/gojson" }
+gojson = { git = "https://forgejo.romaine.life/ix/gojson" }
 # Go's file calls and their errors' words (ReadFile, CreateTemp, Rename, ReadDir, Remove).
-goos = { git = "https://forgejo.romaine.life/ordos/goos" }
+goos = { git = "https://forgejo.romaine.life/ix/goos" }
 # Go's path/filepath: Clean, Join, Dir, as the Go joined sshd's and the SSH key's paths.
-gopath = { git = "https://forgejo.romaine.life/ordos/gopath" }
+gopath = { git = "https://forgejo.romaine.life/ix/gopath" }
 # Go's strings.Fields, TrimSpace, EqualFold, ToLower and %q, by Go's own tables.
-gostrings = { git = "https://forgejo.romaine.life/ordos/gostrings" }
+gostrings = { git = "https://forgejo.romaine.life/ix/gostrings" }
 # A grant's end on the PC's clock ("3:04 PM") and a token's expiry (RFC 3339), as Go writes them.
-gotime = { git = "https://forgejo.romaine.life/ordos/gotime" }
+gotime = { git = "https://forgejo.romaine.life/ix/gotime" }
 # Every call to auth and Tailscale, built for slow, lossy links, as the Go's netclient.
-netclient = { git = "https://forgejo.romaine.life/ordos/netclient" }
+netclient = { git = "https://forgejo.romaine.life/ix/netclient" }
 # The world's language: the sign-in page is handed to the PC through the world (OutsideOpen).
-at-language = { git = "https://forgejo.romaine.life/ordos/language" }
+at-language = { git = "https://forgejo.romaine.life/ix/language" }
 base64 = "0.22"
 # The fresh SSH key each `ssh` signs in with.
 ed25519-dalek = "2.2"

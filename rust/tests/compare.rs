@@ -129,7 +129,7 @@ fn patched_auth_client(port: u16, reference: Option<&str>) -> PathBuf {
         }
         run_ok(
             clone
-                .arg("https://forgejo.romaine.life/ordos/auth-client")
+                .arg("https://forgejo.romaine.life/ix/auth-client")
                 .arg(&dir),
             "cloning auth-client",
         );
@@ -230,7 +230,7 @@ romaine-auth = {{ path = {crate_dir:?}, features = ["compare"] }}
     // auth-client's patch is given last on the command line, so it wins over a companion patch of
     // auth-client in CI's file.
     let client_patch = format!(
-        "patch.\"https://forgejo.romaine.life/ordos/auth-client\".auth-client.path='{}'",
+        "patch.\"https://forgejo.romaine.life/ix/auth-client\".auth-client.path='{}'",
         client.join("rust").to_string_lossy()
     );
     std::fs::write(ws.join("Cargo.toml"), toml).unwrap();
@@ -357,7 +357,7 @@ fn build_go(out: &Path) {
             .arg("mod")
             .arg("edit")
             .arg(format!(
-                "-replace=forgejo.romaine.life/ordos/auth-client={}",
+                "-replace=forgejo.romaine.life/ix/auth-client={}",
                 ac.to_string_lossy().replace('\\', "/")
             )),
         "go mod edit",
