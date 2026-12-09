@@ -50,10 +50,10 @@ Home tools sign in as their machine with
 [auth-client](https://forgejo.romaine.life/ix/auth-client), the library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
 token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
-commands are the Rust crate in `rust/`, built on auth-client's crate, so a release of this
+commands are the C program here (`src/*.c`), built on auth-client, so a release of this
 repository reaches no other tool. The machine key is the Windows TPM key; there is no
 plaintext key fallback, and on Linux and macOS a command that needs the key answers that
-machine authentication in Rust is available on Windows only (auth-client keeps no Linux or
+machine authentication is available on Windows only (auth-client keeps no Linux or
 macOS key store: nothing at home calls one). The TPM takes one command at a time and turns the
 rest away while busy, so a busy answer is retried for up to ten seconds (AUT-5). `user-login` stores personal credentials in `user-token.json`;
 machine refresh uses `machine-token.json`. Neither reads the old mixed
@@ -77,13 +77,14 @@ romaine-auth version
 
 `ssh` (`client::ssh`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12).
 
-`romaine-auth` is Rust since AUT-18 (ATT-52), carried over from its Go one function at a time:
-`rust/src/cmd` is the command line (each command's flags read and worded by goflag, as Go's
-`flag` package did) and `rust/src/client` its calls. In the world it is ordos's romaine-auth
-role, `romaine_auth::run` (`ordos.toml`); `rust/src/main.rs` is the program on its own, for
-this repository's tests. `cargo test` runs its unit tests. One difference from the
-Go: a `grant` file's string escapes are sent as Go escapes the characters, where Go's Marshal
-kept them as written.
+`romaine-auth` is C since ORD-369, ported from its Rust (AUT-18, itself carried over from the
+Go): `src/cmd.c` is the command line (each command's flags read by decl and worded as Go's
+`flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` and
+`tailnet.c` its calls, `sshwire.c` and `pc_cert.c` the SSH and certificate formats, and `os.c`
+what it asks of the system itself. Ammon builds it and runs `test/auth_test.c`; the C suite
+also runs clang-tidy and the house checker. The differences from the Rust are listed on
+ORD-369. One difference from the Go: a `grant` file's string escapes are sent as Go escapes
+the characters, where Go's Marshal kept them as written.
 
 Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
 goes through [netclient](https://forgejo.romaine.life/ix/netclient), the home

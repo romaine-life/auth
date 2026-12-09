@@ -37,7 +37,7 @@ spec:
 # request, and with mode Request it verifies nothing against them. Self-signed, so cert-manager
 # writes the certificate itself as ca.crt, the key Envoy Gateway reads. Its key signs nothing.
 # commonName alone makes the subject exactly CN=romaine.life PC sign-in, encoded by Go's x509
-# as the PC's certificate is (rust/src/client/pc_cert.rs writes it as Go's x509 did), so the
+# as the PC's certificate is (src/pc_cert.c writes it as Go's x509 did), so the
 # bytes a browser compares match.
 apiVersion: cert-manager.io/v1
 kind: Issuer

@@ -1,0 +1,134 @@
+// The programs outside the world romaine-auth runs (the Rust's exec.rs): ssh, az, tailscale, sshd
+// and systemctl. Each is started at its own site, named in c-checker's list (kb
+// c-world-outside-doors), which builds the spawn and hands it here to run under the command's
+// context: killed once that ends, as Go's exec.CommandContext kills it, and its failure in Go's
+// words.
+#include <stdatomic.h>
+
+#include <platform.h>
+
+#include "auth_internal.h"
+
+// Ends the program once its cancel ends, unless it has exited first.
+struct outside_watch {
+    struct netclient_cancel *cancel;
+    struct platform_job job;
+    atomic_bool exited;
+};
+
+static void outside_watch_run(void *arg) {
+    struct outside_watch *w = arg;
+    (void)netclient_cancel_wait(w->cancel);
+    if (!atomic_load(&w->exited)) {
+        platform_job_kill(w->job);
+    }
+}
+
+// Hands this program's stdin to the child's until stdin ends, then closes and frees the child's.
+// Unix can't end a blocked read of stdin, so the thread is let go rather than joined.
+static void outside_forward_stdin(void *arg) {
+    struct platform_child_input *input = arg;
+    char chunk[4096];
+    for (;;) {
+        size_t got = 0;
+        struct error err;
+        if (platform_tty_read_stdin(chunk, sizeof chunk, &got, &err) != status_ok || got == 0) {
+            break;
+        }
+        platform_child_input_write(input, (str){chunk, got});
+    }
+    platform_child_input_free(input);
+}
+
+enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                              enum auth_output where, struct buf *captured, struct error *err) {
+    if (auth_ended(cancel, err)) {
+        return status_failed;
+    }
+    struct platform_queue *q = platform_queue_new(alloc_heap(), sizeof(struct platform_input));
+    struct platform_started started = {0};
+    if (platform_process_start(1, spawn, q, &started, err) != status_ok) {
+        platform_queue_unref(q);
+        return status_failed;
+    }
+    bool input_given = false;
+    if (started.input != nullptr) {
+        if (where == auth_output_attached) {
+            struct platform_thread *t = nullptr;
+            if (platform_thread_start(outside_forward_stdin, started.input, 0, "auth-stdin", &t, err) == status_ok) {
+                platform_thread_detach(t);
+                input_given = true;
+            }
+        }
+        if (!input_given) {
+            platform_child_input_close(started.input);
+        }
+    }
+    struct outside_watch *watch = ALLOC(alloc_heap(), struct outside_watch, 1);
+    watch->cancel = netclient_cancel_child(cancel);
+    watch->job = started.job;
+    atomic_init(&watch->exited, false);
+    struct platform_thread *watcher = nullptr;
+    struct error terr;
+    bool watching = platform_thread_start(outside_watch_run, watch, 0, "auth-watch", &watcher, &terr) == status_ok;
+    struct platform_exit_status exit = {platform_exit_code, 0};
+    bool ended = false;
+    bool exited = false;
+    while (!(ended && exited)) {
+        struct platform_input in;
+        if (!platform_queue_recv(q, &in)) {
+            break;
+        }
+        if (in.kind == platform_input_job_output) {
+            const struct platform_bytes *b = platform_input_bytes(&in);
+            if (b->len > 0) {
+                str bytes = {(const char *)b->ptr, b->len};
+                struct error werr;
+                switch (where) {
+                case auth_output_captured:
+                    buf_put(captured, bytes);
+                    break;
+                case auth_output_stderr:
+                    (void)platform_stderr_write(bytes, &werr);
+                    break;
+                case auth_output_stdout:
+                case auth_output_attached:
+                    (void)platform_stdout_write(bytes, &werr);
+                    break;
+                }
+            }
+            ended = ended || b->end;
+        } else if (in.kind == platform_input_exited && platform_input_exited_pid(&in) == started.pid) {
+            exit = platform_input_exit_status(&in);
+            exited = true;
+        }
+        platform_input_free(&in);
+    }
+    atomic_store(&watch->exited, true);
+    netclient_cancel_cancel(watch->cancel);
+    if (watching) {
+        platform_thread_join(watcher);
+    }
+    netclient_cancel_unref(watch->cancel);
+    ALLOC_DROP(alloc_heap(), watch, 1);
+    if (where == auth_output_attached) {
+        platform_tty_cancel_stdin_read();
+    } else if (started.input != nullptr) {
+        platform_child_input_free(started.input);
+    }
+    platform_queue_unref(q);
+    switch (exit.kind) {
+    case platform_exit_code:
+        if (exit.code != 0) {
+            error_set(err, "exit status %d", (int)exit.code);
+            return status_failed;
+        }
+        return status_ok;
+    case platform_exit_signal: {
+        str name = platform_signal_name(exit.code);
+        error_set(err, "signal: %.*s", (int)name.len, name.ptr);
+        return status_failed;
+    }
+    }
+    return status_ok;
+}

@@ -1,0 +1,435 @@
+// romaine-auth's pieces, shared by its files (the Rust's crate modules).
+#ifndef AUTH_INTERNAL_H
+#define AUTH_INTERNAL_H
+
+#include <authclient.h>
+#include <decl.h>
+#include <netclient.h>
+#include <platform.h>
+#include <stdint.h>
+
+#include "auth.h"
+
+// --- Output and errors (lib.rs) ----------------------------------------------------------------
+
+// Go's fmt.Println to standard output; a failed write is ignored, as Go ignores it.
+void auth_println(str text);
+// Go's fmt.Fprint(os.Stderr, ...).
+void auth_eprint(str text);
+// The same, formatted.
+[[gnu::format(printf, 1, 2)]] void auth_printlnf(const char *format, ...);
+[[gnu::format(printf, 1, 2)]] void auth_eprintf(const char *format, ...);
+// An auth-client failure's text as this program's error.
+STATUS enum status auth_from_client(const struct authclient_error *e, struct error *err);
+// text as this program's error.
+STATUS enum status auth_fail(struct error *err, str text);
+
+// --- The command's context (signal.rs) ---------------------------------------------------------
+
+// The command's cancel, ended by Ctrl+C, Ctrl+Break or the console closing (SIGINT or SIGTERM
+// elsewhere), so a wait or a call in progress fails with "context canceled".
+struct netclient_cancel *auth_cancel(void);
+// Go's ctx.Err() text when c has ended, into err; false while it hasn't.
+bool auth_ended(struct netclient_cancel *c, struct error *err);
+
+// --- Go's text (gostrings, gotime, net/url) ----------------------------------------------------
+
+// Go's utf8.DecodeRuneInString at s[at]: U+FFFD of width 1 where it isn't UTF-8.
+uint32_t auth_decode_rune(str s, size_t at, size_t *width);
+// Rust's String::from_utf8_lossy, appended to out.
+void auth_lossy_utf8(str s, struct buf *out);
+str auth_trim_space(str s);
+// Go's strings.Fields, each appended to list (its strings point into s).
+void auth_fields(str s, struct decl_strs *list, struct allocator *a);
+// Go's strings.Join, appended to out.
+void auth_join(struct buf *out, const str *items, size_t count, str sep);
+// Go's strings.EqualFold for ASCII, and ToLower, appended to out.
+bool auth_equal_fold_ascii(str a, str b);
+void auth_to_lower(struct buf *out, str s);
+// Go's url.QueryEscape and url.PathEscape, appended to out.
+void auth_query_escape(struct buf *out, str s);
+void auth_path_escape(struct buf *out, str s);
+// Go's url.QueryUnescape; false where Go's fails.
+bool auth_query_unescape(str s, struct buf *out);
+// Go's %q of a string, appended to out.
+void auth_go_quote(struct buf *out, str s);
+// A Unix time as the PC's clock shows it, Go's "3:04 PM", appended to out.
+void auth_format_unix(struct buf *out, int64_t t);
+// A Unix time in UTC as Go's RFC 3339 ("2006-01-02T15:04:05Z"), appended to out.
+void auth_rfc3339(struct buf *out, int64_t t);
+// The civil date and time of a Unix time in UTC.
+void auth_civil(int64_t t, int64_t *year, int *month, int *day, int *hour, int *minute, int *second);
+
+// --- base64 -----------------------------------------------------------------------------------
+
+void auth_base64(struct buf *out, const uint8_t *data, size_t len, bool url);
+// Go's base64.StdEncoding (url false: padding required) or RawURLEncoding (url true: none); stray
+// bits after the last character are allowed. False where it isn't base64.
+bool auth_base64_decode(str s, bool url, struct buf *out);
+
+// --- JSON as Go's encoding/json writes it ------------------------------------------------------
+
+// One object, its keys in the order written (a struct's field order, or a map's sorted keys).
+struct auth_json {
+    struct buf *out;
+    bool first;
+};
+
+void auth_json_begin(struct auth_json *j, struct buf *out);
+void auth_json_end(struct auth_json *j);
+void auth_json_str(struct auth_json *j, const char *key, str value);
+void auth_json_i64(struct auth_json *j, const char *key, int64_t value);
+void auth_json_bool(struct auth_json *j, const char *key, bool value);
+// JSON text written as it is (a nested value written by hand).
+void auth_json_raw(struct auth_json *j, const char *key, str json);
+// A string as Go's Marshal writes it: <, > and & escaped, invalid UTF-8 as U+FFFD.
+void auth_json_string(struct buf *out, str s);
+// A list of strings as a JSON array.
+void auth_json_strings(struct buf *out, const str *items, size_t count);
+// An answer read into a record as Go decodes it: missing keys stay empty, null leaves a field
+// as it was. value must own nothing yet.
+STATUS enum status auth_json_read(const struct decl_type *type, str text, void *value, struct error *err);
+// A JSON value written back as Go writes a json.RawMessage; false where it isn't JSON.
+bool auth_json_canonical(str text, struct buf *out);
+// A JSON object of strings (Go's map[string]string) set in fields; null is none.
+STATUS enum status auth_json_string_map(str text, struct authclient_fields *fields, struct error *err);
+// The system's random bytes.
+STATUS enum status auth_random(void *bytes, size_t len, struct error *err);
+
+// --- Flags (goflag) ----------------------------------------------------------------------------
+
+// Go's flags.Parse(args) on a ContinueOnError FlagSet: a mistake prints Go's message and usage on
+// stderr and is the command's error, "flag: help requested" for -h. *rest is where the arguments
+// after the flags start.
+STATUS enum status auth_flags(const struct decl_command *command, const str *args, size_t count, void *values,
+                              size_t *rest, struct error *err);
+// The macros' parameters aren't named for the fields they set, so .help stays a designator.
+#define AUTH_FLAG_STR(flag, text, record, field)                                                                       \
+    {.long_name = (flag), .help = (text), .offset = offsetof(record, field), .kind = decl_arg_str}
+#define AUTH_FLAG_BOOL(flag, text, record, field)                                                                      \
+    {.long_name = (flag), .help = (text), .offset = offsetof(record, field), .kind = decl_arg_switch}
+#define AUTH_FLAG_INT(flag, dflt, text, record, field)                                                                 \
+    {.long_name = (flag), .help = (text), .offset = offsetof(record, field), .default_value = (dflt),               \
+     .kind = decl_arg_i64}
+#define AUTH_COMMAND(cmd_name, list)                                                                                   \
+    {.name = (cmd_name), .args = (list), .arg_count = sizeof(list) / sizeof((list)[0]), .style = decl_style_go}
+
+// --- Records auth answers with -----------------------------------------------------------------
+
+#define AUTH_REGISTRATION(X)                                                                                           \
+    X(string, device_id, "device_id")                                                                                  \
+    X(string, name, "name")                                                                                            \
+    X(string, token_url, "token_url")                                                                                  \
+    X(string, subject, "machine_subject")
+DECL_RECORD(auth_registration, AUTH_REGISTRATION);
+
+#define AUTH_CREDS(X)                                                                                                  \
+    X(string, token, "token")                                                                                          \
+    X(i64, expires_at, "expires_at")                                                                                   \
+    X(string, subject, "subject")                                                                                      \
+    X(string, certificate, "certificate")                                                                              \
+    X(string, principal, "principal")
+DECL_RECORD(auth_creds, AUTH_CREDS);
+
+#define AUTH_REFUSAL(X)                                                                                                \
+    X(string, error, "error")                                                                                          \
+    X(string, reason, "reason")
+DECL_RECORD(auth_refusal, AUTH_REFUSAL);
+
+#define AUTH_AZURE_REQUEST(X)                                                                                          \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, device, "device")                                                                                        \
+    X(string, session, "session")                                                                                      \
+    X(string, reason, "reason")                                                                                        \
+    X(i64, minutes, "minutes")                                                                                         \
+    X(string, approve_url, "approve_url")                                                                              \
+    X(i64, request_expires_at, "request_expires_at")                                                                   \
+    X(i64, grant_expires_at, "grant_expires_at")                                                                       \
+    X(string, decided_by, "decided_by")
+DECL_RECORD(auth_azure_request, AUTH_AZURE_REQUEST);
+
+#define AUTH_AZURE_TOKEN(X)                                                                                            \
+    X(string, token, "token")                                                                                          \
+    X(i64, expires_at, "expires_at")                                                                                   \
+    X(string, client_id, "client_id")                                                                                  \
+    X(string, tenant_id, "tenant_id")                                                                                  \
+    X(string, grant_id, "grant_id")                                                                                    \
+    X(i64, grant_expires_at, "grant_expires_at")
+DECL_RECORD(auth_azure_token, AUTH_AZURE_TOKEN);
+
+#define AUTH_BG_REQUEST(X)                                                                                             \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, device, "device")                                                                                        \
+    X(string, session, "session")                                                                                      \
+    X(string, reason, "reason")                                                                                        \
+    X(i64, minutes, "minutes")                                                                                         \
+    X(string, scope, "scope")                                                                                          \
+    X(string, approve_url, "approveUrl")                                                                               \
+    X(i64, request_expires_at, "requestExpiresAt")                                                                     \
+    X(i64, grant_expires_at, "grantExpiresAt")                                                                         \
+    X(string, decided_by, "decidedBy")
+DECL_RECORD(auth_bg_request, AUTH_BG_REQUEST);
+
+#define AUTH_GRANT(X)                                                                                                  \
+    X(string, id, "id")                                                                                                \
+    X(string, kind, "kind")                                                                                            \
+    X(string, session, "session")                                                                                      \
+    X(i64, grant_expires_at, "grantExpiresAt")                                                                         \
+    X(string, scope, "scope")
+DECL_RECORD(auth_grant, AUTH_GRANT);
+
+#define AUTH_CLUSTER_TOKEN(X)                                                                                          \
+    X(string, token, "token")                                                                                          \
+    X(i64, expires_at, "expires_at")                                                                                   \
+    X(string, device, "device")                                                                                        \
+    X(string, grant_id, "grant_id")                                                                                    \
+    X(string, session, "session")                                                                                      \
+    X(i64, grant_expires_at, "grant_expires_at")
+DECL_RECORD(auth_cluster_token, AUTH_CLUSTER_TOKEN);
+
+#define AUTH_GIVEN(X)                                                                                                  \
+    X(string, kind, "kind")                                                                                            \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, session, "session")                                                                                      \
+    X(i64, grant_expires_at, "grantExpiresAt")
+DECL_RECORD(auth_given, AUTH_GIVEN);
+
+#define AUTH_DECISION(X)                                                                                               \
+    X(string, kind, "kind")                                                                                            \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, decided_by, "decidedBy")                                                                                 \
+    X(i64, grant_expires_at, "grantExpiresAt")
+DECL_RECORD(auth_decision, AUTH_DECISION);
+
+#define AUTH_AGENT_REQUEST(X)                                                                                          \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, pc, "pc")                                                                                                \
+    X(string, name, "name")                                                                                            \
+    X(string, approve_url, "approve_url")                                                                              \
+    X(i64, request_expires_at, "request_expires_at")                                                                   \
+    X(string, decided_by, "decided_by")                                                                                \
+    X(opt(record(auth_registration)), registration, "registration")
+DECL_RECORD(auth_agent_request, AUTH_AGENT_REQUEST);
+
+#define AUTH_TS_TOKEN(X)                                                                                               \
+    X(string, token, "token")                                                                                          \
+    X(i64, expires_at, "expires_at")                                                                                   \
+    X(string, subject, "subject")                                                                                      \
+    X(string, audience, "audience")
+DECL_RECORD(auth_ts_token, AUTH_TS_TOKEN);
+
+#define AUTH_TS_ANSWER(X)                                                                                              \
+    X(string, access_token, "access_token")                                                                            \
+    X(string, key, "key")                                                                                              \
+    X(string, backend_state, "BackendState")                                                                           \
+    X(opt(list(string)), advertise_tags, "AdvertiseTags")                                                              \
+    X(bool, route_all, "RouteAll")                                                                                     \
+    X(bool, force_daemon, "ForceDaemon")                                                                               \
+    X(string, hostname, "Hostname")
+DECL_RECORD(auth_ts_answer, AUTH_TS_ANSWER);
+
+// --- The client (client/mod.rs) ----------------------------------------------------------------
+
+// auth's client: no redirects, as every call to auth is made (requestClient).
+struct netclient_client *auth_request_client(void);
+// The machine's registration in auth-client's form, and back.
+void auth_registration_to_client(const struct auth_registration *r, struct authclient_registration *out);
+// Go's post: body (JSON) to url as bearer when it isn't empty, the answer read into value.
+STATUS enum status auth_post(str url, str body, str bearer, const struct decl_type *type, void *value,
+                             struct error *err);
+// Go's exchangeInto: an assertion for the fields signed with this machine's key, the answer read
+// into value.
+STATUS enum status auth_exchange_into(const struct authclient_fields *fields, const struct decl_type *type,
+                                      void *value, struct error *err);
+// Go's exchangeWith: the same for a registration, saved or not yet.
+STATUS enum status auth_exchange_with(const struct authclient_registration *reg,
+                                      const struct authclient_fields *fields, const struct decl_type *type,
+                                      void *value, struct error *err);
+// Go's Enroll.
+STATUS enum status auth_enroll(str name, struct authclient_registration *reg, struct error *err);
+// Go's SetMachineGrants.
+STATUS enum status auth_set_machine_grants(str subject, str apps, struct error *err);
+// Go's HumanLogin and UserLogin.
+STATUS enum status auth_human_login(struct authclient_credentials *c, struct error *err);
+STATUS enum status auth_user_login(struct error *err);
+// One request to the sign-in callback as Go's mux and handler answered it (login.go): the status,
+// its reason and body, and whether the code (appended to code) was taken.
+uint16_t auth_callback_answer(str request_line, str state, bool code_free, struct buf *code, str *reason, str *body);
+
+// The first n bytes of an answer's body, appended to out; a failed read in netclient's words.
+STATUS enum status auth_read_up_to(struct netclient_response *res, size_t n, struct buf *out, struct error *err);
+// This machine's token for auth's own calls, appended to token.
+STATUS enum status auth_machine_token(struct buf *token, struct error *err);
+
+// --- Grants: Azure, break-glass, approvals, agent devices ----------------------------------------
+
+#define AUTH_KIND_BREAK_GLASS "break-glass"
+#define AUTH_KIND_AZURE_ACCESS "azure-access"
+#define AUTH_KIND_AGENT_DEVICE "agent-device"
+
+// Go's azureCall: a JSON request with the bearer (none when empty), a 200 answer read into value
+// (a list of type's records when list), a refusal in auth's own words.
+STATUS enum status auth_call(str method, str url, str bearer, const str *body, const struct decl_type *type, bool list,
+                             void *value, struct error *err);
+// Follows a request by its kind's address until it isn't pending (WaitAzureAccess and the rest).
+// status_at is where the record's status string is.
+STATUS enum status auth_wait_decided(str base, str id, const struct decl_type *type, void *value, size_t status_at,
+                                     struct error *err);
+// The line `wait ID --json` prints once a request isn't pending.
+struct auth_decided {
+    struct buf id;
+    struct buf status;
+    struct buf decided_by;
+    int64_t grant_expires_at;
+    int64_t request_expires_at;
+};
+typedef enum status auth_wait_fn(str id, struct auth_decided *d, struct error *err);
+// Go's runWait: `<kind> wait ID [--json]`.
+STATUS enum status auth_run_wait(str kind, const str *args, size_t count, auth_wait_fn *wait, struct error *err);
+// The line `request --no-wait` prints; scope is left out when empty.
+void auth_print_pending(str kind, str id, str approve_url, int64_t request_expires_at, str reason, int64_t minutes,
+                        str scope);
+STATUS enum status auth_cmd_azure(const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_break_glass(const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_give(const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_cluster(const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_decide(str decision, const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_agent_device(const str *args, size_t count, struct error *err);
+// Go's clusterSession: --session, else the Claude session this runs in.
+void auth_cluster_session(str flagged, str from_env, struct buf *out);
+// Go's ExecCredential, appended to out.
+void auth_exec_credential(const struct auth_cluster_token *t, struct buf *out);
+// Go's requestReason.
+void auth_request_reason(str echoed, str sent, struct buf *out);
+
+// --- SSH ---------------------------------------------------------------------------------------
+
+// OpenSSH's key formats as golang.org/x/crypto/ssh reads and writes them (sshwire.rs).
+enum auth_key_kind : uint8_t {
+    auth_key_none, // not a key Go's ParsePublicKey takes
+    auth_key_ed25519,
+    auth_key_ed25519_cert,
+    auth_key_other,
+    auth_key_other_cert,
+};
+enum auth_key_kind auth_parse_public_key(str blob, uint8_t key[32]);
+// Go's ParseAuthorizedKey: the first key and where the rest after its line starts (*rest).
+enum auth_key_kind auth_parse_authorized_key(str text, uint8_t key[32], str *rest);
+// Go's MarshalAuthorizedKey of an Ed25519 key: "ssh-ed25519 <base64>\n".
+void auth_authorized_key_line(struct buf *out, const uint8_t key[32]);
+// Go's pem.EncodeToMemory(ssh.MarshalPrivateKey(key, "")) for an Ed25519 key.
+void auth_private_key_pem(struct buf *out, const uint8_t seed[32], const uint8_t public_key[32], uint32_t check);
+// Go's sshArgv.
+void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, const str *args, size_t count,
+                   struct buf *storage, struct decl_strs *argv, struct allocator *a);
+// A temporary folder named prefix and a random number, made; its path in out.
+STATUS enum status auth_mkdir_temp(str prefix, struct buf *out, struct error *err);
+STATUS enum status auth_cmd_ssh(const str *args, size_t count, struct error *err);
+STATUS enum status auth_cmd_ssh_host(const str *args, size_t count, struct error *err);
+
+// ssh_host.rs's checks, for the tests.
+bool auth_valid_login(str user);
+bool auth_domain_login(str user);
+STATUS enum status auth_without_trust_block(str original, struct buf *out, struct error *err);
+STATUS enum status auth_ssh_config(str original, str root, struct buf *out, struct error *err);
+STATUS enum status auth_validate_principals(str user, const str *principals, size_t count, str hostname,
+                                            const str *names, size_t name_count, struct error *err);
+void auth_release_principal_line(struct buf *out);
+// Go's validateReleaseLine: the release principal only as auth_release_principal_line writes it.
+STATUS enum status auth_validate_release_line(str line, struct error *err);
+// Go's PrincipalLines, their strings in storage's lines, pointing into data.
+void auth_principal_lines(str data, struct decl_strs *lines, struct allocator *a);
+STATUS enum status auth_validate_host_principals(str user, const str *lines, size_t count, str hostname,
+                                                 const str *names, size_t name_count, struct error *err);
+void auth_principals_path_on(str os, str root, str user, struct buf *out);
+STATUS enum status auth_ssh_authorized_keys(str original, const uint8_t key[32], const str *principals, size_t count,
+                                            struct buf *out, struct error *err);
+STATUS enum status auth_fetch_ssh_ca(uint8_t key[32], struct error *err);
+// The logins with installed trust under root, appended to logins' storage.
+STATUS enum status auth_installed_logins(str root, struct buf *names, struct decl_strs *logins, struct error *err);
+// The removal's steps with the sshd_config apply given (remove_host_trust).
+typedef enum status auth_apply_fn(void *ctx, str path, str original, str config, struct error *err);
+STATUS enum status auth_remove_host_trust(str root, str user, auth_apply_fn *apply, void *ctx, struct error *err);
+
+// --- Tailnet -----------------------------------------------------------------------------------
+
+STATUS enum status auth_join_tailnet(bool force, struct buf *message, struct error *err);
+
+// --- The PC sign-in certificate (pc_cert.rs) ---------------------------------------------------
+
+#define AUTH_PC_CERT_NAME "romaine.life PC sign-in"
+
+struct auth_p256 {
+    uint8_t x[32];
+    uint8_t y[32];
+};
+
+STATUS enum status auth_jwk_public_key(const struct authclient_fields *jwk, struct auth_p256 *out,
+                                       struct error *err);
+// The TBS certificate Go's CreateCertificate writes for serial (16 bytes, big-endian), the key and
+// now (Unix seconds).
+void auth_tbs_certificate(struct buf *out, const uint8_t serial[16], const struct auth_p256 *key, int64_t now);
+// The whole certificate: tbs signed by sig (r and s, 32 bytes each).
+void auth_signed_certificate(struct buf *out, str tbs, const uint8_t sig[64]);
+STATUS enum status auth_new_pc_cert(struct authclient_key *key, const struct auth_p256 *pub, int64_t now,
+                                    struct buf *out, struct error *err);
+// What a stored certificate says, as far as the check reads it.
+struct auth_installed {
+    struct buf common_name;
+    bool has_key;
+    struct auth_p256 key;
+    int64_t not_after;
+};
+bool auth_read_certificate(str der, struct auth_installed *out);
+void auth_installed_drop(struct auth_installed *c);
+bool auth_pc_cert_current(const struct auth_installed *c, const struct auth_p256 *pub, int64_t now);
+
+// --- The command line (cmd.c) -------------------------------------------------------------------
+
+// Go's opPath: Git Bash's C:/Program Files/Git/api/v3/x back to /api/v3/x, appended to out.
+void auth_op_path(str arg, struct buf *out);
+
+// --- The OS's own calls (os.c) -----------------------------------------------------------------
+
+bool auth_os_windows(void);
+// Go's exec.LookPath, failing in Go's words; the path in out.
+STATUS enum status auth_os_look_path(str name, struct buf *out, struct error *err);
+
+// Go's InstallPCCert: "current" or "installed" appended to state.
+STATUS enum status auth_os_install_pc_cert(struct buf *state, struct error *err);
+// Go's requireHostAdmin.
+STATUS enum status auth_os_require_host_admin(struct error *err);
+// Go's protectHostPath: SYSTEM and Administrators alone on Windows; 0755 or 0644 elsewhere.
+STATUS enum status auth_os_protect_host_path(str path, bool directory, struct error *err);
+// os.Chmod, failing in Go's words.
+STATUS enum status auth_os_chmod(str path, uint32_t mode, struct error *err);
+// Go's reloadSSH on Windows (sshd stopped and started within 15 seconds) and macOS (nothing); on
+// Linux *systemd is set, for the caller's systemctl reload.
+STATUS enum status auth_os_reload_sshd(struct netclient_cancel *cancel, bool *systemd, struct error *err);
+// Windows' ProgramData folder, appended to out.
+STATUS enum status auth_os_program_data(struct buf *out, struct error *err);
+// Whether path is a real directory, not a link (lstat), and whether a regular file.
+bool auth_os_is_real_dir(str path);
+bool auth_os_lstat_regular(str path, bool *exists);
+
+// --- The outside programs (kb c-world-outside-doors) --------------------------------------------
+
+// Where an outsider's output goes: kept, or on this program's stderr or stdout; attached also hands
+// it this program's stdin.
+enum auth_output : uint8_t {
+    auth_output_captured,
+    auth_output_stderr,
+    auth_output_stdout,
+    auth_output_attached,
+};
+// Runs the spawn a site built under cancel, killed once that ends; its failure in Go's words
+// ("exit status 1", "signal: killed"). Captured output is appended to captured.
+STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                     enum auth_output where, struct buf *captured, struct error *err);
+
+#endif

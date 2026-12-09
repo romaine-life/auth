@@ -1,0 +1,25 @@
+# What romaine-auth builds against (pipeline-templates suites/c/uses.mjs): a world component as
+# <owner/repo>, an outside library by its name on the world's list (ix/ix release/outside.pin).
+ix/base
+# The machine's key, its assertions and token exchange, the credential files, OpenBao and
+# OpenProject as the machine.
+ix/auth-client
+# version answers with the release.
+ix/buildinfo
+# The flags, read as Go's flag package reads them, and auth's answers read as JSON.
+ix/decl
+# The sign-in page opened in the person's browser through the world.
+ix/language
+# platform's headers name logline's levels in their log calls, so romaine-auth reads logline's
+# header through them.
+ix/logline
+# Every call to auth, Tailscale and OpenBao, built for slow, lossy links, and PSA's SHA-256.
+ix/netclient
+# Files, the sign-in callback's listener, the outside programs' door, signals and the clock.
+ix/platform
+# The PC sign-in certificate's SHA-256 and the PSA crypto netclient readies.
+mbedtls
+# The ssh command's Ed25519 key pair.
+monocypher
+# A raw JSON value written back as Go writes it.
+yyjson
