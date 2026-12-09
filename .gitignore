@@ -25,5 +25,5 @@ override.tf.json
 *_override.tf.json
 .claude/
 
-# Rust (rust/)
-/target/
+# Ammon's output (the C build)
+/out/

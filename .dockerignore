@@ -9,7 +9,8 @@ dist
 .dockerignore
 .env
 .env.*
-target
-rust
-Cargo.toml
-Cargo.lock
+out
+src/*.c
+src/*.h
+include
+test
