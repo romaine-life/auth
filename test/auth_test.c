@@ -3,6 +3,7 @@
 // authorized_keys block, the PC sign-in certificate read back, the sign-in callback's answers, and
 // the JSON lines a window reads.
 #include <ammon_test.h>
+#include <ssh_world.h>
 #include <string.h>
 
 #include "../src/auth_internal.h"
@@ -199,20 +200,34 @@ TEST(an_authorized_key_line_reads_back) {
     buf_drop(&line);
 }
 
-TEST(a_private_key_is_openssh_pem) {
+// romaine-auth ssh's key files are ix/ssh-world's (its own tests hold them to ssh-keygen's bytes):
+// the public line is the one auth reads back, and the private file reads back as the same key.
+TEST(the_ssh_keys_files_are_ssh_worlds) {
+    struct ssh_world_key key;
+    CHECK_EQ(ssh_world_key_generate(&key, &(struct error){0}), status_ok);
+    struct buf line;
+    buf_init(&line, alloc_heap());
+    ssh_world_key_public_line(&key, STR(""), &line);
+    struct buf ours;
+    buf_init(&ours, alloc_heap());
+    auth_authorized_key_line(&ours, key.public_key);
+    EXPECT_STR_EQ(B(line), B(ours));
     struct buf pem;
     buf_init(&pem, alloc_heap());
-    uint8_t seed[32] = {0};
-    auth_private_key_pem(&pem, seed, test_key, 0x01020304);
+    ssh_world_key_private_file(&key, STR(""), 0x01020304, &pem);
     EXPECT(str_starts_with(B(pem), STR("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA")));
-    EXPECT(str_ends_with(B(pem), STR("\n-----END OPENSSH PRIVATE KEY-----\n")));
-    str rest = B(pem);
-    while (rest.len > 0) {
-        size_t nl = str_find(rest, STR("\n"));
-        EXPECT(nl <= 64 || str_starts_with(rest, STR("-----")));
-        rest = nl == rest.len ? STR("") : str_slice(rest, nl + 1, rest.len - nl - 1);
-    }
+    struct ssh_world_key back;
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(ssh_world_key_read(B(pem), &back, &why), status_ok);
+    EXPECT_EQ(memcmp(back.public_key, key.public_key, 32), 0);
+    EXPECT_EQ(memcmp(back.secret, key.secret, 64), 0);
+    ssh_world_key_wipe(&back);
+    ssh_world_key_wipe(&key);
+    buf_drop(&why);
     buf_drop(&pem);
+    buf_drop(&ours);
+    buf_drop(&line);
 }
 
 TEST(ssh_argv_is_the_gos) {

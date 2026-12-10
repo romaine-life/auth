@@ -19,7 +19,7 @@ ix/netclient
 ix/platform
 # The PC sign-in certificate's SHA-256 and the PSA crypto netclient readies.
 mbedtls
-# The ssh command's Ed25519 key pair.
-monocypher
+# The ssh command's Ed25519 key pair and its files, the code nas-admin's and phone's keys use.
+ix/ssh-world
 # A raw JSON value written back as Go writes it.
 yyjson
