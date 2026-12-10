@@ -679,6 +679,48 @@ bool auth_json_canonical(str text, struct buf *out) {
     return true;
 }
 
+enum status auth_json_object_open(str text, const str *drop, size_t drop_count, struct buf *out, size_t *members,
+                                  struct error *err) {
+    yyjson_read_err e;
+    yyjson_doc *doc =
+        yyjson_read_opts((char *)text.ptr, text.len, YYJSON_READ_NUMBER_AS_RAW, nullptr, &e);
+    if (doc == nullptr) {
+        error_set(err, "%s at byte %zu", e.msg, e.pos);
+        return status_failed;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        error_set(err, "not a JSON object");
+        return status_failed;
+    }
+    *members = 0;
+    buf_put_byte(out, '{');
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val *key = nullptr;
+    yyjson_val *val = nullptr;
+    yyjson_obj_foreach(root, idx, max, key, val) {
+        str name = {yyjson_get_str(key), yyjson_get_len(key)};
+        bool dropped = false;
+        for (size_t i = 0; i < drop_count && !dropped; i++) {
+            dropped = str_eq(name, drop[i]);
+        }
+        if (dropped) {
+            continue;
+        }
+        if (*members > 0) {
+            buf_put_byte(out, ',');
+        }
+        auth_json_string(out, name);
+        buf_put_byte(out, ':');
+        util_json_write(out, val);
+        (*members)++; // house: counter
+    }
+    yyjson_doc_free(doc);
+    return status_ok;
+}
+
 // A JSON object of strings (Go's map[string]string), each key set in fields; a null is none.
 enum status auth_json_string_map(str text, struct authclient_fields *fields, struct error *err) {
     yyjson_read_err e;
