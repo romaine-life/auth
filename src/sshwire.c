@@ -1,12 +1,15 @@
 // house: counter pointer-arithmetic
 // OpenSSH's key formats as golang.org/x/crypto/ssh reads and writes them (the Rust's sshwire.rs):
-// ParseAuthorizedKey (auth's SSH CA key and the certificates it issues), ParsePublicKey,
-// MarshalAuthorizedKey and MarshalPrivateKey of an Ed25519 key. Ed25519 keys and certificates are
+// ParseAuthorizedKey (auth's SSH CA key and the certificates it issues), ParsePublicKey, and
+// MarshalAuthorizedKey of an Ed25519 key through ix/ssh-world's key code, which also writes
+// romaine-auth ssh's private key (ORD-501). Ed25519 keys and certificates are
 // read step for step as Go reads them; a key or certificate of another algorithm only has to be
 // told valid or not, read here for its wire shape.
 #include <stdckdint.h>
 #include <stdint.h>
 #include <string.h>
+
+#include <ssh_world.h>
 
 #include "auth_internal.h"
 
@@ -337,76 +340,8 @@ enum auth_key_kind auth_parse_authorized_key(str text, uint8_t key[32], str *res
     return auth_key_none;
 }
 
-static void wire_put_u32(struct buf *out, uint32_t v) {
-    buf_put_byte(out, (char)(v >> 24U));
-    buf_put_byte(out, (char)(v >> 16U));
-    buf_put_byte(out, (char)(v >> 8U));
-    buf_put_byte(out, (char)v);
-}
-
-static void wire_put_string(struct buf *out, str s) {
-    wire_put_u32(out, (uint32_t)s.len);
-    buf_put(out, s);
-}
-
-// An Ed25519 public key's wire form (Go's PublicKey.Marshal).
-static void wire_ed25519_blob(struct buf *out, const uint8_t key[32]) {
-    wire_put_string(out, STR("ssh-ed25519"));
-    wire_put_string(out, (str){(const char *)key, 32});
-}
-
 void auth_authorized_key_line(struct buf *out, const uint8_t key[32]) {
-    struct buf blob;
-    buf_init(&blob, alloc_heap());
-    wire_ed25519_blob(&blob, key);
-    buf_put(out, STR("ssh-ed25519 "));
-    auth_base64(out, (const uint8_t *)blob.ptr, blob.len, false);
-    buf_put_byte(out, '\n');
-    buf_drop(&blob);
-}
-
-void auth_private_key_pem(struct buf *out, const uint8_t seed[32], const uint8_t public_key[32], uint32_t check) {
-    struct buf private;
-    buf_init(&private, alloc_heap());
-    wire_put_u32(&private, check);
-    wire_put_u32(&private, check);
-    wire_put_string(&private, STR("ssh-ed25519"));
-    wire_put_string(&private, (str){(const char *)public_key, 32});
-    uint8_t both[64];
-    memcpy(both, seed, 32);
-    memcpy(both + 32, public_key, 32);
-    wire_put_string(&private, (str){(const char *)both, 64});
-    memset(both, 0, sizeof both);
-    wire_put_string(&private, STR(""));
-    for (uint8_t i = 1; private.len % 8 != 0; i++) {
-        buf_put_byte(&private, (char)i);
-    }
-    struct buf body;
-    buf_init(&body, alloc_heap());
-    buf_put(&body, (str){"openssh-key-v1", 15});
-    wire_put_string(&body, STR("none"));
-    wire_put_string(&body, STR("none"));
-    wire_put_string(&body, STR(""));
-    wire_put_u32(&body, 1);
-    struct buf blob;
-    buf_init(&blob, alloc_heap());
-    wire_ed25519_blob(&blob, public_key);
-    wire_put_string(&body, buf_str(&blob));
-    buf_drop(&blob);
-    wire_put_string(&body, buf_str(&private));
-    memset(private.ptr, 0, private.len);
-    buf_drop(&private);
-    struct buf b64;
-    buf_init(&b64, alloc_heap());
-    auth_base64(&b64, (const uint8_t *)body.ptr, body.len, false);
-    memset(body.ptr, 0, body.len);
-    buf_drop(&body);
-    buf_put(out, STR("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
-    for (str left = buf_str(&b64); left.len > 0; left = str_slice(left, left.len < 64 ? left.len : 64, SIZE_MAX)) {
-        buf_put(out, str_slice(left, 0, 64));
-        buf_put_byte(out, '\n');
-    }
-    buf_put(out, STR("-----END OPENSSH PRIVATE KEY-----\n"));
-    memset(b64.ptr, 0, b64.len);
-    buf_drop(&b64);
+    struct ssh_world_key k = {0};
+    memcpy(k.public_key, key, 32);
+    ssh_world_key_public_line(&k, STR(""), out);
 }

@@ -1,9 +1,10 @@
 // romaine-auth ssh (the Rust's client/ssh.rs): a fresh key traded for a short-lived certificate,
-// and the system's OpenSSH client run with it, so known-host checks stay OpenSSH's.
+// and the system's OpenSSH client run with it, so known-host checks stay OpenSSH's. The key and its
+// files are ix/ssh-world's, the code nas-admin's and phone's keys use (ORD-501).
 #include <string.h>
 
-#include <monocypher-ed25519.h>
 #include <platform.h>
+#include <ssh_world.h>
 
 #include "auth_internal.h"
 
@@ -99,19 +100,13 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
         error_set(err, "SSH target and user are required");
         return status_failed;
     }
-    uint8_t seed[32];
-    if (platform_random(seed, sizeof seed, err) != status_ok) {
+    struct ssh_world_key key;
+    if (ssh_world_key_generate(&key, err) != status_ok) {
         return status_failed;
     }
-    uint8_t seed_copy[32];
-    memcpy(seed_copy, seed, sizeof seed);
-    uint8_t secret[64];
-    uint8_t public_key[32];
-    crypto_ed25519_key_pair(secret, public_key, seed_copy); // wipes the copy
-    crypto_wipe(secret, sizeof secret);
     struct buf line;
     buf_init(&line, alloc_heap());
-    auth_authorized_key_line(&line, public_key);
+    ssh_world_key_public_line(&key, STR(""), &line);
     struct authclient_fields fields = {0};
     authclient_fields_set(&fields, STR("audience"), STR("ssh"));
     authclient_fields_set(&fields, STR("public_key"), auth_trim_space(buf_str(&line)));
@@ -123,7 +118,7 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
     enum status st = authclient_exchange(auth_cancel(), &fields, &result, &e);
     authclient_fields_drop(&fields);
     if (st != status_ok) {
-        crypto_wipe(seed, sizeof seed);
+        ssh_world_key_wipe(&key);
         return auth_from_client(&e, err);
     }
     struct buf dir;
@@ -148,7 +143,7 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
         error_set(err, "invalid SSH certificate response");
         goto done;
     }
-    if (kind != auth_key_ed25519_cert || memcmp(cert_key, public_key, 32) != 0) {
+    if (kind != auth_key_ed25519_cert || memcmp(cert_key, key.public_key, 32) != 0) {
         error_set(err, "SSH certificate is for a different key");
         goto done;
     }
@@ -169,7 +164,7 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
     platform_path_join(&key_path, buf_str(&dir), STR("identity"));
     buf_put(&cert_path, buf_str(&key_path));
     buf_put(&cert_path, STR("-cert.pub"));
-    auth_private_key_pem(&pem, seed, public_key, check);
+    ssh_world_key_private_file(&key, STR(""), check, &pem);
     buf_put(&cert_text, buf_str(&result.certificate));
     buf_put_byte(&cert_text, '\n');
     if (ssh_write_private(buf_str(&key_path), buf_str(&pem), err) != status_ok ||
@@ -197,7 +192,7 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
         error_set(err, "SSH: %s", run_err.text);
     }
 done:
-    crypto_wipe(seed, sizeof seed);
+    ssh_world_key_wipe(&key);
     if (pem.len > 0) {
         memset(pem.ptr, 0, pem.len);
     }

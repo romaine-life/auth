@@ -320,10 +320,8 @@ enum auth_key_kind : uint8_t {
 enum auth_key_kind auth_parse_public_key(str blob, uint8_t key[32]);
 // Go's ParseAuthorizedKey: the first key and where the rest after its line starts (*rest).
 enum auth_key_kind auth_parse_authorized_key(str text, uint8_t key[32], str *rest);
-// Go's MarshalAuthorizedKey of an Ed25519 key: "ssh-ed25519 <base64>\n".
+// Go's MarshalAuthorizedKey of an Ed25519 key: "ssh-ed25519 <base64>\n" (ix/ssh-world's line).
 void auth_authorized_key_line(struct buf *out, const uint8_t key[32]);
-// Go's pem.EncodeToMemory(ssh.MarshalPrivateKey(key, "")) for an Ed25519 key.
-void auth_private_key_pem(struct buf *out, const uint8_t seed[32], const uint8_t public_key[32], uint32_t check);
 // Go's sshArgv.
 void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, const str *args, size_t count,
                    struct buf *storage, struct decl_strs *argv, struct allocator *a);
