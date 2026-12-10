@@ -6,6 +6,7 @@
 #include <decl.h>
 #include <netclient.h>
 #include <platform.h>
+#include <serve.h>
 #include <stdint.h>
 
 #include "auth.h"
@@ -263,9 +264,11 @@ STATUS enum status auth_set_machine_grants(str subject, str apps, struct error *
 // Go's HumanLogin and UserLogin.
 STATUS enum status auth_human_login(struct authclient_credentials *c, struct error *err);
 STATUS enum status auth_user_login(struct error *err);
-// One request to the sign-in callback as Go's mux and handler answered it (login.go): the status,
-// its reason and body, and whether the code (appended to code) was taken.
-uint16_t auth_callback_answer(str request_line, str state, bool code_free, struct buf *code, str *reason, str *body);
+// One request to the sign-in callback as Go's mux and handler answered it (login.go), by its method,
+// path and undecoded query as ix/serve read them: the status and body, and whether the code
+// (appended to code) was taken.
+uint16_t auth_callback_answer(str method, str path, str query, str state, bool code_free, struct buf *code,
+                              str *body);
 
 // The first n bytes of an answer's body, appended to out; a failed read in netclient's words.
 STATUS enum status auth_read_up_to(struct netclient_response *res, size_t n, struct buf *out, struct error *err);

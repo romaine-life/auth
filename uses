@@ -17,6 +17,8 @@ ix/logline
 ix/netclient
 # Files, the sign-in callback's listener, the outside programs' door, signals and the clock.
 ix/platform
+# The sign-in's callback on loopback (ORD-557).
+ix/serve
 # The PC sign-in certificate's SHA-256 and the PSA crypto netclient readies.
 mbedtls
 # The ssh command's Ed25519 key pair and its files, the code nas-admin's and phone's keys use.
