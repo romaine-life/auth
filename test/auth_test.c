@@ -317,26 +317,22 @@ TEST(a_pc_certificate_reads_back) {
 TEST(the_callback_answers_as_gos_handler) {
     struct buf code;
     buf_init(&code, alloc_heap());
-    str reason = STR("");
     str body = STR("");
-    EXPECT_EQ(auth_callback_answer(STR("GET /other HTTP/1.1"), STR("s"), true, &code, &reason, &body), 404);
+    EXPECT_EQ(auth_callback_answer(STR("GET"), STR("/other"), STR(""), STR("s"), true, &code, &body), 404);
     EXPECT_STR_EQ(body, STR("404 page not found\n"));
-    EXPECT_EQ(auth_callback_answer(STR("GET /callback?state=t&code=c HTTP/1.1"), STR("s"), true, &code, &reason,
-                                   &body),
+    EXPECT_EQ(auth_callback_answer(STR("GET"), STR("/callback"), STR("state=t&code=c"), STR("s"), true, &code, &body),
               400);
     EXPECT_STR_EQ(body, STR("Invalid sign-in callback\n"));
-    EXPECT_EQ(auth_callback_answer(STR("POST /callback?state=s&code=c HTTP/1.1"), STR("s"), true, &code, &reason,
-                                   &body),
+    EXPECT_EQ(auth_callback_answer(STR("POST"), STR("/callback"), STR("state=s&code=c"), STR("s"), true, &code, &body),
               400);
     EXPECT_EQ(code.len, 0);
-    EXPECT_EQ(auth_callback_answer(STR("GET /callback?state=s&code=a%2Bb HTTP/1.1\r\n"), STR("s"), true, &code,
-                                   &reason, &body),
+    EXPECT_EQ(auth_callback_answer(STR("GET"), STR("/callback"), STR("state=s&code=a%2Bb"), STR("s"), true, &code,
+                                   &body),
               200);
     EXPECT_STR_EQ(B(code), STR("a+b"));
-    EXPECT_STR_EQ(reason, STR("OK"));
+    EXPECT_STR_EQ(body, STR("Signed in. You can return to the terminal."));
     buf_clear(&code);
-    EXPECT_EQ(auth_callback_answer(STR("GET /callback?state=s&code=c HTTP/1.1"), STR("s"), false, &code, &reason,
-                                   &body),
+    EXPECT_EQ(auth_callback_answer(STR("GET"), STR("/callback"), STR("state=s&code=c"), STR("s"), false, &code, &body),
               409);
     EXPECT_STR_EQ(body, STR("Already used\n"));
     EXPECT_EQ(code.len, 0);

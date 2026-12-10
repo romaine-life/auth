@@ -286,29 +286,9 @@ static void client_query_get(str query, str key, struct buf *out) {
     }
 }
 
-uint16_t auth_callback_answer(str request_line, str state, bool code_free, struct buf *code, str *reason, str *body) {
-    // The method, then the target, split at single spaces.
-    str line = request_line;
-    while (line.len > 0 && (line.ptr[line.len - 1] == '\r' || line.ptr[line.len - 1] == '\n' ||
-                            line.ptr[line.len - 1] == ' ' || line.ptr[line.len - 1] == '\t')) {
-        line.len--;
-    }
-    size_t sp = str_find(line, STR(" "));
-    str method = str_slice(line, 0, sp);
-    str after = sp == line.len ? STR("") : str_slice(line, sp + 1, line.len - sp - 1);
-    str target = str_slice(after, 0, str_find(after, STR(" ")));
-    // An absolute target names its path after the host.
-    size_t scheme = str_find(target, STR("://"));
-    if (scheme < target.len) {
-        str host = str_slice(target, scheme + 3, target.len - scheme - 3);
-        size_t slash = str_find(host, STR("/"));
-        target = slash == host.len ? STR("/") : str_slice(host, slash, host.len - slash);
-    }
-    size_t q = str_find(target, STR("?"));
-    str path = str_slice(target, 0, q);
-    str query = q == target.len ? STR("") : str_slice(target, q + 1, target.len - q - 1);
+uint16_t auth_callback_answer(str method, str path, str query, str state, bool code_free, struct buf *code,
+                              str *body) {
     if (!str_eq(path, STR("/callback"))) {
-        *reason = STR("Not Found");
         *body = STR("404 page not found\n");
         return 404;
     }
@@ -321,96 +301,47 @@ uint16_t auth_callback_answer(str request_line, str state, bool code_free, struc
     buf_drop(&got_state);
     if (!good) {
         code->len = mark;
-        *reason = STR("Bad Request");
         *body = STR("Invalid sign-in callback\n");
         return 400;
     }
     if (!code_free) {
         code->len = mark;
-        *reason = STR("Conflict");
         *body = STR("Already used\n");
         return 409;
     }
-    *reason = STR("OK");
     *body = STR("Signed in. You can return to the terminal.");
     return 200;
 }
 
 struct client_callback {
-    struct platform_tcp_listener listener;
+    struct serve_server server;
     struct buf state;
     struct platform_mutex lock;
     struct buf code; // under lock
     atomic_bool have_code;
 };
 
-// One request to the callback server, as Go's mux and handler answered it.
-static void client_serve(struct client_callback *cb, struct platform_stream s) {
-    // The request's head, within Go's ReadHeaderTimeout of five seconds.
-    struct buf head;
-    buf_init(&head, alloc_heap());
-    uint64_t deadline = platform_timer_ms() + 5000;
-    while (str_find(buf_str(&head), STR("\r\n\r\n")) == head.len && str_find(buf_str(&head), STR("\n\n")) == head.len &&
-           head.len < 65536) {
-        uint64_t now = platform_timer_ms();
-        if (now >= deadline) {
-            buf_drop(&head);
-            return;
-        }
-        char chunk[2048];
-        size_t got = 0;
-        enum platform_stream_failure why;
-        struct error err;
-        if (platform_stream_read_within(s, chunk, sizeof chunk, deadline - now, &got, &why, &err) != status_ok ||
-            got == 0) {
-            buf_drop(&head);
-            return;
-        }
-        buf_put(&head, (str){chunk, got});
-    }
-    str text = buf_str(&head);
-    str first = str_slice(text, 0, str_find(text, STR("\n")));
+// One request to the callback server, as Go's mux and handler answered it, on the server's thread
+// for its connection.
+static void client_callback_handle(void *ctx, struct serve_request *req) {
+    struct client_callback *cb = ctx;
     struct buf code;
     buf_init(&code, alloc_heap());
-    str reason = STR("");
     str body = STR("");
     platform_mutex_lock(&cb->lock);
     bool free_now = !atomic_load(&cb->have_code);
-    uint16_t status = auth_callback_answer(first, buf_str(&cb->state), free_now, &code, &reason, &body);
+    uint16_t status =
+        auth_callback_answer(req->method, req->path, req->query, buf_str(&cb->state), free_now, &code, &body);
     if (status == 200) {
         buf_put(&cb->code, buf_str(&code));
         atomic_store(&cb->have_code, true);
     }
     platform_mutex_unlock(&cb->lock);
     buf_drop(&code);
-    buf_drop(&head);
-    struct buf answer;
-    buf_init(&answer, alloc_heap());
-    buf_format(&answer, "HTTP/1.1 %u %.*s\r\n", (unsigned)status, (int)reason.len, reason.ptr);
-    buf_put(&answer, STR("Content-Type: text/plain; charset=utf-8\r\n"));
-    if (status != 200) {
-        buf_put(&answer, STR("X-Content-Type-Options: nosniff\r\n"));
-    }
-    buf_format(&answer, "Content-Length: %zu\r\nConnection: close\r\n\r\n", body.len);
-    buf_put(&answer, body);
-    size_t sent = 0;
-    enum platform_stream_failure why;
-    struct error err;
-    (void)platform_stream_write_within(s, buf_str(&answer), 5000, &sent, &why, &err);
-    buf_drop(&answer);
-}
-
-static void client_accept_loop(void *arg) {
-    struct client_callback *cb = arg;
-    for (;;) {
-        struct platform_stream s;
-        struct error err;
-        if (platform_tcp_accept(&cb->listener, &s, &err) != status_ok) {
-            return;
-        }
-        client_serve(cb, s);
-        platform_stream_close(&s);
-    }
+    // Go's http.Error sets nosniff; its 200 doesn't.
+    struct serve_field nosniff = {STR("X-Content-Type-Options"), STR("nosniff")};
+    serve_reply(req, status, STR("text/plain; charset=utf-8"), body, status != 200 ? &nosniff : nullptr,
+                status != 200 ? 1 : 0);
 }
 
 // Go's randomText: 32 bytes from the system's generator, base64url.
@@ -440,7 +371,6 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
     buf_init(&cb->code, alloc_heap());
     platform_mutex_init(&cb->lock);
     atomic_init(&cb->have_code, false);
-    struct platform_thread *thread = nullptr;
     bool listening = false;
     enum status st = status_failed;
     if (client_random_text(&verifier, err) != status_ok || client_random_text(&cb->state, err) != status_ok) {
@@ -459,20 +389,18 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
         goto done;
     }
     auth_base64(&challenge, digest, sizeof digest, true);
-    uint16_t bound = 0;
-    for (uint16_t port = 8723; port < 8783 && !listening; port++) {
-        bool in_use = false;
-        struct error lerr;
-        listening = platform_tcp_listen(port, &cb->listener, &bound, &in_use, &lerr) == status_ok;
-    }
+    // The first free of 8723..8782, with Go's ReadHeaderTimeout of five seconds for the request
+    // and as long to write the answer.
+    struct serve_options listen = {
+        .port = 8723, .port_last = 8782, .head_ms = 5000, .write_ms = 5000, .thread = "auth-callback"};
+    struct error lerr;
+    listening = serve_start(&cb->server, &listen, client_callback_handle, cb, &lerr) == status_ok;
     if (!listening) {
         error_set(err, "cannot bind a personal sign-in callback");
         goto done;
     }
-    buf_format(&redirect, "http://127.0.0.1:%u/callback", (unsigned)bound);
-    if (platform_thread_start(client_accept_loop, cb, 0, "auth-callback", &thread, err) != status_ok) {
-        goto done;
-    }
+    serve_url(&cb->server, &redirect);
+    buf_put(&redirect, STR("/callback"));
     // url.Values.Encode: keys sorted.
     buf_put(&target, STR(AUTHCLIENT_BASE_URL "/api/auth/cli/user-login?code_challenge="));
     auth_query_escape(&target, buf_str(&challenge));
@@ -537,13 +465,7 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
     }
 done:
     if (listening) {
-        platform_tcp_listener_stop(&cb->listener);
-    }
-    if (thread != nullptr) {
-        platform_thread_join(thread);
-    }
-    if (listening) {
-        platform_tcp_listener_close(&cb->listener);
+        serve_stop(&cb->server);
     }
     if (st != status_ok) {
         authclient_credentials_drop(c);
