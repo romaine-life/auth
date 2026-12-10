@@ -80,7 +80,7 @@ romaine-auth version
 `romaine-auth` is C since ORD-369, ported from its Rust (AUT-18, itself carried over from the
 Go): `src/cmd.c` is the command line (each command's flags read by decl and worded as Go's
 `flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` and
-`tailnet.c` its calls, `sshwire.c` and `pc_cert.c` the SSH and certificate formats, and `os.c`
+`tailnet.c` and `tailscaled.c` its calls, `sshwire.c` and `pc_cert.c` the SSH and certificate formats, and `os.c`
 what it asks of the system itself. Ammon builds it and runs `test/auth_test.c`; the C suite
 also runs clang-tidy and the house checker. The differences from the Rust are listed on
 ORD-369. One difference from the Go: a `grant` file's string escapes are sent as Go escapes
@@ -670,8 +670,10 @@ logged as `agent device ...` lines and counted in `auth_device_total{action="age
 and no stored key. The machine asks its device-token exchange for audience `tailscale`, a
 five-minute federation token with subject `machine:<device name>` for the tailnet's trust
 credential; Tailscale trades it for a short-lived API token, which mints a one-use,
-pre-approved key carrying the node's own advertised tags; `tailscale up` joins with it,
-restating the node's prefs. A tagged node joined by key has no key expiry. A running node is
+pre-approved key carrying the node's own advertised tags; tailscaled's LocalAPI joins with it
+as `tailscale up` would, restating the node's prefs (`src/tailscaled.c`: the node's status and
+prefs, the prefs checked, Start with the key, the IPN bus read until Running within 60 seconds;
+ORD-510). The key travels in that request alone, never a process list or a file. A tagged node joined by key has no key expiry. A running node is
 left alone unless `--force`. Tailscale's trust credential decides which subjects and tags it
 accepts.
 

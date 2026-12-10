@@ -91,6 +91,10 @@ void auth_json_strings(struct buf *out, const str *items, size_t count);
 STATUS enum status auth_json_read(const struct decl_type *type, str text, void *value, struct error *err);
 // A JSON value written back as Go writes a json.RawMessage; false where it isn't JSON.
 bool auth_json_canonical(str text, struct buf *out);
+// A JSON object's members, those named in drop left out, written as auth_json_canonical writes them
+// after a '{' left open for the caller's own members and its '}'; *members is how many were written.
+STATUS enum status auth_json_object_open(str text, const str *drop, size_t drop_count, struct buf *out,
+                                         size_t *members, struct error *err);
 // A JSON object of strings (Go's map[string]string) set in fields; null is none.
 STATUS enum status auth_json_string_map(str text, struct authclient_fields *fields, struct error *err);
 // The system's random bytes.
@@ -230,7 +234,9 @@ DECL_RECORD(auth_ts_token, AUTH_TS_TOKEN);
     X(opt(list(string)), advertise_tags, "AdvertiseTags")                                                              \
     X(bool, route_all, "RouteAll")                                                                                     \
     X(bool, force_daemon, "ForceDaemon")                                                                               \
-    X(string, hostname, "Hostname")
+    X(string, hostname, "Hostname")                                                                                    \
+    X(bool, have_node_key, "HaveNodeKey")                                                                              \
+    X(string, error, "Error")
 DECL_RECORD(auth_ts_answer, AUTH_TS_ANSWER);
 
 // --- The client (client/mod.rs) ----------------------------------------------------------------
@@ -357,6 +363,21 @@ STATUS enum status auth_remove_host_trust(str root, str user, auth_apply_fn *app
 // --- Tailnet -----------------------------------------------------------------------------------
 
 STATUS enum status auth_join_tailnet(bool force, struct buf *message, struct error *err);
+
+// tailscaled's LocalAPI (tailscaled.c), on the daemon's socket: Linux's
+// /var/run/tailscale/tailscaled.sock (AUTH_TAILSCALED_SOCKET).
+#define AUTH_TAILSCALED_SOCKET "/var/run/tailscale/tailscaled.sock"
+// Each call ends with cancel (auth_cancel() for the command's own).
+// `tailscale status --json`'s BackendState and HaveNodeKey, and `tailscale debug prefs`' prefs, in
+// state; the prefs as the daemon wrote them appended to prefs. err is "tailscale status: ..." or
+// "tailscale debug prefs: ...", as the CLI's runs were worded.
+STATUS enum status auth_tailscaled_state(str socket, struct netclient_cancel *cancel, struct auth_ts_answer *state,
+                                         struct buf *prefs, struct error *err);
+// `tailscale up` with key and the node's own prefs (the JSON auth_tailscaled_state gave): Start,
+// then the IPN bus read until the node is Running, within 60 seconds. force re-authenticates.
+// err is "tailscale up: ...".
+STATUS enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, bool force,
+                                      bool have_node_key, struct error *err);
 
 // --- The PC sign-in certificate (pc_cert.rs) ---------------------------------------------------
 

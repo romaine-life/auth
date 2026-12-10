@@ -1,7 +1,8 @@
 // Tailnet join with no browser and no stored key (the Rust's client/tailnet.rs, AUT-10): the
 // machine proves itself to auth.romaine.life with its own key, auth answers with a federation
 // token Tailscale's trust credential accepts, Tailscale trades it for a short-lived API token, and
-// that mints a one-use, pre-approved auth key for the machine's own tags.
+// that mints a one-use, pre-approved auth key for the machine's own tags. The node's state, prefs
+// and join are tailscaled's LocalAPI, asked directly (tailscaled.c; ORD-510).
 #include <string.h>
 
 #include <platform.h>
@@ -149,115 +150,18 @@ STATUS static enum status tailnet_auth_key(const struct auth_ts_token *t, const 
     return st;
 }
 
-// The tailscale CLI through the outsider door, its combined output appended to out.
-STATUS static enum status auth_tailscale(str tailscale, const str *args, size_t count, struct buf *out,
-                                         struct error *err) {
-    struct platform_spawn spawn = {
-        .run = platform_run_outsider,
-        .outsider = tailscale,
-        .args = args,
-        .arg_count = count,
-        .hidden = true,
-    };
-    return auth_outsider_run(&spawn, auth_cancel(), auth_output_captured, out, err);
-}
-
-// Go's TailscaleCommand and its caller's words: "<what>: <failure>: <output>".
-STATUS static enum status tailnet_run(const char *what, const str *args, size_t count, struct buf *out,
-                                   struct error *err) {
-    struct buf path;
-    buf_init(&path, alloc_heap());
-    struct error run_err;
-    enum status st = auth_os_look_path(STR("tailscale"), &path, &run_err);
-    if (st == status_ok) {
-        st = auth_tailscale(buf_str(&path), args, count, out, &run_err);
-    }
-    buf_drop(&path);
-    if (st != status_ok) {
-        struct buf text;
-        buf_init(&text, alloc_heap());
-        auth_lossy_utf8(buf_str(out), &text);
-        str trimmed = auth_trim_space(buf_str(&text));
-        error_set(err, "%s: %s: %.*s", what, run_err.text, (int)trimmed.len, trimmed.ptr);
-        buf_drop(&text);
-    }
-    return st;
-}
-
-// Go's ReadTailnetState: the node's state and the prefs `tailscale up` must restate, in state.
-STATUS static enum status tailnet_state(struct auth_ts_answer *state, struct error *err) {
-    struct buf out;
-    buf_init(&out, alloc_heap());
-    static const str status_args[] = {STR("status"), STR("--json")};
-    enum status st = tailnet_run("tailscale status", status_args, 2, &out, err);
-    struct auth_ts_answer status = {0};
-    if (st == status_ok) {
-        struct error why;
-        if (auth_json_read(&auth_ts_answer_decl, buf_str(&out), &status, &why) != status_ok) {
-            error_set(err, "tailscale status: %s", why.text);
-            st = status_failed;
-        }
-    }
-    if (st == status_ok) {
-        buf_clear(&out);
-        static const str prefs_args[] = {STR("debug"), STR("prefs")};
-        st = tailnet_run("tailscale debug prefs", prefs_args, 2, &out, err);
-    }
-    if (st == status_ok) {
-        struct error why;
-        if (auth_json_read(&auth_ts_answer_decl, buf_str(&out), state, &why) != status_ok) {
-            error_set(err, "tailscale debug prefs: %s", why.text);
-            st = status_failed;
-        } else {
-            buf_clear(&state->backend_state);
-            buf_put(&state->backend_state, buf_str(&status.backend_state));
-        }
-    }
-    decl_drop(&auth_ts_answer_decl, &status);
-    buf_drop(&out);
-    return st;
-}
-
-// Writes key to a new temporary file named tailnet-key-*, its name in name.
-STATUS static enum status tailnet_key_file(str key, struct buf *name, struct error *err) {
-    struct buf dir;
-    buf_init(&dir, alloc_heap());
-    platform_temp_dir(&dir);
-    enum status st = status_failed;
-    for (int i = 0; i < 10000; i++) {
-        uint32_t r = 0;
-        if (platform_random(&r, sizeof r, err) != status_ok) {
-            break;
-        }
-        struct buf base;
-        buf_init(&base, alloc_heap());
-        buf_format(&base, "tailnet-key-%u", (unsigned)r);
-        buf_clear(name);
-        platform_path_join(name, buf_str(&dir), buf_str(&base));
-        buf_drop(&base);
-        if (platform_file_exists(buf_str(name))) {
-            continue;
-        }
-        struct platform_file file;
-        if (platform_file_open(buf_str(name), platform_open_private | platform_open_new, &file, err) != status_ok) {
-            break;
-        }
-        st = platform_file_write_all(file, key, err);
-        platform_file_close(&file);
-        break;
-    }
-    buf_drop(&dir);
-    return st;
-}
-
 enum status auth_join_tailnet(bool force, struct buf *message, struct error *err) {
     struct auth_ts_answer s = {0};
-    if (tailnet_state(&s, err) != status_ok) {
+    struct buf prefs;
+    buf_init(&prefs, alloc_heap());
+    if (auth_tailscaled_state(STR(AUTH_TAILSCALED_SOCKET), auth_cancel(), &s, &prefs, err) != status_ok) {
+        buf_drop(&prefs);
         decl_drop(&auth_ts_answer_decl, &s);
         return status_failed;
     }
     if (str_eq(buf_str(&s.backend_state), STR("Running")) && !force) {
         buf_put(message, STR("already on the tailnet"));
+        buf_drop(&prefs);
         decl_drop(&auth_ts_answer_decl, &s);
         return status_ok;
     }
@@ -279,68 +183,28 @@ enum status auth_join_tailnet(bool force, struct buf *message, struct error *err
         }
     }
     struct buf key;
-    struct buf name;
     buf_init(&key, alloc_heap());
-    buf_init(&name, alloc_heap());
-    bool written = false;
     if (st == status_ok) {
         st = tailnet_auth_key(&t, tags.items, tags.len, &key, err);
     }
-    // The key goes by file, so it never shows in a process list.
+    // The key goes in the LocalAPI's request, never in a process list or a file.
     if (st == status_ok) {
-        st = tailnet_key_file(buf_str(&key), &name, err);
-        written = name.len > 0;
+        st = auth_tailscaled_up(STR(AUTH_TAILSCALED_SOCKET), auth_cancel(), buf_str(&prefs), buf_str(&key), force,
+                                s.have_node_key, err);
     }
     if (st == status_ok) {
         struct buf joined;
-        struct buf storage[4];
         buf_init(&joined, alloc_heap());
         auth_join(&joined, tags.items, tags.len, STR(","));
-        for (size_t i = 0; i < 4; i++) {
-            buf_init(&storage[i], alloc_heap());
-        }
-        buf_format(&storage[0], "--auth-key=file:%.*s", (int)name.len, name.ptr);
-        buf_format(&storage[1], "--advertise-tags=%.*s", (int)joined.len, joined.ptr);
-        buf_format(&storage[2], "--accept-routes=%s", s.route_all ? "true" : "false");
-        buf_format(&storage[3], "--hostname=%.*s", (int)s.hostname.len, s.hostname.ptr);
-        str args[8];
-        size_t count = 0;
-        args[count++] = STR("up");
-        args[count++] = buf_str(&storage[0]);
-        args[count++] = buf_str(&storage[1]);
-        args[count++] = buf_str(&storage[2]);
-        args[count++] = STR("--timeout=60s");
-        if (force) {
-            args[count++] = STR("--force-reauth");
-        }
-        if (s.force_daemon) {
-            args[count++] = STR("--unattended");
-        }
-        if (s.hostname.len > 0) {
-            args[count++] = buf_str(&storage[3]);
-        }
-        struct buf out;
-        buf_init(&out, alloc_heap());
-        st = tailnet_run("tailscale up", args, count, &out, err);
-        buf_drop(&out);
-        if (st == status_ok) {
-            buf_format(message, "joined the tailnet as %.*s with %.*s", (int)t.subject.len, t.subject.ptr,
-                       (int)joined.len, joined.ptr);
-        }
-        for (size_t i = 0; i < 4; i++) {
-            buf_drop(&storage[i]);
-        }
+        buf_format(message, "joined the tailnet as %.*s with %.*s", (int)t.subject.len, t.subject.ptr,
+                   (int)joined.len, joined.ptr);
         buf_drop(&joined);
-    }
-    if (written) {
-        struct error ignored;
-        (void)platform_file_remove(buf_str(&name), &ignored);
     }
     if (key.len > 0) {
         memset(key.ptr, 0, key.len);
     }
     buf_drop(&key);
-    buf_drop(&name);
+    buf_drop(&prefs);
     decl_strs_drop(&tags);
     decl_drop(&auth_ts_token_decl, &t);
     decl_drop(&auth_ts_answer_decl, &s);
