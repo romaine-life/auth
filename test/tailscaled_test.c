@@ -1,11 +1,14 @@
-// tailscaled's LocalAPI (tailscaled.c; ORD-510, ORD-486 row 19) against a fake daemon on a Unix
-// socket: what `tailscale status --json`, `debug prefs` and `up` asked, asked directly, and the
-// CLI's words for what goes wrong. Only a live run proves a real tailscaled answers so.
+// tailscaled's LocalAPI (tailscaled.c; ORD-510, ORD-486 row 19) against ix/serve's fake daemon where
+// the real one is dialled (a named pipe on Windows, a Unix socket elsewhere): what `tailscale status
+// --json`, `debug prefs` and `up` asked, asked directly, and the CLI's words for what goes wrong.
+// Only a live run proves a real tailscaled answers so.
 #include <ammon_test.h>
+#include <stdio.h>
 #include <string.h>
 
+#include <serve.h>
+
 #include "../src/auth_internal.h"
-#include "http_fake.h"
 
 #define PREFS                                                                                                          \
     "{\"ControlURL\":\"https://controlplane.tailscale.com\",\"RouteAll\":true,\"WantRunning\":false,"                \
@@ -17,28 +20,62 @@
     "\"Hostname\":\"nelsonpc\",\"ForceDaemon\":false,\"NoStatefulFiltering\":\"true\",\"WantRunning\":true,"         \
     "\"LoggedOut\":false}"
 
-static void keep_drop(struct buf *keep, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        buf_drop(&keep[i]);
-    }
+// Starts f where tailscaled's LocalAPI is dialled, its path appended to path: on Windows a named pipe
+// (the daemon's is \\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled), elsewhere a Unix
+// socket in the temporary folder.
+static void fake_start(struct serve_fake *f, struct buf *path) {
+    static unsigned started;
+    char name[64];
+    started++; // house: counter
+#ifdef _WIN32
+    (void)snprintf(name, sizeof name, "\\\\.\\pipe\\auth-ts-%u-%u", platform_process_id(), started);
+    buf_put(path, str_from(name));
+#else
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    platform_temp_dir(&dir);
+    (void)snprintf(name, sizeof name, "auth-ts-%u-%u.sock", platform_process_id(), started);
+    platform_path_join(path, buf_str(&dir), str_from(name));
+    buf_drop(&dir);
+#endif
+    struct error err;
+    CHECK(serve_fake_start_local(f, buf_str(path), &err) == status_ok);
+}
+
+// Stops it once the client is done (what it was asked stays to be read), and removes a Unix socket.
+static void fake_stop(struct serve_fake *f, str path) {
+    serve_fake_stop(f);
+    struct error ignored;
+    (void)platform_file_remove(path, &ignored);
+}
+
+// The i'th request's method and target are method and target.
+static void expect_asked(const struct serve_fake *f, size_t i, const char *method, const char *target) {
+    EXPECT_STR_EQ(buf_str(&f->asked[i].method), str_from(method));
+    EXPECT_STR_EQ(buf_str(&f->asked[i].target), str_from(target));
+}
+
+// A JSON answer, as the daemon gives one.
+static void fake_json(struct serve_fake *f, uint16_t status, const char *body) {
+    serve_fake_answer(f, status, STR("application/json"), str_from(body));
 }
 
 TEST(the_nodes_state_and_prefs_come_from_the_local_api) {
     struct netclient_cancel *cancel = netclient_cancel_new();
-    struct http_fake f = {0};
-    struct buf keep[2];
-    f.answers[0] = fake_answer(&keep[0], "200 OK",
-                               "{\"Version\":\"1.80.0\",\"BackendState\":\"NeedsLogin\",\"HaveNodeKey\":true,"
+    struct serve_fake f;
+    serve_fake_init(&f);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    fake_json(&f, 200, "{\"Version\":\"1.80.0\",\"BackendState\":\"NeedsLogin\",\"HaveNodeKey\":true,"
                                "\"Self\":{\"ID\":\"x\"},\"Peer\":null}");
-    f.answers[1] = fake_answer(&keep[1], "200 OK", PREFS);
-    f.answer_count = 2;
-    fake_start(&f, true);
+    fake_json(&f, 200, PREFS);
+    fake_start(&f, &path);
     struct auth_ts_answer s = {0};
     struct buf prefs;
     buf_init(&prefs, alloc_heap());
     struct error err;
-    CHECK(auth_tailscaled_state(buf_str(&f.path), cancel, &s, &prefs, &err) == status_ok);
-    fake_stop(&f);
+    CHECK(auth_tailscaled_state(buf_str(&path), cancel, &s, &prefs, &err) == status_ok);
+    fake_stop(&f, buf_str(&path));
     EXPECT_STR_EQ(buf_str(&s.backend_state), STR("NeedsLogin"));
     EXPECT(s.have_node_key);
     EXPECT(s.route_all);
@@ -47,97 +84,101 @@ TEST(the_nodes_state_and_prefs_come_from_the_local_api) {
     EXPECT_STR_EQ(buf_str(&s.advertise_tags.value.items[0]), STR("tag:pc"));
     EXPECT_STR_EQ(buf_str(&prefs), STR(PREFS));
     CHECK(f.asked_count == 2);
-    EXPECT_STR_EQ(fake_line(&f.asked[0]), STR("GET /localapi/v0/status?peers=false HTTP/1.1"));
-    EXPECT_STR_EQ(fake_header(&f.asked[0], "Host"), STR("local-tailscaled.sock"));
-    EXPECT_STR_EQ(fake_line(&f.asked[1]), STR("GET /localapi/v0/prefs HTTP/1.1"));
-    fake_drop(&f);
+    expect_asked(&f, 0, "GET", "/localapi/v0/status?peers=false");
+    str host = STR("");
+    EXPECT(serve_fake_header(&f, 0, STR("Host"), &host));
+    EXPECT_STR_EQ(host, STR("local-tailscaled.sock"));
+    expect_asked(&f, 1, "GET", "/localapi/v0/prefs");
+    serve_fake_drop(&f);
+    buf_drop(&path);
     buf_drop(&prefs);
     decl_drop(&auth_ts_answer_decl, &s);
     netclient_cancel_unref(cancel);
-    keep_drop(keep, 2);
 }
 
 // up as the CLI's: the bus watched first, the prefs checked, Start with the key, the login started
 // once for a node with no key, and the bus read until Running.
 TEST(up_starts_with_the_key_and_waits_for_running) {
     struct netclient_cancel *cancel = netclient_cancel_new();
-    struct http_fake f = {0};
-    struct buf keep[4];
-    f.answers[0] = fake_answer(&keep[0], "200 OK",
-                               "{\"Version\":\"1.80.0\"}\n{\"State\":2}\n{\"State\":5}\n{\"State\":2}\n"
+    struct serve_fake f;
+    serve_fake_init(&f);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    fake_json(&f, 200, "{\"Version\":\"1.80.0\"}\n{\"State\":2}\n{\"State\":5}\n{\"State\":2}\n"
                                "{\"State\":6}\n");
-    f.answers[1] = fake_answer(&keep[1], "200 OK", "{}");
-    f.answers[2] = fake_answer(&keep[2], "204 No Content", "");
-    f.answers[3] = fake_answer(&keep[3], "204 No Content", "");
-    f.answer_count = 4;
-    fake_start(&f, true);
+    fake_json(&f, 200, "{}");
+    fake_json(&f, 204, "");
+    fake_json(&f, 204, "");
+    fake_start(&f, &path);
     struct error err;
-    CHECK(auth_tailscaled_up(buf_str(&f.path), cancel, STR(PREFS), STR("tskey-auth-k1"), false, false, &err) ==
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("tskey-auth-k1"), false, false, &err) ==
           status_ok);
-    fake_stop(&f);
+    fake_stop(&f, buf_str(&path));
     CHECK(f.asked_count == 4);
-    EXPECT_STR_EQ(fake_line(&f.asked[0]), STR("GET /localapi/v0/watch-ipn-bus?mask=18 HTTP/1.1"));
-    EXPECT_STR_EQ(fake_line(&f.asked[1]), STR("POST /localapi/v0/check-prefs HTTP/1.1"));
+    expect_asked(&f, 0, "GET", "/localapi/v0/watch-ipn-bus?mask=18");
+    expect_asked(&f, 1, "POST", "/localapi/v0/check-prefs");
     EXPECT_STR_EQ(buf_str(&f.asked[1].body), STR(UP_PREFS));
-    EXPECT_STR_EQ(fake_line(&f.asked[2]), STR("POST /localapi/v0/start HTTP/1.1"));
+    expect_asked(&f, 2, "POST", "/localapi/v0/start");
     EXPECT_STR_EQ(buf_str(&f.asked[2].body), STR("{\"AuthKey\":\"tskey-auth-k1\",\"UpdatePrefs\":" UP_PREFS "}"));
-    EXPECT_STR_EQ(fake_line(&f.asked[3]), STR("POST /localapi/v0/login-interactive HTTP/1.1"));
-    fake_drop(&f);
+    expect_asked(&f, 3, "POST", "/localapi/v0/login-interactive");
+    serve_fake_drop(&f);
+    buf_drop(&path);
     netclient_cancel_unref(cancel);
-    keep_drop(keep, 4);
 }
 
 // --force re-authenticates a running node: the bus's first Running is the state it was already in.
 TEST(a_forced_up_waits_past_the_running_it_started_in) {
     struct netclient_cancel *cancel = netclient_cancel_new();
-    struct http_fake f = {0};
-    struct buf keep[4];
-    f.answers[0] = fake_answer(&keep[0], "200 OK", "{\"State\":6}\n{\"State\":5}\n{\"State\":6}\n");
-    f.answers[1] = fake_answer(&keep[1], "200 OK", "{}");
-    f.answers[2] = fake_answer(&keep[2], "204 No Content", "");
-    f.answers[3] = fake_answer(&keep[3], "204 No Content", "");
-    f.answer_count = 4;
-    fake_start(&f, true);
+    struct serve_fake f;
+    serve_fake_init(&f);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    fake_json(&f, 200, "{\"State\":6}\n{\"State\":5}\n{\"State\":6}\n");
+    fake_json(&f, 200, "{}");
+    fake_json(&f, 204, "");
+    fake_json(&f, 204, "");
+    fake_start(&f, &path);
     struct error err;
-    CHECK(auth_tailscaled_up(buf_str(&f.path), cancel, STR(PREFS), STR("k"), true, true, &err) == status_ok);
-    fake_stop(&f);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), true, true, &err) == status_ok);
+    fake_stop(&f, buf_str(&path));
     EXPECT_EQ(f.asked_count, 4);
-    fake_drop(&f);
+    serve_fake_drop(&f);
+    buf_drop(&path);
     netclient_cancel_unref(cancel);
-    keep_drop(keep, 4);
 }
 
 // What goes wrong, in the CLI's words: a backend error on the bus, the LocalAPI's refusal, a
 // stopped daemon, and the check's refusal of the prefs.
 TEST(up_fails_in_the_clis_words) {
     struct netclient_cancel *cancel = netclient_cancel_new();
-    struct http_fake f = {0};
-    struct buf keep[8];
-    f.answers[0] = fake_answer(&keep[0], "200 OK",
-                               "{\"State\":2}\n{\"ErrMessage\":\"invalid key: unable to validate API key\"}\n");
-    f.answers[1] = fake_answer(&keep[1], "200 OK", "{}");
-    f.answers[2] = fake_answer(&keep[2], "204 No Content", "");
-    f.answers[3] = fake_answer(&keep[3], "200 OK", "");
-    f.answers[4] = fake_answer(&keep[4], "200 OK", "{}");
-    f.answers[5] = fake_answer(&keep[5], "403 Forbidden", "{\"error\":\"start access denied\"}");
-    f.answers[6] = fake_answer(&keep[6], "200 OK", "");
-    f.answers[7] = fake_answer(&keep[7], "200 OK", "{\"Error\":\"--advertise-exit-node is not supported\"}");
-    f.answer_count = 8;
-    fake_start(&f, true);
+    struct serve_fake f;
+    serve_fake_init(&f);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    fake_json(&f, 200, "{\"State\":2}\n{\"ErrMessage\":\"invalid key: unable to validate API key\"}\n");
+    fake_json(&f, 200, "{}");
+    fake_json(&f, 204, "");
+    fake_json(&f, 200, "");
+    fake_json(&f, 200, "{}");
+    fake_json(&f, 403, "{\"error\":\"start access denied\"}");
+    fake_json(&f, 200, "");
+    fake_json(&f, 200, "{\"Error\":\"--advertise-exit-node is not supported\"}");
+    fake_start(&f, &path);
     struct error err;
     // A node with a key: no login, and the bus's error ends it.
-    CHECK(auth_tailscaled_up(buf_str(&f.path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: backend error: invalid key: unable to validate API key"));
-    CHECK(auth_tailscaled_up(buf_str(&f.path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: Access denied: start access denied"));
-    CHECK(auth_tailscaled_up(buf_str(&f.path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: --advertise-exit-node is not supported"));
-    fake_stop(&f);
+    fake_stop(&f, buf_str(&path));
     EXPECT_EQ(f.asked_count, 8);
     struct buf gone;
     buf_init(&gone, alloc_heap());
-    buf_put(&gone, buf_str(&f.path));
-    fake_drop(&f);
+    buf_put(&gone, buf_str(&path));
+    serve_fake_drop(&f);
+    buf_drop(&path);
     struct auth_ts_answer s = {0};
     struct buf prefs;
     buf_init(&prefs, alloc_heap());
@@ -148,5 +189,4 @@ TEST(up_fails_in_the_clis_words) {
     buf_drop(&prefs);
     buf_drop(&gone);
     netclient_cancel_unref(cancel);
-    keep_drop(keep, 8);
 }
