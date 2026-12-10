@@ -3,7 +3,8 @@
 // the outsider door. `up` is the CLI's own sequence (cmd/tailscale/cli/up.go): the IPN bus watched
 // first, the prefs checked, Start with the auth key and the prefs, an interactive login when there
 // is no node key, re-authentication was asked for or the daemon says it needs one, and the bus read
-// until the node is Running, a backend error, or 60 seconds.
+// until the node is Running, a backend error, or 60 seconds. The socket is the daemon's Unix socket,
+// or on Windows its named pipe, which netclient opens through platform_local_socket_connect.
 #include <string.h>
 #include <yyjson.h>
 

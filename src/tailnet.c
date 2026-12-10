@@ -151,10 +151,11 @@ STATUS static enum status tailnet_auth_key(const struct auth_ts_token *t, const 
 }
 
 enum status auth_join_tailnet(bool force, struct buf *message, struct error *err) {
+    str socket = auth_os_windows() ? STR(AUTH_TAILSCALED_PIPE) : STR(AUTH_TAILSCALED_SOCKET);
     struct auth_ts_answer s = {0};
     struct buf prefs;
     buf_init(&prefs, alloc_heap());
-    if (auth_tailscaled_state(STR(AUTH_TAILSCALED_SOCKET), auth_cancel(), &s, &prefs, err) != status_ok) {
+    if (auth_tailscaled_state(socket, auth_cancel(), &s, &prefs, err) != status_ok) {
         buf_drop(&prefs);
         decl_drop(&auth_ts_answer_decl, &s);
         return status_failed;
@@ -189,7 +190,7 @@ enum status auth_join_tailnet(bool force, struct buf *message, struct error *err
     }
     // The key goes in the LocalAPI's request, never in a process list or a file.
     if (st == status_ok) {
-        st = auth_tailscaled_up(STR(AUTH_TAILSCALED_SOCKET), auth_cancel(), buf_str(&prefs), buf_str(&key), force,
+        st = auth_tailscaled_up(socket, auth_cancel(), buf_str(&prefs), buf_str(&key), force,
                                 s.have_node_key, err);
     }
     if (st == status_ok) {

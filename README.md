@@ -673,7 +673,8 @@ credential; Tailscale trades it for a short-lived API token, which mints a one-u
 pre-approved key carrying the node's own advertised tags; tailscaled's LocalAPI joins with it
 as `tailscale up` would, restating the node's prefs (`src/tailscaled.c`: the node's status and
 prefs, the prefs checked, Start with the key, the IPN bus read until Running within 60 seconds;
-ORD-510). The key travels in that request alone, never a process list or a file. A tagged node joined by key has no key expiry. A running node is
+ORD-510), on the daemon's Unix socket or, on Windows, its named pipe (through platform's
+local-socket door). The key travels in that request alone, never a process list or a file. A tagged node joined by key has no key expiry. A running node is
 left alone unless `--force`. Tailscale's trust credential decides which subjects and tags it
 accepts.
 

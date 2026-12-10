@@ -364,9 +364,11 @@ STATUS enum status auth_remove_host_trust(str root, str user, auth_apply_fn *app
 
 STATUS enum status auth_join_tailnet(bool force, struct buf *message, struct error *err);
 
-// tailscaled's LocalAPI (tailscaled.c), on the daemon's socket: Linux's
-// /var/run/tailscale/tailscaled.sock (AUTH_TAILSCALED_SOCKET).
+// tailscaled's LocalAPI (tailscaled.c), on the daemon's socket, where the tailscale CLI finds it:
+// a Unix socket, or on Windows its named pipe (netclient reaches it through platform's
+// local-socket door; ORD-510).
 #define AUTH_TAILSCALED_SOCKET "/var/run/tailscale/tailscaled.sock"
+#define AUTH_TAILSCALED_PIPE "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled"
 // Each call ends with cancel (auth_cancel() for the command's own).
 // `tailscale status --json`'s BackendState and HaveNodeKey, and `tailscale debug prefs`' prefs, in
 // state; the prefs as the daemon wrote them appended to prefs. err is "tailscale status: ..." or
