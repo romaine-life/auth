@@ -222,6 +222,9 @@ enum status auth_set_machine_grants(str subject, str apps, struct error *err) {
 // ordos-windows-apps-handed-to-windows). A romaine-auth in no world can't open it (ORD-369).
 STATUS static enum status client_open_browser(str target, struct error *err) {
     struct allocator *a = alloc_heap();
+    // In the world's own process this is no world's caller: it asks on the World it was handed on
+    // its run thread (lang_world_current), which entry made and frees (ORD-1004).
+    struct lang_world *app = lang_world_current();
     struct platform_caller_facts f;
     platform_caller_facts(a, &f);
     struct lang_caller_facts facts = {
@@ -230,9 +233,9 @@ STATUS static enum status client_open_browser(str target, struct error *err) {
         .parent_pids = {f.parent_pids.items, f.parent_pids.len},
         .pid = f.pid,
     };
-    struct lang_mine mine;
+    struct lang_mine mine = {.world = app};
     struct lang_world_error werr;
-    enum status st = lang_world_connect_caller(a, buf_str(&f.ix), &facts, &mine, &werr);
+    enum status st = app != nullptr ? status_ok : lang_world_connect_caller(a, buf_str(&f.ix), &facts, &mine, &werr);
     platform_caller_facts_drop(&f);
     if (st != status_ok) {
         error_set(err, "%s", werr.text.text);
@@ -245,8 +248,9 @@ STATUS static enum status client_open_browser(str target, struct error *err) {
     if (st != status_ok) {
         error_set(err, "%s", werr.text.text);
     }
-    lang_world_free(mine.world);
-    lang_mine_drop(&mine);
+    if (app == nullptr) {
+        lang_mine_drop(&mine);
+    }
     return st;
 }
 
