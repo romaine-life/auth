@@ -25,7 +25,11 @@ static void outside_watch_run(void *arg) {
 }
 
 // Hands this program's stdin to the child's until stdin ends, then closes and frees the child's.
-// Unix can't end a blocked read of stdin, so the thread is let go rather than joined.
+// Unix can't end a blocked read of stdin, so the thread is let go rather than joined. Only for the
+// process's own stdin, which platform_tty_cancel_stdin_read ends: a stdin the command's starter
+// handed it (kb c-world-shell-children-and-move) can't be ended, so a thread reading it would
+// outlive the run and the stream with it; the child gets none then, as a pane's view is a pane's
+// program's and not a stream's (platform/streams.h).
 static void outside_forward_stdin(void *arg) {
     struct platform_child_input *input = arg;
     char chunk[4096];
@@ -53,7 +57,7 @@ enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclie
     }
     bool input_given = false;
     if (started.input != nullptr) {
-        if (where == auth_output_attached) {
+        if (where == auth_output_attached && platform_stdio_handed(platform_std_in) == nullptr) {
             struct platform_thread *t = nullptr;
             if (platform_thread_start(outside_forward_stdin, started.input, 0, "auth-stdin", &t, err) == status_ok) {
                 platform_thread_detach(t);
@@ -111,7 +115,7 @@ enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclie
     }
     netclient_cancel_unref(watch->cancel);
     ALLOC_DROP(alloc_heap(), watch, 1);
-    if (where == auth_output_attached) {
+    if (input_given) {
         platform_tty_cancel_stdin_read();
     } else if (started.input != nullptr) {
         platform_child_input_free(started.input);
