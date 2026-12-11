@@ -183,7 +183,7 @@ STATUS static enum status grants_sign(str url, const struct authclient_fields *f
 }
 
 // Go's Decide: approves or denies the pending request id of kind.
-STATUS static enum status grants_decide(str kind, str id, str decision, struct auth_decision *out, struct error *err) {
+enum status auth_decide(str kind, str id, str decision, struct auth_decision *out, struct error *err) {
     if (!grants_is_kind(kind)) {
         error_set(err, "kind must be " AUTH_KIND_BREAK_GLASS ", " AUTH_KIND_AZURE_ACCESS " or " AUTH_KIND_AGENT_DEVICE);
         return status_failed;
@@ -250,7 +250,7 @@ enum status auth_cmd_decide(str decision, const str *args, size_t count, struct 
         return status_failed;
     }
     struct auth_decision d = {0};
-    enum status st = grants_decide(f.kind, id, decision, &d, err);
+    enum status st = auth_decide(f.kind, id, decision, &d, err);
     if (st == status_ok) {
         str status = buf_str(&d.status);
         if (str_eq(status, STR("approved")) && d.grant_expires_at == 0) {
@@ -628,7 +628,7 @@ static const struct decl_arg give_args[] = {
 static const struct decl_command give_command = AUTH_COMMAND("give", give_args);
 
 // Go's Give: the session given full break-glass for minutes, signed with this PC's device key.
-STATUS static enum status grants_give(str kind, str session, int64_t minutes, struct auth_given *out, struct error *err) {
+enum status auth_give(str kind, str session, int64_t minutes, struct auth_given *out, struct error *err) {
     if (!str_eq(kind, STR(AUTH_KIND_BREAK_GLASS))) {
         error_set(err, "kind must be " AUTH_KIND_BREAK_GLASS);
         return status_failed;
@@ -688,7 +688,7 @@ enum status auth_cmd_give(const str *args, size_t count, struct error *err) {
         return status_failed;
     }
     struct auth_given g = {0};
-    enum status st = grants_give(f.kind, session, f.minutes, &g, err);
+    enum status st = auth_give(f.kind, session, f.minutes, &g, err);
     if (st == status_ok) {
         struct buf out;
         buf_init(&out, alloc_heap());

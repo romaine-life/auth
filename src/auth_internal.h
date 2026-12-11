@@ -194,22 +194,6 @@ DECL_RECORD(auth_grant, AUTH_GRANT);
     X(i64, grant_expires_at, "grant_expires_at")
 DECL_RECORD(auth_cluster_token, AUTH_CLUSTER_TOKEN);
 
-#define AUTH_GIVEN(X)                                                                                                  \
-    X(string, kind, "kind")                                                                                            \
-    X(string, id, "id")                                                                                                \
-    X(string, status, "status")                                                                                        \
-    X(string, session, "session")                                                                                      \
-    X(i64, grant_expires_at, "grantExpiresAt")
-DECL_RECORD(auth_given, AUTH_GIVEN);
-
-#define AUTH_DECISION(X)                                                                                               \
-    X(string, kind, "kind")                                                                                            \
-    X(string, id, "id")                                                                                                \
-    X(string, status, "status")                                                                                        \
-    X(string, decided_by, "decidedBy")                                                                                 \
-    X(i64, grant_expires_at, "grantExpiresAt")
-DECL_RECORD(auth_decision, AUTH_DECISION);
-
 #define AUTH_AGENT_REQUEST(X)                                                                                          \
     X(string, id, "id")                                                                                                \
     X(string, status, "status")                                                                                        \
@@ -277,9 +261,6 @@ STATUS enum status auth_machine_token(struct buf *token, struct error *err);
 
 // --- Grants: Azure, break-glass, approvals, agent devices ----------------------------------------
 
-#define AUTH_KIND_BREAK_GLASS "break-glass"
-#define AUTH_KIND_AZURE_ACCESS "azure-access"
-#define AUTH_KIND_AGENT_DEVICE "agent-device"
 
 // Go's azureCall: a JSON request with the bearer (none when empty), a 200 answer read into value
 // (a list of type's records when list), a refusal in auth's own words.

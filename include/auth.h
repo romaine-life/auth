@@ -9,9 +9,48 @@
 #define AUTH_H
 
 #include <base.h>
+#include <decl.h>
+#include <stdint.h>
 
 // The romaine-auth role: args are its arguments, after the role's name. It answers 0, or 1 once it
 // has printed why it failed ("romaine-auth: <why>" on stderr).
 int auth_run(const str *args, size_t count);
+
+// ---- Calls for an app in the one process (ORD-442's Q1): what approve, deny and give do, as
+// records, printing nothing. An app reads these, never romaine-auth's text (ORD-684).
+
+// The kinds of request auth decides.
+#define AUTH_KIND_BREAK_GLASS "break-glass"
+#define AUTH_KIND_AZURE_ACCESS "azure-access"
+#define AUTH_KIND_AGENT_DEVICE "agent-device"
+
+// A request decided, as auth answered: its kind and id, "approved" or "denied", who decided it,
+// and when an approved grant lapses (Unix seconds, 0 for none).
+#define AUTH_DECISION(X)                                                                                               \
+    X(string, kind, "kind")                                                                                            \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, decided_by, "decidedBy")                                                                                 \
+    X(i64, grant_expires_at, "grantExpiresAt")
+DECL_RECORD(auth_decision, AUTH_DECISION);
+
+// A grant given, as auth answered: its kind and id, "approved", the session it is for, and when it
+// lapses (Unix seconds).
+#define AUTH_GIVEN(X)                                                                                                  \
+    X(string, kind, "kind")                                                                                            \
+    X(string, id, "id")                                                                                                \
+    X(string, status, "status")                                                                                        \
+    X(string, session, "session")                                                                                      \
+    X(i64, grant_expires_at, "grantExpiresAt")
+DECL_RECORD(auth_given, AUTH_GIVEN);
+
+// approve|deny --kind KIND ID: decision ("approve" or "deny") on the pending request id of kind,
+// signed with this PC's device key. out is filled (decl_drop it with auth_decision_decl) when it
+// says ok; err has why not, in romaine-auth's words.
+STATUS enum status auth_decide(str kind, str id, str decision, struct auth_decision *out, struct error *err);
+// give --kind break-glass --session ID --minutes N: the session given kind (break-glass) for
+// minutes, signed the same way. Anything but an approved grant with an id is a failure. out is
+// filled (decl_drop it with auth_given_decl) either way.
+STATUS enum status auth_give(str kind, str session, int64_t minutes, struct auth_given *out, struct error *err);
 
 #endif
