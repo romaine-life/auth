@@ -373,6 +373,25 @@ TEST(the_session_and_reason_fall_back) {
     buf_drop(&got);
 }
 
+// The in-process calls refuse what the commands refuse, before signing or calling anything.
+TEST(decide_and_give_refuse_what_their_commands_do) {
+    struct auth_decision d = {0};
+    struct error err = {0};
+    EXPECT(auth_decide(STR("ssh"), STR("r1"), STR("approve"), &d, &err) != status_ok);
+    EXPECT(strstr(err.text, "kind must be break-glass, azure-access or agent-device") != nullptr);
+    EXPECT(auth_decide(STR(AUTH_KIND_BREAK_GLASS), STR("r1"), STR("maybe"), &d, &err) != status_ok);
+    EXPECT(strstr(err.text, "decision must be approve or deny") != nullptr);
+    EXPECT(auth_decide(STR(AUTH_KIND_BREAK_GLASS), STR(""), STR("deny"), &d, &err) != status_ok);
+    EXPECT(strstr(err.text, "a request id is required") != nullptr);
+    decl_drop(&auth_decision_decl, &d);
+    struct auth_given g = {0};
+    EXPECT(auth_give(STR(AUTH_KIND_AZURE_ACCESS), STR("s1"), 60, &g, &err) != status_ok);
+    EXPECT(strstr(err.text, "kind must be break-glass") != nullptr);
+    EXPECT(auth_give(STR(AUTH_KIND_BREAK_GLASS), STR(""), 60, &g, &err) != status_ok);
+    EXPECT(strstr(err.text, "a session id is required") != nullptr);
+    decl_drop(&auth_given_decl, &g);
+}
+
 TEST(go_text_helpers) {
     struct buf got;
     buf_init(&got, alloc_heap());
