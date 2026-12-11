@@ -573,7 +573,7 @@ startup), logged as `[break-glass] ...` lines, and counted in
 
 A Claude session's break-glass or Azure access request is presented to Nelson in the session's
 own window, and he decides it there instead of on the approval page. strip-owner files it and
-follows it; at-claude shows it and runs the decision.
+follows it; claude-harness shows it and runs the decision.
 
 ```sh
 romaine-auth break-glass request --reason TEXT --session ID [--minutes N] --no-wait
