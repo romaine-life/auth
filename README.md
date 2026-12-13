@@ -169,10 +169,30 @@ Key Vault's `auth-jwt-signing-key`, mounted read-only, and a missing one stops t
 than make a new key, which would leave every app holding tokens it can no longer check;
 `signer_key_generate: true` makes one when it isn't there, for tests and a home dev setup only.
 `previous_keys` lists keys auth signed with before, as public JWKs (`kty`, `kid`, `n`, `e`),
-published after its own until the tokens they signed have expired; `store` is the folder of its records (below); `log` is a logline file, or `""` for standard output (a pod's log). So far it answers
+published after its own until the tokens they signed have expired; `store` is the folder of its records (below); `log` is a logline file, or `""` for standard output (a pod's log).
+`trusted_origins` lists the browser origins, each exactly `scheme://host[:port]`, that may sign in,
+take a token and sign out from their pages, beside the issuer's own and the managed origins (below);
+for romaine.life they are the TypeScript service's list: the homepage, workout, investing, diagrams,
+tank, fzt-frontend and glimmung origins, and `http://localhost:3000`, `:5173` and `:5500`.
+`cookie_domain` is the session cookie's Domain, `romaine.life` there, so every app under it shares
+the sign-in; `""` keeps the cookie to the issuer's host. So far it answers
 `/health`, `/ready`, `/metrics` (Prometheus: answers by status class),
 `/.well-known/openid-configuration`, and its keys at `/.well-known/jwks.json` and `/api/auth/jwks`
-(the TypeScript service's two paths). Each request is one logline `request` line with its method,
+(the TypeScript service's two paths).
+
+### A browser's session (`src/session.c`)
+
+A browser that has signed in holds Better Auth's cookie, `__Secure-better-auth.session_token`
+(HttpOnly, Secure, SameSite=Lax, Path=/, on `cookie_domain`), whose value is 32 random bytes. The
+server keeps an `auth.session` record keyed by the value's SHA-256, never the value. A session lasts
+seven days, renewed to seven from then when it is used a day or more after its last renewal; an
+expired one is deleted when it is presented and by an hourly sweep. The routes the apps call with
+it are Better Auth's: `GET /api/auth/get-session` (`{session, user}`, or `null`), `GET
+/api/auth/token` (`{token}`, the user's 15-minute token; 401 without a session), `POST
+/api/auth/sign-out` (`{success: true}`) and `POST /sign-out` (a form's, redirected to its
+`callbackURL`). A POST that carries cookies must come from a trusted origin, and every
+`/api/auth/*` answer carries CORS headers that echo the request's Origin only when it is trusted.
+A managed origin is a pattern `https://*.<labels>`, whose `*` is exactly one label of `[a-z0-9-]`. Each request is one logline `request` line with its method,
 path (never the query, which can carry a code), status and time. It stops on SIGINT or SIGTERM.
 
 ### Its signing key in the cloud: `romaine-auth make-key`
@@ -195,7 +215,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant` and `auth.agent-device-request`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request` and `auth.session`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

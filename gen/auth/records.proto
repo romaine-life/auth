@@ -5,7 +5,8 @@
 // still finds it.
 //
 // The signing key is not a record: it stays in the server's key file (signer_key), which no other
-// app reads. Sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
+// app reads. The TypeScript service's sessions and OAuth tokens aren't imported: everyone signs in
+// once more at cutover.
 syntax = "proto3";
 
 package auth;
@@ -162,4 +163,15 @@ message AgentDeviceRequest {
   string decided_by_email = 9;
   // The device it became, by id, once approved.
   string device = 10;
+}
+
+// auth.session: a browser's sign-in, keyed by its token's SHA-256 (base64url). The token itself is
+// only ever in the browser's cookie, so a read of the log yields nothing a browser could present.
+// An expired one is deleted: when it is next presented, and by the server's hourly sweep.
+message Session {
+  // The user signed in, by id.
+  string user = 1;
+  int64 expires_ms = 2;
+  int64 created_ms = 3;
+  int64 updated_ms = 4;
 }

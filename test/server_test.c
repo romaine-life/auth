@@ -208,7 +208,7 @@ TEST(the_server_makes_its_key_once_and_answers_its_paths) {
     buf_drop(&k);
     buf_drop(&json);
     buf_drop(&jwks);
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
     buf_drop(&log);
     buf_drop(&key);
 }
@@ -327,7 +327,7 @@ TEST(previous_keys_are_published_after_the_signers_own) {
     buf_drop(&kid);
     buf_drop(&want);
     buf_drop(&own);
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
     buf_drop(&key);
 }
 
@@ -380,10 +380,62 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     netclient_response_free(r);
     buf_drop(&grants_url);
 
+    // A browser's session routes: CORS's headers, and a cookie no session has cleared, on the wire.
+    struct buf session_url;
+    buf_init(&session_url, alloc_heap());
+    auth_server_url(s, &session_url);
+    buf_put(&session_url, STR("/api/auth/token"));
+    const struct netclient_header preflight_headers[] = {{STR("Origin"), STR("https://auth.example")},
+                                                         {STR("Access-Control-Request-Method"), STR("GET")}};
+    const struct netclient_request preflight = {
+        .method = STR("OPTIONS"), .url = buf_str(&session_url), .headers = preflight_headers, .header_count = 2};
+    CHECK_EQ(netclient_send(client, &preflight, &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)204);
+    str v = {};
+    CHECK(netclient_response_header(r, STR("Access-Control-Allow-Origin"), &v));
+    CHECK_STR_EQ(v, STR("https://auth.example"));
+    CHECK(netclient_response_header(r, STR("Access-Control-Allow-Credentials"), &v));
+    CHECK_STR_EQ(v, STR("true"));
+    CHECK(netclient_response_header(r, STR("Access-Control-Allow-Methods"), &v));
+    CHECK_STR_EQ(v, STR("GET, POST, OPTIONS"));
+    CHECK(netclient_response_header(r, STR("Vary"), &v));
+    CHECK_STR_EQ(v, STR("Origin"));
+    netclient_response_free(r);
+
+    buf_clear(&session_url);
+    auth_server_url(s, &session_url);
+    buf_put(&session_url, STR("/api/auth/get-session"));
+    const struct netclient_header session_headers[] = {
+        {STR("Origin"), STR("https://evil.example")},
+        {STR("Cookie"), STR("__Secure-better-auth.session_token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")}};
+    const struct netclient_request get_session = {
+        .method = STR("GET"), .url = buf_str(&session_url), .headers = session_headers, .header_count = 2};
+    CHECK_EQ(netclient_send(client, &get_session, &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)200);
+    CHECK(netclient_response_header(r, STR("Set-Cookie"), &v));
+    CHECK_STR_EQ(v, STR("__Secure-better-auth.session_token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"));
+    CHECK(netclient_response_header(r, STR("Cache-Control"), &v));
+    CHECK_STR_EQ(v, STR("no-store"));
+    CHECK(netclient_response_header(r, STR("Vary"), &v));
+    CHECK(!netclient_response_header(r, STR("Access-Control-Allow-Origin"), &v));
+    buf_clear(&body);
+    CHECK_EQ(netclient_response_read_all(r, &body, &e), status_ok);
+    CHECK_STR_EQ(buf_str(&body), STR("null"));
+    netclient_response_free(r);
+    const struct netclient_request post_session = {.method = STR("POST"), .url = buf_str(&session_url)};
+    CHECK_EQ(netclient_send(client, &post_session, &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)405);
+    CHECK(netclient_response_header(r, STR("Allow"), &v));
+    CHECK_STR_EQ(v, STR("GET, HEAD"));
+    netclient_response_free(r);
+    buf_drop(&session_url);
+
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
     answer(s, "GET", "/metrics", &a);
-    CHECK(str_find(buf_str(&a.body), STR("auth_http_responses_total{code=\"2xx\"} 1\n")) < a.body.len);
+    // /health, the preflight and get-session; the grants 401 and get-session's 405.
+    CHECK(str_find(buf_str(&a.body), STR("auth_http_responses_total{code=\"2xx\"} 3\n")) < a.body.len);
+    CHECK(str_find(buf_str(&a.body), STR("auth_http_responses_total{code=\"4xx\"} 2\n")) < a.body.len);
 
     // One line for the start and one for the request: its path, without the query.
     struct buf lines;
@@ -399,7 +451,7 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     remove_store(buf_str(&key));
     (void)platform_file_remove(buf_str(&log), &err);
     buf_drop(&lines);
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
     buf_drop(&body);
     buf_drop(&url);
     buf_drop(&log);
@@ -452,7 +504,7 @@ TEST(the_ssh_ca_is_published_when_configured_and_a_missing_key_stops_the_server)
                      "auth.romaine.life-ssh-ca\n"));
     auth_server_free(s);
 
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
     buf_drop(&extra);
     (void)platform_file_remove(buf_str(&ca), &err);
     (void)platform_file_remove(buf_str(&key), &err);
@@ -517,7 +569,7 @@ TEST(the_release_certificate_route_and_its_config) {
     CHECK_EQ(a.status, 503U);
     CHECK(str_find(buf_str(&a.body), STR("\"reason\":\"error_rules\"")) < a.body.len);
     auth_server_free(s);
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
     (void)platform_file_remove(buf_str(&key), &err);
     remove_store(buf_str(&key));
     buf_drop(&key);
