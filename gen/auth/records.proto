@@ -192,3 +192,15 @@ message SignIn {
   int64 created_ms = 5;
   int64 expires_ms = 6;
 }
+
+// auth.pc-code: a one-time code a PC gave its owner's browser (PC sign-in), from when the PC port
+// gave it until the browser redeems it on the main host (a minute at most), keyed by the SHA-256
+// (base64url) of the code, so the log holds nothing that redeems it.
+message PcCode {
+  // The device whose key the browser presented, by id.
+  string device = 1;
+  // Its sponsor, who signs in, by id.
+  string user = 2;
+  int64 created_ms = 3;
+  int64 expires_ms = 4;
+}

@@ -505,6 +505,10 @@ DECL_RECORD(auth_forgejo_config, AUTH_FORGEJO_CONFIG);
     X(string, client_secret_file, "client_secret_file")
 DECL_RECORD(auth_provider_config, AUTH_PROVIDER_CONFIG);
 
+// PC sign-in's port (pc_sign_in.c): the one the gateway's PC listener reaches, serving the code alone.
+#define AUTH_PC_CONFIG(X) X(i64, port, "port")
+DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
+
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, bind, "bind")                                                                                            \
@@ -520,7 +524,8 @@ DECL_RECORD(auth_provider_config, AUTH_PROVIDER_CONFIG);
     X(list(string), trusted_origins, "trusted_origins")                                                                \
     X(string, cookie_domain, "cookie_domain")                                                                          \
     X(opt(record(auth_provider_config)), microsoft, "microsoft")                                                       \
-    X(opt(record(auth_provider_config)), google, "google")
+    X(opt(record(auth_provider_config)), google, "google")                                                             \
+    X(opt(record(auth_pc_config)), pc_sign_in, "pc_sign_in")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 // trusted_origins: the origins ("https://homepage.romaine.life", "http://localhost:5173") a browser
 // page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
@@ -559,8 +564,9 @@ enum auth_record : uint8_t {
     auth_record_agent_device_request,
     auth_record_session,
     auth_record_sign_in,
+    auth_record_pc_code,
 };
-#define AUTH_RECORD_COUNT 11U
+#define AUTH_RECORD_COUNT 12U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -600,6 +606,8 @@ STATUS enum status auth_store_change(struct auth_store *s, const struct auth_sto
 STATUS enum status auth_server_start(struct auth_server *s, struct error *err);
 // Where it listens ("http://127.0.0.1:<port>"), appended.
 void auth_server_url(const struct auth_server *s, struct buf *out);
+// Where PC sign-in's port listens, appended; nothing when it doesn't.
+void auth_server_pc_url(const struct auth_server *s, struct buf *out);
 
 // An answer: its status, content type and body (which the caller initializes and drops), and on a
 // 405 the methods the path takes.
@@ -632,12 +640,18 @@ struct auth_server_request {
     str referer;
     str content_type;
     str body;
+    // X-Forwarded-Client-Cert, read only on the PC port (pc_sign_in.c), "" anywhere else.
+    str client_cert;
 };
 
 // What the server answers: the probes, the metrics, the issuer's discovery document and its keys
 // (GET or HEAD); a device's enroll and tokens (POST, device.c); 404 for anything else, 405 for
 // another method.
 void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out);
+// What the PC port answers: GET (and its preflight) on AUTH_PC_CODE_PATH (pc_sign_in.c), with
+// req's client_cert; 404 for anything else.
+void auth_server_answer_pc(struct auth_server *s, const struct auth_server_request *req,
+                           struct auth_server_answer *out);
 // Its own clock in place of the system's, for a test: its signer's, its checks', its devices'.
 void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx);
 
@@ -786,6 +800,9 @@ STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *remove
 
 // The value of the first cookie named name in a Cookie header, false when there's none.
 bool auth_cookie_value(str header, str name, str *value);
+// The origin of an absolute http(s) URL: everything before the first '/', '?' or '#' after its "://";
+// "" when it isn't one, or its authority holds userinfo.
+str auth_origin_of(str url);
 // A secret's record key, and a PKCE challenge: its SHA-256 as base64url, appended to key.
 STATUS enum status auth_hash_key(str secret, struct buf *key, struct error *err);
 // Deletes every record of r whose expires_ms(msg) is at or before now_ms, *removed saying how many;
@@ -844,6 +861,36 @@ void auth_signin_answer(struct auth_signin *s, enum auth_signin_route route, str
                         const struct auth_server_request *req, struct auth_server_answer *out);
 // Deletes every sign-in that has expired, *removed saying how many.
 STATUS enum status auth_signin_sweep(struct auth_signin *s, uint32_t *removed, struct error *err);
+
+// --- PC sign-in (pc_sign_in.c, ORD-1174 piece 5) -----------------------------------------------------
+
+struct auth_pc_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions; // the session a redeemed code starts, and the pages it may land on
+    str issuer;                     // its origin is the one page origin that takes and redeems codes
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_pc_route : uint8_t {
+    auth_pc_code,   // GET (and OPTIONS) /api/auth/pc/code, on the PC port alone
+    auth_pc_redeem, // POST /api/auth/pc/redeem, on the main port
+};
+
+#define AUTH_PC_CODE_PATH "/api/auth/pc/code"
+
+struct auth_pc;
+
+struct auth_pc *auth_pc_new(const struct auth_pc_options *o);
+void auth_pc_free(struct auth_pc *p);
+void auth_pc_set_clock(struct auth_pc *p, auth_clock_fn *now, void *ctx);
+void auth_pc_answer(struct auth_pc *p, enum auth_pc_route route, const struct auth_server_request *req,
+                    struct auth_server_answer *out);
+// Deletes every code that has expired, *removed saying how many.
+STATUS enum status auth_pc_sweep(struct auth_pc *p, uint32_t *removed, struct error *err);
+// The client certificate's PEM in an X-Forwarded-Client-Cert header, appended to pem; false unless
+// it is exactly one element with exactly one Cert.
+bool auth_pc_xfcc_certificate(str header, struct buf *pem);
 
 // serve --config FILE: serves until SIGINT or SIGTERM.
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);

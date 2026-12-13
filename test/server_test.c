@@ -651,3 +651,74 @@ TEST(the_sign_in_routes_and_the_providers_config) {
     buf_drop(&secret);
     buf_drop(&key);
 }
+
+// PC sign-in: the code is served on the PC port alone, and nothing else is; the main port never
+// serves it, whatever the method. Redeeming is the main port's, by POST.
+TEST(pc_sign_in_answers_the_code_on_its_own_port_alone) {
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"pc_sign_in\":{\"port\":70000}}",
+                         &why),
+             status_failed);
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"pc_sign_in\":{\"port\":8081,\"host\":\"pc\"}}",
+                         &why),
+             status_failed);
+    buf_drop(&why);
+
+    struct buf key;
+    test_file("auth-server-pc.pem", &key);
+    remove_store(buf_str(&key));
+    struct error err;
+    struct auth_server *s =
+        server_with(buf_str(&key), STR(",\"signer_key_generate\":true,\"pc_sign_in\":{\"port\":0}"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    const char *methods[] = {"GET", "OPTIONS", "POST"};
+    for (size_t i = 0; i < 3; i++) {
+        answer(s, methods[i], "/api/auth/pc/code", &a);
+        CHECK_EQ(a.status, 404U);
+    }
+    answer(s, "GET", "/api/auth/pc/redeem", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("POST"));
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("POST"),
+                                                     .path = STR("/api/auth/pc/redeem"),
+                                                     .origin = STR("https://auth.example"),
+                                                     .body = STR("{\"code\":\"x\"}")},
+                       &a);
+    CHECK_EQ(a.status, 401U);
+
+    // On the wire: the PC port answers the code (here refused: no Origin) and 404 to all else.
+    CHECK_EQ(auth_server_start(s, &err), status_ok);
+    struct buf url;
+    buf_init(&url, alloc_heap());
+    auth_server_pc_url(s, &url);
+    CHECK(url.len > 0);
+    size_t base = url.len;
+    struct netclient_client *client = netclient_client_new(&(struct netclient_options){});
+    struct netclient_response *r = nullptr;
+    struct netclient_error e;
+    buf_put(&url, STR("/api/auth/pc/code"));
+    CHECK_EQ(netclient_get(client, buf_str(&url), &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)403);
+    netclient_response_free(r);
+    const char *others[] = {"/health", "/api/auth/get-session", "/api/auth/pc/redeem"};
+    for (size_t i = 0; i < 3; i++) {
+        url.len = base;
+        buf_put(&url, str_from(others[i]));
+        CHECK_EQ(netclient_get(client, buf_str(&url), &r, &e), status_ok);
+        CHECK_EQ(netclient_response_status(r), (uint16_t)404);
+        netclient_response_free(r);
+    }
+    netclient_client_free(client);
+    buf_drop(&url);
+    auth_server_free(s);
+    auth_server_answer_drop(&a);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&key);
+}

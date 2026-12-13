@@ -77,7 +77,7 @@ static int64_t session_system_now(void *ctx) {
 
 // The origin of an absolute http(s) URL: everything before the first '/', '?' or '#' after its
 // "://". "" when it isn't one, or its authority holds userinfo.
-static str session_origin_of(str url) {
+str auth_origin_of(str url) {
     size_t sep = str_find(url, STR("://"));
     if (sep == url.len || !(str_eq(str_slice(url, 0, sep), STR("https")) || str_eq(str_slice(url, 0, sep), STR("http")))) {
         return (str){};
@@ -166,7 +166,7 @@ struct auth_sessions *auth_sessions_new(const struct auth_sessions_options *o) {
     str issuer = auth_signer_issuer(o->signer);
     s->secure = str_starts_with(issuer, STR("https://"));
     buf_init(&s->issuer_origin, alloc_heap());
-    buf_put(&s->issuer_origin, session_origin_of(issuer));
+    buf_put(&s->issuer_origin, auth_origin_of(issuer));
     buf_init(&s->cookie_domain, alloc_heap());
     buf_put(&s->cookie_domain, o->cookie_domain);
     if (o->trusted_count > 0) {
@@ -313,7 +313,7 @@ bool auth_sessions_callback_ok(struct auth_sessions *s, str url) {
     if (str_starts_with(url, STR("/"))) {
         return !str_starts_with(url, STR("//"));
     }
-    return auth_sessions_origin_trusted(s, session_origin_of(url));
+    return auth_sessions_origin_trusted(s, auth_origin_of(url));
 }
 
 void auth_sessions_cors(struct auth_sessions *s, const struct auth_server_request *req, struct auth_server_answer *out) {
@@ -717,7 +717,7 @@ static bool session_origin_ok(struct auth_sessions *s, const struct auth_server_
     if (req->cookie.len == 0) {
         return true;
     }
-    str origin = req->origin.len > 0 ? req->origin : session_origin_of(req->referer);
+    str origin = req->origin.len > 0 ? req->origin : auth_origin_of(req->referer);
     return !str_eq(origin, STR("null")) && auth_sessions_origin_trusted(s, origin);
 }
 
