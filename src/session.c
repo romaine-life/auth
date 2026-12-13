@@ -660,10 +660,10 @@ static void session_get(struct auth_sessions *s, const struct auth_server_reques
 
 // The user's apps as the token's claim: their JSON object, or {} for anything else (as
 // definePayload made of a column it couldn't parse).
-static void session_apps(str apps, struct buf *out) {
+void auth_user_apps(str apps, struct buf *out) {
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
-    yyjson_doc *doc = yyjson_read_opts((char *)apps.ptr, apps.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    yyjson_doc *doc = yyjson_read_opts((char *)apps.ptr, apps.len, YYJSON_READ_NUMBER_AS_RAW, &alc, nullptr);
     if (doc != nullptr && yyjson_is_obj(yyjson_doc_get_root(doc))) {
         auth_json_write_value(out, yyjson_doc_get_root(doc));
     } else {
@@ -676,7 +676,7 @@ STATUS enum status auth_user_token(const struct auth_signer *signer, str id, con
                                    int64_t ttl_s, struct buf *token, int64_t *exp, struct error *err) {
     struct buf apps;
     buf_init(&apps, alloc_heap());
-    session_apps(u->apps, &apps);
+    auth_user_apps(u->apps, &apps);
     const struct auth_pair claims[] = {{STR("email"), u->email}, {STR("name"), u->name}, {STR("role"), u->role}};
     const struct auth_pair json_claims[] = {{STR("apps"), buf_str(&apps)}};
     enum status st = auth_signer_sign_json(signer, id, auth_signer_issuer(signer), ttl_s, claims,
@@ -696,6 +696,32 @@ STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth
         buf_put(role, f.user.role);
     }
     session_found_drop(&f);
+    return st;
+}
+
+STATUS enum status auth_sessions_signed_in(struct auth_sessions *s, const struct auth_server_request *req,
+                                           struct auth_server_answer *out, struct auth_signed_in *in, bool *found,
+                                           struct error *err) {
+    struct session_found f;
+    enum status st = session_find(s, req, true, &f, out, err);
+    *found = st == status_ok && f.any;
+    if (*found) {
+        buf_put(&in->user, f.session.user);
+        buf_put(&in->session, buf_str(&f.key));
+        in->created_ms = f.session.created_ms;
+    }
+    session_found_drop(&f);
+    return st;
+}
+
+STATUS enum status auth_sessions_live(struct auth_sessions *s, str key, bool *live, struct error *err) {
+    *live = false;
+    struct auth_rec_session session = {};
+    uint64_t version = 0;
+    bool found = false;
+    enum status st = auth_store_get(s->store, auth_record_session, key, &session, &version, &found, err);
+    *live = st == status_ok && found && session.expires_ms > s->now(s->now_ctx) * 1000;
+    lang_clear(alloc_heap(), &auth_rec_session_desc, &session);
     return st;
 }
 

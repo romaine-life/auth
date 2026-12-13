@@ -181,8 +181,9 @@ the sign-in; `""` keeps the cookie to the issuer's host.
 named whose file is missing or blank stops the server, and one not named isn't offered (503). So
 far it answers
 `/health`, `/ready`, `/metrics` (Prometheus: answers by status class),
-`/.well-known/openid-configuration`, and its keys at `/.well-known/jwks.json` and `/api/auth/jwks`
-(the TypeScript service's two paths).
+`/.well-known/openid-configuration` (also at `/api/auth/.well-known/openid-configuration`, where
+the plugin served it), and its keys at `/.well-known/jwks.json` and `/api/auth/jwks` (the
+TypeScript service's two paths).
 
 ### A browser's session (`src/session.c`)
 
@@ -254,6 +255,42 @@ answers their token, the claims `/api/auth/token`'s have, good for a day:
 errors (`invalid_request`, `unsupported_grant_type`, `invalid_grant`, `access_denied`). Expired
 codes are swept with the sessions.
 
+### The OIDC provider (`src/oidc.c`)
+
+The romaine.life apps (Grafana, Argo CD, Forgejo, OpenBao, Chess Tactics, ambience, torrent's
+oauth2-proxy and artifact-keeper) sign people in through auth with OAuth's authorization code, PKCE
+and OpenID Connect, as the Better Auth plugin had them. Its clients are the `auth.oauth-client`
+records the importer carried; a confidential one's secret is kept as the TypeScript service kept
+it, its SHA-256 in hex. Discovery names the endpoints:
+
+- `GET /api/auth/oauth2/authorize`, in the browser: `client_id`, `response_type=code`, a
+  `redirect_uri` registered for the client exactly, the `scope` (openid, email, profile,
+  offline_access, or those the client's record names; none asked is all of them), a `state`, a
+  `nonce`, and an S256 `code_challenge`, which every client must send. Until the redirect_uri is
+  known good, an error goes to auth's `/api/auth/error`; after, to the redirect_uri, with the state
+  and `iss`. A browser not signed in goes to the sign-in page (`/?callbackURL=…`, or
+  `/pc-sign-in?callbackURL=…` for Chess Tactics, whose people sign in with Microsoft) and comes
+  back to the same request. `prompt=none` answers `login_required` instead; `prompt=login` (or
+  `create`) signs in again, and the request it comes back to, which carries `login_after`, takes
+  only a session begun since. No client asks consent: `prompt=consent`, or a client that doesn't
+  skip it, is `consent_required`. A signed-in browser gets a one-time code good for ten minutes,
+  kept as an `auth.oauth-code` record keyed by its SHA-256, at `redirect_uri?code=…&state=…&iss=…`.
+- `POST /api/auth/oauth2/token`, from the app, a form: `grant_type=authorization_code`, the code,
+  its `code_verifier` and the same `redirect_uri`, with the client's credentials by HTTP Basic or
+  as `client_id` and `client_secret` (a public client sends its `client_id` alone). The code is
+  taken whether or not the rest passes; it must not have expired, must be the client's and have
+  gone to the same redirect_uri, and its challenge must be the verifier's. The person must still be
+  there and the session the code was given under still live. The answer is an opaque access token
+  good for an hour (an `auth.oauth-access` record keyed by its SHA-256) and, with openid, an
+  id_token good for ten hours: `sub`, `aud` the client, the profile and email scopes' claims,
+  `auth_time`, `acr`, the `nonce`, and the platform's `role`, `groups` (`[role]`) and `apps`.
+  Refusals are RFC 6749's errors, with `Cache-Control: no-store`.
+- `GET /api/auth/oauth2/userinfo` with `Authorization: Bearer <access token>`: the id_token's
+  claims about the person, for a live token of a client still enabled whose scope has openid; 401
+  (RFC 6750's `invalid_token`) otherwise, 403 without openid.
+
+Expired codes and access tokens are swept with the sessions.
+
 ### Its signing key in the cloud: `romaine-auth make-key`
 
 `romaine-auth make-key --vault URL --secret NAME --tenant ID --client ID --token-file PATH` makes the
@@ -274,7 +311,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in`, `auth.pc-code` and `auth.user-login`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in`, `auth.pc-code`, `auth.user-login`, `auth.oauth-code` and `auth.oauth-access`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

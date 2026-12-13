@@ -45,6 +45,7 @@ struct auth_server {
     struct auth_signin *signin;     // signing in with them (signin.c), when the config names one
     struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
     struct auth_user_login *user_login; // the CLI's personal sign-in (user_login.c)
+    struct auth_oidc *oidc;             // the OIDC provider (oidc.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
@@ -407,6 +408,12 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                           .issuer = buf_str(&s->config.issuer),
                                                                           .log = server_log_for,
                                                                           .log_ctx = s});
+    s->oidc = auth_oidc_new(&(struct auth_oidc_options){.store = s->store,
+                                                        .sessions = s->sessions,
+                                                        .signer = s->signer,
+                                                        .issuer = buf_str(&s->config.issuer),
+                                                        .log = server_log_for,
+                                                        .log_ctx = s});
     if (server_signin(s, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
@@ -431,6 +438,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_trust_set_clock(s->providers, now, ctx);
     auth_pc_set_clock(s->pc, now, ctx);
     auth_user_login_set_clock(s->user_login, now, ctx);
+    auth_oidc_set_clock(s->oidc, now, ctx);
     if (s->signin != nullptr) {
         auth_signin_set_clock(s->signin, now, ctx);
     }
@@ -448,6 +456,7 @@ void auth_server_free(struct auth_server *s) {
     }
     auth_pc_free(s->pc);
     auth_user_login_free(s->user_login);
+    auth_oidc_free(s->oidc);
     auth_forgejo_free(s->forgejo);
     auth_signin_free(s->signin);
     auth_trust_free(s->providers);
@@ -580,6 +589,21 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             session_route = i;
         }
     }
+    // The OIDC provider: authorize in the browser by GET, the client's token by POST and userinfo by
+    // GET.
+    static const struct {
+        const char *path;
+        enum auth_oidc_route route;
+        bool post;
+    } oidc_routes[] = {{"/api/auth/oauth2/authorize", auth_oidc_authorize, false},
+                       {"/api/auth/oauth2/token", auth_oidc_token, true},
+                       {"/api/auth/oauth2/userinfo", auth_oidc_userinfo, false}};
+    size_t oidc_route = sizeof oidc_routes / sizeof oidc_routes[0];
+    for (size_t i = 0; i < sizeof oidc_routes / sizeof oidc_routes[0]; i++) {
+        if (str_eq(path, str_from(oidc_routes[i].path))) {
+            oidc_route = i;
+        }
+    }
     if (str_eq(path, STR(AUTH_PC_CODE_PATH))) {
         // Never here, whatever the Host: a request on this port can come from anything that
         // reaches the Service, which can write any header it likes (the PC port serves it).
@@ -620,6 +644,14 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         out->allow = token ? STR("POST") : STR("GET, HEAD");
         if (token ? str_eq(method, STR("POST")) : get) {
             auth_user_login_answer(s->user_login, token ? auth_user_login_token : auth_user_login_start, req, out);
+            return;
+        }
+        get = false;
+    } else if (oidc_route < sizeof oidc_routes / sizeof oidc_routes[0]) {
+        bool post = oidc_routes[oidc_route].post;
+        out->allow = post ? STR("POST") : STR("GET, HEAD");
+        if (post ? str_eq(method, STR("POST")) : get) {
+            auth_oidc_answer(s->oidc, oidc_routes[oidc_route].route, req, out);
             return;
         }
         get = false;
@@ -668,8 +700,9 @@ static void server_route(struct auth_server *s, const struct auth_server_request
     } else if (str_eq(path, STR("/metrics"))) {
         out->content_type = STR("text/plain; version=0.0.4; charset=utf-8");
         server_metrics(s, &out->body);
-    } else if (str_eq(path, STR("/.well-known/openid-configuration"))) {
-        auth_signer_discovery(s->signer, &out->body);
+    } else if (str_eq(path, STR("/.well-known/openid-configuration")) ||
+               str_eq(path, STR("/api/auth/.well-known/openid-configuration"))) {
+        auth_oidc_discovery(s->oidc, &out->body);
     } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
         buf_put(&out->body, buf_str(&s->jwks));
     } else if (str_eq(path, STR("/api/ssh/ca"))) {
@@ -857,6 +890,9 @@ static void server_sweep(struct auth_server *s) {
     removed = 0;
     st = auth_user_login_sweep(s->user_login, &removed, &err);
     server_sweep_one(s, "user sign-in code", st, removed, &err);
+    removed = 0;
+    st = auth_oidc_sweep(s->oidc, &removed, &err);
+    server_sweep_one(s, "OAuth code and token", st, removed, &err);
 }
 
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {

@@ -173,7 +173,7 @@ const char *auth_user_login_redirect_problem(str uri) {
 
 // An S256 code_challenge or a code_verifier: base64url (with '.' and '~' too for a verifier) of 43 to
 // 128 characters (RFC 7636 4.1, 4.2).
-static bool user_login_pkce_text(str s, bool verifier) {
+bool auth_pkce_text(str s, bool verifier) {
     if (s.len < 43 || s.len > 128) {
         return false;
     }
@@ -242,7 +242,7 @@ static void user_login_start(struct auth_user_login *u, const struct auth_server
     const char *problem = auth_user_login_redirect_problem(buf_str(&redirect_uri));
     if (problem == nullptr && challenge.len == 0) {
         problem = "code_challenge is required when redirect_uri is set";
-    } else if (problem == nullptr && !user_login_pkce_text(buf_str(&challenge), false)) {
+    } else if (problem == nullptr && !auth_pkce_text(buf_str(&challenge), false)) {
         problem = "code_challenge must be base64url text, 43-128 characters";
     } else if (problem == nullptr && method.len > 0 && !str_eq(buf_str(&method), STR("S256"))) {
         problem = "only code_challenge_method=S256 is supported";
@@ -361,9 +361,9 @@ STATUS static enum status user_login_take(struct auth_user_login *u, str code, s
 }
 
 // Whether verifier's S256 challenge (RFC 7636 4.6) is challenge.
-STATUS static enum status user_login_pkce_ok(str verifier, str challenge, bool *ok, struct error *err) {
+STATUS enum status auth_pkce_ok(str verifier, str challenge, bool *ok, struct error *err) {
     *ok = false;
-    if (!user_login_pkce_text(verifier, true)) {
+    if (!auth_pkce_text(verifier, true)) {
         return status_ok;
     }
     struct buf computed;
@@ -433,7 +433,7 @@ static void user_login_token(struct auth_user_login *u, const struct auth_server
         user_login_oauth_error(out, 400, "invalid_grant", "code expired");
     } else if (!str_eq(redirect_uri, grant.redirect_uri)) {
         user_login_oauth_error(out, 400, "invalid_grant", "redirect_uri mismatch");
-    } else if (user_login_pkce_ok(verifier, grant.code_challenge, &pkce, &err) != status_ok) {
+    } else if (auth_pkce_ok(verifier, grant.code_challenge, &pkce, &err) != status_ok) {
         user_login_log(u, logline_level_error, "user token mint failed", "error", str_from(err.text), nullptr, STR(""));
         user_login_oauth_error(out, 500, "server_error", "failed to mint token");
     } else if (!pkce) {

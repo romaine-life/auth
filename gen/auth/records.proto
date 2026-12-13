@@ -219,3 +219,41 @@ message UserLogin {
   int64 created_ms = 4;
   int64 expires_ms = 5;
 }
+
+// auth.oauth-code: an authorization code the OIDC provider gave a client's redirect_uri (RFC 6749
+// 4.1.2), from then until the client exchanges it (ten minutes at most), keyed by the SHA-256
+// (base64url) of the code, so the log holds nothing that exchanges it.
+message OauthCode {
+  // The client, by client_id.
+  string client = 1;
+  // The registered redirect_uri the code went to.
+  string redirect_uri = 2;
+  // The scopes granted.
+  repeated string scopes = 3;
+  // The client's nonce, or empty; the id_token carries it back.
+  string nonce = 4;
+  // The client's S256 code_challenge.
+  string code_challenge = 5;
+  // Who signed in, by id.
+  string user = 6;
+  // Their session, by its record's key; the exchange needs it live.
+  string session = 7;
+  // When that session began (the id_token's auth_time).
+  int64 auth_time_ms = 8;
+  int64 created_ms = 9;
+  int64 expires_ms = 10;
+}
+
+// auth.oauth-access: an access token the OIDC provider gave a client (an hour at most), keyed by
+// the SHA-256 (base64url) of the token, which only the client holds.
+message OauthAccess {
+  // The client, by client_id.
+  string client = 1;
+  // Whose it is, by id.
+  string user = 2;
+  repeated string scopes = 3;
+  // The session it was given under, by its record's key.
+  string session = 4;
+  int64 created_ms = 5;
+  int64 expires_ms = 6;
+}

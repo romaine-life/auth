@@ -764,3 +764,58 @@ TEST(the_user_login_routes) {
     remove_store(buf_str(&key));
     buf_drop(&key);
 }
+
+TEST(the_oidc_provider_s_routes) {
+    struct buf key;
+    test_file("auth-server-oidc.pem", &key);
+    remove_store(buf_str(&key));
+    struct error err;
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    // The issuer's discovery document, at the root and under /api/auth as the plugin served it.
+    answer(s, "GET", "/.well-known/openid-configuration", &a);
+    CHECK_EQ(a.status, 200U);
+    CHECK(str_find(buf_str(&a.body),
+                   STR("\"authorization_endpoint\":\"https://auth.example/api/auth/oauth2/authorize\"")) < a.body.len);
+    struct buf doc;
+    buf_init(&doc, alloc_heap());
+    buf_put(&doc, buf_str(&a.body));
+    answer(s, "GET", "/api/auth/.well-known/openid-configuration", &a);
+    CHECK_STR_EQ(buf_str(&a.body), buf_str(&doc));
+    buf_drop(&doc);
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("GET"),
+                                                     .path = STR("/api/auth/oauth2/authorize"),
+                                                     .query = STR("client_id=nobody&response_type=code")},
+                       &a);
+    CHECK_EQ(a.status, 302U);
+    CHECK(str_find(buf_str(&a.fields), STR("Location: https://auth.example/api/auth/error?error=invalid_client&")) <
+          a.fields.len);
+    answer(s, "POST", "/api/auth/oauth2/authorize", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("GET, HEAD"));
+    answer(s, "GET", "/api/auth/oauth2/token", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("POST"));
+    answer(s, "POST", "/api/auth/oauth2/userinfo", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("GET, HEAD"));
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("POST"),
+                                                     .path = STR("/api/auth/oauth2/token"),
+                                                     .content_type = STR("application/x-www-form-urlencoded"),
+                                                     .body = STR("grant_type=authorization_code&code=x&client_id=y&"
+                                                                 "redirect_uri=z&code_verifier=v")},
+                       &a);
+    CHECK_EQ(a.status, 400U);
+    CHECK_STR_EQ(buf_str(&a.body), STR("{\"error\":\"invalid_grant\",\"error_description\":\"invalid code\"}"));
+    answer(s, "GET", "/api/auth/oauth2/userinfo", &a);
+    CHECK_EQ(a.status, 401U);
+    auth_server_free(s);
+    auth_server_answer_drop(&a);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&key);
+}

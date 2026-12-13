@@ -566,8 +566,10 @@ enum auth_record : uint8_t {
     auth_record_sign_in,
     auth_record_pc_code,
     auth_record_user_login,
+    auth_record_oauth_code,
+    auth_record_oauth_access,
 };
-#define AUTH_RECORD_COUNT 13U
+#define AUTH_RECORD_COUNT 15U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -801,6 +803,20 @@ bool auth_sessions_callback_ok(struct auth_sessions *s, str url);
 STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth_server_request *req,
                                       struct auth_server_answer *out, struct buf *user, struct buf *role, bool *found,
                                       struct error *err);
+// req's live session as auth_sessions_user finds it (renewed, or its dead cookie cleared, on out):
+// its user by id and its record's key, appended to the caller's bufs, and when it began.
+struct auth_signed_in {
+    struct buf user;
+    struct buf session;
+    int64_t created_ms;
+};
+STATUS enum status auth_sessions_signed_in(struct auth_sessions *s, const struct auth_server_request *req,
+                                           struct auth_server_answer *out, struct auth_signed_in *in, bool *found,
+                                           struct error *err);
+// Whether the session whose record's key is key is there and unexpired.
+STATUS enum status auth_sessions_live(struct auth_sessions *s, str key, bool *live, struct error *err);
+// A user's apps as a token's claim: their JSON object, or {} for anything else, appended to out.
+void auth_user_apps(str apps, struct buf *out);
 struct auth_rec_user;
 // A person's token, as the jwt plugin's definePayload made it: sub (id), email, name, role and
 // apps (their JSON object, or {}), good for ttl_s seconds, appended to token; its exp into *exp.
@@ -927,6 +943,39 @@ void auth_user_login_answer(struct auth_user_login *u, enum auth_user_login_rout
 STATUS enum status auth_user_login_sweep(struct auth_user_login *u, uint32_t *removed, struct error *err);
 // Why redirect_uri isn't a loopback callback a code may go to, or nullptr when it is one.
 const char *auth_user_login_redirect_problem(str redirect_uri);
+// An S256 code_challenge (verifier false) or a code_verifier: RFC 7636's characters, 43 to 128.
+bool auth_pkce_text(str s, bool verifier);
+// Whether verifier has a verifier's form and its S256 challenge (RFC 7636 4.6) is challenge.
+STATUS enum status auth_pkce_ok(str verifier, str challenge, bool *ok, struct error *err);
+
+// ---- the OIDC provider (oidc.c)
+
+struct auth_oidc_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions;
+    struct auth_signer *signer;
+    str issuer;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_oidc_route : uint8_t {
+    auth_oidc_authorize, // GET /api/auth/oauth2/authorize, in the browser
+    auth_oidc_token,     // POST /api/auth/oauth2/token, from the client
+    auth_oidc_userinfo,  // GET /api/auth/oauth2/userinfo, from the client
+};
+
+struct auth_oidc;
+
+struct auth_oidc *auth_oidc_new(const struct auth_oidc_options *o);
+void auth_oidc_free(struct auth_oidc *o);
+void auth_oidc_set_clock(struct auth_oidc *o, auth_clock_fn *now, void *ctx);
+void auth_oidc_answer(struct auth_oidc *o, enum auth_oidc_route route, const struct auth_server_request *req,
+                      struct auth_server_answer *out);
+// The issuer's discovery document (/.well-known/openid-configuration), appended to out.
+void auth_oidc_discovery(const struct auth_oidc *o, struct buf *out);
+// Deletes the codes and access tokens that have expired, counting them into *removed.
+STATUS enum status auth_oidc_sweep(struct auth_oidc *o, uint32_t *removed, struct error *err);
 // The client certificate's PEM in an X-Forwarded-Client-Cert header, appended to pem; false unless
 // it is exactly one element with exactly one Cert.
 bool auth_pc_xfcc_certificate(str header, struct buf *pem);
