@@ -256,4 +256,29 @@ message OauthAccess {
   string session = 4;
   int64 created_ms = 5;
   int64 expires_ms = 6;
+  // The refresh token family it was given in (the auth.oauth-refresh records' family), or empty.
+  string family = 7;
+}
+
+// auth.oauth-refresh: a refresh token the OIDC provider gave a client that asked offline_access,
+// keyed by the SHA-256 (base64url) of the token. Each use rotates it: this one is marked revoked and
+// a new one given, expiring when the first did. One presented again once revoked ends every refresh
+// token of that client and person (RFC 9700 4.14.2).
+message OauthRefresh {
+  // The client, by client_id.
+  string client = 1;
+  // Whose it is, by id.
+  string user = 2;
+  repeated string scopes = 3;
+  // The session the first of the family was given under, by its record's key.
+  string session = 4;
+  // When that session began (the id_token's auth_time).
+  int64 auth_time_ms = 5;
+  // The family: the key of its first token, the one the code was exchanged for.
+  string family = 6;
+  int64 created_ms = 7;
+  // The family's end, carried forward from its first token.
+  int64 expires_ms = 8;
+  // When it was used or revoked; 0 while it's live.
+  int64 revoked_ms = 9;
 }

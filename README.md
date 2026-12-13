@@ -284,12 +284,24 @@ it, its SHA-256 in hex. Discovery names the endpoints:
   good for an hour (an `auth.oauth-access` record keyed by its SHA-256) and, with openid, an
   id_token good for ten hours: `sub`, `aud` the client, the profile and email scopes' claims,
   `auth_time`, `acr`, the `nonce`, and the platform's `role`, `groups` (`[role]`) and `apps`.
-  Refusals are RFC 6749's errors, with `Cache-Control: no-store`.
+  With offline_access it also answers a refresh token (an `auth.oauth-refresh` record keyed by its
+  SHA-256). Refusals are RFC 6749's errors, with `Cache-Control: no-store`.
+- The same endpoint with `grant_type=refresh_token`, the refresh token, the client's credentials and
+  optionally a narrower `scope`: new tokens, the id_token's `auth_time` still the first sign-in's.
+  Each use rotates the refresh token: the one presented is marked used and a new one given, ending
+  when the family's first did, ninety days after the code. A used one presented again ends every
+  refresh token of that client and person, with the access tokens given with them (RFC 9700
+  4.14.2). It doesn't need the session still live, as the plugin's didn't.
 - `GET /api/auth/oauth2/userinfo` with `Authorization: Bearer <access token>`: the id_token's
   claims about the person, for a live token of a client still enabled whose scope has openid; 401
   (RFC 6750's `invalid_token`) otherwise, 403 without openid.
+- `POST /api/auth/oauth2/revoke` (RFC 7009), from the app at sign-out: the client's credentials and
+  a `token`, with an optional `token_type_hint`. An access token of the client's is deleted; a
+  refresh token is marked revoked and its family's access tokens deleted, and one already used ends
+  the client's tokens for the person. It answers 200 for a token that isn't one or isn't the
+  client's too.
 
-Expired codes and access tokens are swept with the sessions.
+Expired codes, access tokens and refresh tokens are swept with the sessions.
 
 ### Its signing key in the cloud: `romaine-auth make-key`
 
@@ -311,7 +323,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in`, `auth.pc-code`, `auth.user-login`, `auth.oauth-code` and `auth.oauth-access`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in`, `auth.pc-code`, `auth.user-login`, `auth.oauth-code`, `auth.oauth-access` and `auth.oauth-refresh`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

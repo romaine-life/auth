@@ -628,7 +628,8 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         bool post;
     } oidc_routes[] = {{"/api/auth/oauth2/authorize", auth_oidc_authorize, false},
                        {"/api/auth/oauth2/token", auth_oidc_token, true},
-                       {"/api/auth/oauth2/userinfo", auth_oidc_userinfo, false}};
+                       {"/api/auth/oauth2/userinfo", auth_oidc_userinfo, false},
+                       {"/api/auth/oauth2/revoke", auth_oidc_revoke, true}};
     size_t oidc_route = sizeof oidc_routes / sizeof oidc_routes[0];
     for (size_t i = 0; i < sizeof oidc_routes / sizeof oidc_routes[0]; i++) {
         if (str_eq(path, str_from(oidc_routes[i].path))) {

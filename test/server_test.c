@@ -813,6 +813,17 @@ TEST(the_oidc_provider_s_routes) {
     CHECK_STR_EQ(buf_str(&a.body), STR("{\"error\":\"invalid_grant\",\"error_description\":\"invalid code\"}"));
     answer(s, "GET", "/api/auth/oauth2/userinfo", &a);
     CHECK_EQ(a.status, 401U);
+    answer(s, "GET", "/api/auth/oauth2/revoke", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("POST"));
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("POST"),
+                                                     .path = STR("/api/auth/oauth2/revoke"),
+                                                     .content_type = STR("application/x-www-form-urlencoded"),
+                                                     .body = STR("token=x")},
+                       &a);
+    CHECK_EQ(a.status, 401U);
+    CHECK(str_find(buf_str(&a.body), STR("\"invalid_client\"")) < a.body.len);
     auth_server_free(s);
     auth_server_answer_drop(&a);
     (void)platform_file_remove(buf_str(&key), &err);
