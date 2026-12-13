@@ -16,6 +16,7 @@ DECL_DESCRIBE(auth_public_jwk, AUTH_PUBLIC_JWK);
 DECL_DESCRIBE(auth_forgejo_rule, AUTH_FORGEJO_RULE, .deny_unknown = true);
 DECL_DESCRIBE(auth_forgejo_config, AUTH_FORGEJO_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_provider_config, AUTH_PROVIDER_CONFIG, .deny_unknown = true);
+DECL_DESCRIBE(auth_pc_config, AUTH_PC_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
 
 // A signer's key made when the config's file isn't there yet and it says to make one
@@ -42,11 +43,14 @@ struct auth_server {
     struct auth_sessions *sessions; // a browser's session (session.c)
     struct auth_trust *providers;   // Microsoft's and Google's id_tokens
     struct auth_signin *signin;     // signing in with them (signin.c), when the config names one
+    struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
+    struct serve_server pc_http; // PC sign-in's port, when the config names it
+    bool pc_serving;
     struct logline_logger log; // the config's log file, when it names one
     atomic_uint_fast64_t answered[SERVER_CLASSES];
 };
@@ -62,6 +66,8 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = "issuer isn't an http(s) URL";
     } else if (out->port < 0 || out->port > 65535) {
         why = "port isn't 0 to 65535";
+    } else if (out->pc_sign_in.some && (out->pc_sign_in.value.port < 0 || out->pc_sign_in.value.port > 65535)) {
+        why = "pc_sign_in's port isn't 0 to 65535";
     } else if (out->signer_key.len == 0) {
         why = "signer_key names no file";
     } else if (out->tailscale_audience.len > 0 &&
@@ -389,6 +395,11 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                     .cookie_domain = buf_str(&s->config.cookie_domain),
                                                                     .log = server_log_for,
                                                                     .log_ctx = s});
+    s->pc = auth_pc_new(&(struct auth_pc_options){.store = s->store,
+                                                  .sessions = s->sessions,
+                                                  .issuer = buf_str(&s->config.issuer),
+                                                  .log = server_log_for,
+                                                  .log_ctx = s});
     if (server_signin(s, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
@@ -411,6 +422,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_forgejo_set_clock(s->forgejo, now, ctx);
     auth_sessions_set_clock(s->sessions, now, ctx);
     auth_trust_set_clock(s->providers, now, ctx);
+    auth_pc_set_clock(s->pc, now, ctx);
     if (s->signin != nullptr) {
         auth_signin_set_clock(s->signin, now, ctx);
     }
@@ -423,6 +435,10 @@ void auth_server_free(struct auth_server *s) {
     if (s->serving) {
         serve_stop(&s->http);
     }
+    if (s->pc_serving) {
+        serve_stop(&s->pc_http);
+    }
+    auth_pc_free(s->pc);
     auth_forgejo_free(s->forgejo);
     auth_signin_free(s->signin);
     auth_trust_free(s->providers);
@@ -473,6 +489,24 @@ static void server_metrics(struct auth_server *s, struct buf *out) {
 }
 
 static void server_route(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out);
+
+void auth_server_answer_pc(struct auth_server *s, const struct auth_server_request *req,
+                           struct auth_server_answer *out) {
+    out->status = 200;
+    out->content_type = STR("application/json");
+    out->allow = STR("");
+    out->www_authenticate = (str){};
+    buf_clear(&out->body);
+    buf_clear(&out->fields);
+    bool get = str_eq(req->method, STR("GET")) || str_eq(req->method, STR("HEAD"));
+    if (str_eq(req->path, STR(AUTH_PC_CODE_PATH)) && (get || str_eq(req->method, STR("OPTIONS")))) {
+        auth_pc_answer(s->pc, auth_pc_code, req, out);
+        return;
+    }
+    out->status = 404;
+    out->content_type = STR("text/plain; charset=utf-8");
+    buf_put(&out->body, STR("not found\n"));
+}
 
 void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     out->status = 200;
@@ -536,6 +570,25 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         if (str_eq(path, str_from(session_routes[i].path))) {
             session_route = i;
         }
+    }
+    if (str_eq(path, STR(AUTH_PC_CODE_PATH))) {
+        // Never here, whatever the Host: a request on this port can come from anything that
+        // reaches the Service, which can write any header it likes (the PC port serves it).
+        out->status = 404;
+        out->content_type = text;
+        buf_put(&out->body, STR("not found\n"));
+        return;
+    }
+    if (str_eq(path, STR("/api/auth/pc/redeem")) && !str_eq(method, STR("OPTIONS"))) {
+        out->allow = STR("POST");
+        if (str_eq(method, STR("POST"))) {
+            auth_pc_answer(s->pc, auth_pc_redeem, req, out);
+        } else {
+            out->status = 405;
+            out->content_type = text;
+            buf_put(&out->body, STR("method not allowed\n"));
+        }
+        return;
     }
     if (str_eq(method, STR("OPTIONS")) && str_starts_with(path, STR("/api/auth/"))) {
         // A preflight, answered for any /api/auth/* path as cors() answered it; its headers are
@@ -623,8 +676,9 @@ static void server_route(struct auth_server *s, const struct auth_server_request
     }
 }
 
-static void server_handle(void *ctx, struct serve_request *req) {
-    struct auth_server *s = ctx;
+// A request on the main port, or (pc) on PC sign-in's, the only one whose X-Forwarded-Client-Cert
+// is read.
+static void server_serve(struct auth_server *s, struct serve_request *req, bool pc) {
     int64_t started = platform_unix_ms();
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
@@ -634,7 +688,12 @@ static void server_handle(void *ctx, struct serve_request *req) {
     (void)serve_header(req, STR("Origin"), &r.origin);
     (void)serve_header(req, STR("Referer"), &r.referer);
     (void)serve_header(req, STR("Content-Type"), &r.content_type);
-    auth_server_answer(s, &r, &a);
+    if (pc) {
+        (void)serve_header(req, STR("X-Forwarded-Client-Cert"), &r.client_cert);
+        auth_server_answer_pc(s, &r, &a);
+    } else {
+        auth_server_answer(s, &r, &a);
+    }
     // Counted and logged before it is sent, so whoever has the answer finds both already there;
     // ms is the time the answer took to make.
     size_t class = a.status / 100;
@@ -650,8 +709,8 @@ static void server_handle(void *ctx, struct serve_request *req) {
     // The path alone: a query can carry a code or a token.
     const struct logline_field fields[] = {
         {STR("method"), req->method}, {STR("path"), req->path}, {STR("status"), buf_str(&status)},
-        {STR("ms"), buf_str(&ms)}};
-    server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0]);
+        {STR("ms"), buf_str(&ms)}, {STR("port"), STR("pc")}};
+    server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0] - (pc ? 0 : 1));
     buf_drop(&ms);
     buf_drop(&status);
     struct serve_field headers[SERVER_HEADERS];
@@ -681,6 +740,14 @@ static void server_handle(void *ctx, struct serve_request *req) {
     auth_server_answer_drop(&a);
 }
 
+static void server_handle(void *ctx, struct serve_request *req) {
+    server_serve(ctx, req, false);
+}
+
+static void server_handle_pc(void *ctx, struct serve_request *req) {
+    server_serve(ctx, req, true);
+}
+
 void auth_server_answer_drop(struct auth_server_answer *a) {
     if (a->fields.a != nullptr) {
         buf_drop(&a->fields);
@@ -702,6 +769,16 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
         return status_failed;
     }
     s->serving = true;
+    if (s->config.pc_sign_in.some) {
+        struct serve_options po = o;
+        po.port = (uint16_t)s->config.pc_sign_in.value.port;
+        po.port_last = po.port;
+        po.thread = "auth-pc";
+        if (serve_start(&s->pc_http, &po, server_handle_pc, s, err) != status_ok) {
+            return status_failed;
+        }
+        s->pc_serving = true;
+    }
     struct buf url;
     buf_init(&url, alloc_heap());
     serve_url(&s->http, &url);
@@ -711,6 +788,12 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
     server_log(s, logline_level_info, STR("serving"), fields, sizeof fields / sizeof fields[0]);
     buf_drop(&url);
     return status_ok;
+}
+
+void auth_server_pc_url(const struct auth_server *s, struct buf *out) {
+    if (s->pc_serving) {
+        serve_url(&s->pc_http, out);
+    }
 }
 
 void auth_server_url(const struct auth_server *s, struct buf *out) {
@@ -750,6 +833,9 @@ static void server_sweep(struct auth_server *s) {
         st = auth_signin_sweep(s->signin, &removed, &err);
         server_sweep_one(s, "sign-in", st, removed, &err);
     }
+    removed = 0;
+    st = auth_pc_sweep(s->pc, &removed, &err);
+    server_sweep_one(s, "PC sign-in code", st, removed, &err);
 }
 
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {

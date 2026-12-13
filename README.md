@@ -218,6 +218,23 @@ verifier, which only that browser has; the record holds only the verifier's chal
 ones are swept with the sessions. The code, the state, the verifier and the provider's tokens are
 never logged or kept.
 
+### PC sign-in (`src/pc_sign_in.c`)
+
+A home PC its owner is signed in to signs that owner's browser in, with no prompt. The browser
+presents the PC's sign-in certificate (over its TPM device key, `pc_cert.c`) to the PC host, whose
+gateway forwards it in `X-Forwarded-Client-Cert`. That header is read only on the config's
+`pc_sign_in` port (`{"port": 8081}`), which only the gateway's PC listener reaches and which
+answers `GET /api/auth/pc/code` and nothing else; the main port answers that path 404, whatever the
+method. The certificate's key must be a live device's (not revoked, not an agent's), and that
+device's user, approved (`user` or `admin`), is who signs in. Asked from auth's own origin alone, the
+code endpoint answers a one-time code good for a minute (`{code, expires_in}`), kept as an
+`auth.pc-code` record keyed by its SHA-256. Auth's sign-in page then POSTs it to
+`/api/auth/pc/redeem` (`{code, callbackURL}`, from auth's own origin), which takes the code, checks
+the device and the person again, starts a session and answers `{redirect: true, url}`. A refusal
+says why (`origin_not_allowed`, `no_certificate`, `unsupported_certificate`, `device_not_registered`,
+`account_not_approved`, `invalid_code`, `device_revoked`). Expired codes are swept with the
+sessions.
+
 ### Its signing key in the cloud: `romaine-auth make-key`
 
 `romaine-auth make-key --vault URL --secret NAME --tenant ID --client ID --token-file PATH` makes the
@@ -238,7 +255,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session` and `auth.sign-in`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in` and `auth.pc-code`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

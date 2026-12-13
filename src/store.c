@@ -31,6 +31,7 @@ static const struct {
     [auth_record_agent_device_request] = {"auth.agent-device-request", &auth_rec_agent_device_request_desc},
     [auth_record_session] = {"auth.session", &auth_rec_session_desc},
     [auth_record_sign_in] = {"auth.sign-in", &auth_rec_sign_in_desc},
+    [auth_record_pc_code] = {"auth.pc-code", &auth_rec_pc_code_desc},
 };
 
 str auth_record_type(enum auth_record r) {
