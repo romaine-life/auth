@@ -9,9 +9,10 @@
 // disable it, and its grants (apps) stay across re-enrolling.
 //
 // The audiences served here are machine (the platform's own token, 15 minutes), source (ix/source's
-// git, 10) and tailscale (Tailscale's federation, 5, when the config names its audience). ssh, azure
-// and home-cluster-break-glass are refused until their pieces come (the SSH certificate signer, and
-// the grants of piece 7), before the assertion is spent.
+// git, 10), tailscale (Tailscale's federation, 5, when the config names its audience) and ssh (an
+// OpenSSH certificate from auth's CA, 10, for a login the machine's grants name; its fields bound to
+// the assertion by request_hash). azure and home-cluster-break-glass are refused until piece 7
+// brings their grants, before the assertion is spent.
 //
 // Refusals are JSON, { error, reason }, with the TypeScript service's reasons and statuses, so the
 // machine's client tells "not registered" from "revoked".
@@ -19,6 +20,7 @@
 
 #include <netclient.h>
 #include <psa/crypto.h>
+#include <authclient.h>
 #include <yyjson.h>
 
 #include "auth/records.h"
@@ -41,7 +43,7 @@ struct device_audience {
 
 static const struct device_audience device_audiences[] = {
     {"machine", 15 * 60, true},
-    {"ssh", 10 * 60, false},
+    {"ssh", 10 * 60, true},
     {"azure", 10 * 60, false},
     {"home-cluster-break-glass", 10 * 60, false},
     {"tailscale", 5 * 60, true},
@@ -59,6 +61,7 @@ struct device_jti {
 struct auth_devices {
     struct auth_store *store;
     const struct auth_signer *signer;
+    const struct auth_sshca *ssh_ca;
     struct auth_trust *users; // the server's own tokens: enroll's bearer
     struct buf token_url;
     struct buf tailscale_audience;
@@ -82,6 +85,7 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
     *d = (struct auth_devices){.store = o->store,
                                .signer = o->signer,
                                .users = o->users,
+                               .ssh_ca = o->ssh_ca,
                                .now = device_system_now,
                                .log = o->log,
                                .log_ctx = o->log_ctx};
@@ -599,9 +603,47 @@ static int64_t device_clock(void *ctx) {
     return d->now(d->now_ctx);
 }
 
+// The hash an assertion for an SSH certificate carries as request_hash: the SHA-256, in hex, of
+// the body's audience, public_key, session, target and user (those it has) as Go marshals a map,
+// written by the machine's client's own code (ix/auth-client), so the two can't come apart.
+STATUS static enum status device_request_hash(struct device_call *c, yyjson_val *body, struct buf *out) {
+    static const char *const keys[] = {"audience", "public_key", "session", "target", "user"};
+    struct authclient_fields fields = {};
+    enum status st = status_ok;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0] && st == status_ok; i++) {
+        yyjson_val *v = yyjson_obj_get(body, keys[i]);
+        if (v != nullptr && !yyjson_is_str(v)) {
+            error_set(&c->err, "%s must be a string", keys[i]);
+            st = device_refuse(c, 400, "invalid_request");
+        } else if (v != nullptr) {
+            authclient_fields_set(&fields, str_from(keys[i]), device_json_str(v));
+        }
+    }
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    uint8_t digest[32];
+    size_t len = 0;
+    if (st == status_ok) {
+        authclient_fields_json(&fields, &json);
+        if (netclient_crypto_start(&c->err) != status_ok ||
+            psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len) !=
+            PSA_SUCCESS) {
+            error_set(&c->err, "the request couldn't be hashed");
+            st = device_internal(c);
+        }
+    }
+    for (size_t i = 0; st == status_ok && i < len; i++) {
+        buf_format(out, "%02x", digest[i]);
+    }
+    buf_drop(&json);
+    authclient_fields_drop(&fields);
+    return st;
+}
+
 // The device the assertion is from, checked: registered, not revoked, its key's signature, iss and
-// sub its id, aud this server's token URL, at most five minutes long, and its jti new.
-STATUS static enum status device_check_assertion(struct device_call *c, yyjson_val *assertion,
+// sub its id, aud this server's token URL, at most five minutes long, its request_hash the request's
+// when request_hash isn't empty, and its jti new.
+STATUS static enum status device_check_assertion(struct device_call *c, yyjson_val *assertion, str request_hash,
                                                  struct auth_rec_device *dev, struct buf *dev_id) {
     str a = device_json_str(assertion);
     size_t dots = 0;
@@ -698,6 +740,11 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
         error_set(&c->err, "assertion rejected: it needs iat, exp and jti");
         st = device_refuse(c, 401, "invalid_assertion");
     }
+    str bound = {};
+    if (st == status_ok && request_hash.len > 0 && !auth_token_claim(&t, STR("request_hash"), &bound)) {
+        error_set(&c->err, "assertion rejected: it needs request_hash");
+        st = device_refuse(c, 401, "invalid_assertion");
+    }
     // The token library allows a minute's skew; a device gets half that.
     if (st == status_ok && device_claim_i64(&t, "exp", &exp) && c->now > exp + DEVICE_SKEW_S) {
         error_set(&c->err, "assertion rejected: it has expired");
@@ -710,6 +757,10 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     if (st == status_ok && (!device_claim_i64(&t, "iat", &iat) || !device_claim_i64(&t, "exp", &exp) || exp <= iat ||
                             iat > c->now + DEVICE_SKEW_S || exp - iat > DEVICE_ASSERTION_MAX_S)) {
         error_set(&c->err, "assertion lifetime exceeds %llds", (long long)DEVICE_ASSERTION_MAX_S);
+        st = device_refuse(c, 401, "invalid_assertion");
+    }
+    if (st == status_ok && request_hash.len > 0 && !str_eq(bound, request_hash)) {
+        error_set(&c->err, "assertion does not authorize this request");
         st = device_refuse(c, 401, "invalid_assertion");
     }
     if (st == status_ok && (jti.len == 0 || !device_claim_jti(c->d, jti, exp, c->now))) {
@@ -846,6 +897,116 @@ STATUS static enum status device_mint(struct device_call *c, const struct device
     return st;
 }
 
+// The one OS login an agent device's certificates are for, and no other device's: the agents'
+// domain account as Win32-OpenSSH names it (auth-service src/agent-device.ts).
+static const str device_agent_login = STR("romaine\\claude");
+
+static bool device_chars_ok(str s, size_t max, const char *first, const char *rest) {
+    if (s.len == 0 || s.len > max || memchr(first, s.ptr[0], strlen(first)) == nullptr) {
+        return false;
+    }
+    for (size_t i = 1; i < s.len; i++) {
+        if (memchr(rest, s.ptr[i], strlen(rest)) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char device_lower[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+static const char device_any[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+// The login the machine m asks a certificate for, as its principal (<subject>@<target>/<user>):
+// a host and an account its grants (apps.ssh) name, the agents' account for an agent's device
+// alone.
+STATUS static enum status device_ssh_principal(struct device_call *c, const struct device_identity *m, str name,
+                                               str target, str user, str apps, struct buf *out) {
+    if (!device_chars_ok(target, 253, device_lower, "abcdefghijklmnopqrstuvwxyz0123456789.-") ||
+        !(str_eq(user, device_agent_login) ||
+          device_chars_ok(user, 64, device_any,
+                          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@-"))) {
+        error_set(&c->err, "invalid SSH target or user");
+        return device_refuse(c, 400, "invalid_request");
+    }
+    bool agent = str_starts_with(name, STR("agent-"));
+    if (agent && !str_eq(user, device_agent_login)) {
+        error_set(&c->err, "an agent device logs in only as romaine\\claude");
+        return device_refuse(c, 403, "access_denied");
+    }
+    if (!agent && str_eq(user, device_agent_login)) {
+        error_set(&c->err, "only an agent device logs in as romaine\\claude");
+        return device_refuse(c, 403, "access_denied");
+    }
+    yyjson_alc alc;
+    auth_yyjson_alc(&alc);
+    yyjson_doc *doc = yyjson_read_opts((char *)apps.ptr, apps.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    yyjson_val *grants = doc != nullptr ? yyjson_obj_get(yyjson_doc_get_root(doc), "ssh") : nullptr;
+    bool granted = false;
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_is_arr(grants) ? grants : nullptr);
+    yyjson_val *g;
+    while (yyjson_is_arr(grants) && (g = yyjson_arr_iter_next(&it)) != nullptr) {
+        granted = granted || (str_eq(device_json_str(yyjson_obj_get(g, "target")), target) &&
+                              str_eq(device_json_str(yyjson_obj_get(g, "user")), user));
+    }
+    yyjson_doc_free(doc);
+    if (!granted) {
+        error_set(&c->err, "this machine has no grant for that SSH account");
+        return device_refuse(c, 403, "access_denied");
+    }
+    buf_format(out, "%.*s@%.*s/%.*s", (int)m->id.len, m->id.ptr, (int)target.len, target.ptr, (int)user.len,
+               user.ptr);
+    return status_ok;
+}
+
+// An SSH certificate for the key the body names, for the login its target and user name.
+STATUS static enum status device_ssh(struct device_call *c, const struct device_audience *target, yyjson_val *body,
+                                     const struct device_identity *m, str name, str dev_id, str apps) {
+    struct buf principal;
+    buf_init(&principal, alloc_heap());
+    enum status st = device_ssh_principal(c, m, name, device_json_str(yyjson_obj_get(body, "target")),
+                                          device_json_str(yyjson_obj_get(body, "user")), apps, &principal);
+    uint8_t key[32];
+    str rest = {};
+    if (st == status_ok &&
+        auth_parse_authorized_key(device_json_str(yyjson_obj_get(body, "public_key")), key, &rest) !=
+            auth_key_ed25519) {
+        error_set(&c->err, "an ed25519 SSH public key is required");
+        st = device_refuse(c, 400, "invalid_request");
+    }
+    if (st == status_ok && c->d->ssh_ca == nullptr) {
+        error_set(&c->err, "SSH CA private key not configured");
+        st = device_internal(c);
+    }
+    struct buf key_id;
+    buf_init(&key_id, alloc_heap());
+    buf_format(&key_id, "%.*s/%.*s", (int)m->id.len, m->id.ptr, (int)dev_id.len, dev_id.ptr);
+    struct buf cert;
+    buf_init(&cert, alloc_heap());
+    int64_t valid_before = c->now + target->ttl_s;
+    if (st == status_ok) {
+        const struct auth_sshca_request r = {.user_key = key,
+                                             .key_id = buf_str(&key_id),
+                                             .principal = buf_str(&principal),
+                                             .valid_after = c->now - DEVICE_SKEW_S,
+                                             .valid_before = valid_before};
+        st = auth_sshca_sign(c->d->ssh_ca, &r, &cert, &c->err) == status_ok ? status_ok : device_internal(c);
+    }
+    if (st == status_ok) {
+        device_log(c, logline_level_info, "device ssh certificate issued", "principal", buf_str(&principal));
+        struct auth_json j;
+        auth_json_begin(&j, &c->out->body);
+        auth_json_str(&j, "certificate", buf_str(&cert));
+        auth_json_i64(&j, "expires_at", valid_before);
+        auth_json_str(&j, "subject", buf_str(&m->id));
+        auth_json_str(&j, "principal", buf_str(&principal));
+        auth_json_end(&j);
+    }
+    buf_drop(&cert);
+    buf_drop(&key_id);
+    buf_drop(&principal);
+    return st;
+}
+
 STATUS static enum status device_token(struct device_call *c) {
     yyjson_doc *doc = nullptr;
     enum status st = device_body(c, &doc);
@@ -881,11 +1042,17 @@ STATUS static enum status device_token(struct device_call *c) {
             st = device_refuse(c, 400, "audience_not_allowed");
         }
     }
+    // An SSH certificate's fields are bound to the assertion (and break-glass's session, in piece 7).
+    struct buf request_hash;
+    buf_init(&request_hash, alloc_heap());
+    if (st == status_ok && str_eq(str_from(target->name), STR("ssh"))) {
+        st = device_request_hash(c, body, &request_hash);
+    }
     struct auth_rec_device dev = {};
     struct buf dev_id;
     buf_init(&dev_id, alloc_heap());
     if (st == status_ok) {
-        st = device_check_assertion(c, yyjson_obj_get(body, "assertion"), &dev, &dev_id);
+        st = device_check_assertion(c, yyjson_obj_get(body, "assertion"), buf_str(&request_hash), &dev, &dev_id);
     }
     if (st == status_ok && str_starts_with(dev.name, STR("agent-"))) {
         bool allowed = false;
@@ -915,7 +1082,9 @@ STATUS static enum status device_token(struct device_call *c) {
         st = device_touch(c, buf_str(&dev_id));
     }
     if (st == status_ok) {
-        st = device_mint(c, target, &m, dev.user, dev.name, buf_str(&apps));
+        st = str_eq(str_from(target->name), STR("ssh"))
+                 ? device_ssh(c, target, body, &m, dev.name, buf_str(&dev_id), buf_str(&apps))
+                 : device_mint(c, target, &m, dev.user, dev.name, buf_str(&apps));
     }
     buf_drop(&apps);
     if (m.id.a != nullptr) {
@@ -923,6 +1092,7 @@ STATUS static enum status device_token(struct device_call *c) {
     }
     lang_clear(alloc_heap(), &auth_rec_user_desc, &owner);
     buf_drop(&dev_id);
+    buf_drop(&request_hash);
     lang_clear(alloc_heap(), &auth_rec_device_desc, &dev);
     yyjson_doc_free(doc);
     return st;

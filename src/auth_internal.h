@@ -484,7 +484,8 @@ DECL_RECORD(auth_public_jwk, AUTH_PUBLIC_JWK);
     X(list(record(auth_public_jwk)), previous_keys, "previous_keys")                                                   \
     X(string, store, "store")                                                                                          \
     X(string, log, "log")                                                                                              \
-    X(string, tailscale_audience, "tailscale_audience")
+    X(string, tailscale_audience, "tailscale_audience")                                                                \
+    X(string, ssh_ca_key, "ssh_ca_key")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 
 // json read into out (owning nothing yet), and checked. On failure out owns nothing.
@@ -588,6 +589,28 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
 // A home machine's credential: enrolled once by a signed-in person, then trading assertions signed
 // by its own key for tokens. Each call is answered with { error, reason } when it's refused.
 
+// --- The SSH certificate authority (sshca.c) ----------------------------------------------------
+
+struct auth_sshca;
+// The CA's key from pem: an ed25519 private key in PKCS#8, as Key Vault holds it.
+STATUS enum status auth_sshca_read(str pem, struct auth_sshca **out, struct error *err);
+// Wipes the key and gives back the memory.
+void auth_sshca_free(struct auth_sshca *ca);
+// What a host trusts, appended: "ssh-ed25519 <base64> auth.romaine.life-ssh-ca".
+void auth_sshca_public_line(const struct auth_sshca *ca, struct buf *out);
+
+struct auth_sshca_request {
+    const uint8_t *user_key; // the 32 bytes of the ed25519 key the certificate is for
+    str key_id;
+    str principal;
+    int64_t valid_after; // seconds since the epoch
+    int64_t valid_before;
+};
+// A user certificate for r, with permit-pty and no critical options, appended to out as a
+// -cert.pub line holds it: "ssh-ed25519-cert-v01@openssh.com <base64>".
+STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct auth_sshca_request *r, struct buf *out,
+                                   struct error *err);
+
 typedef void auth_devices_log_fn(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                                  size_t count);
 
@@ -595,6 +618,7 @@ struct auth_devices_options {
     struct auth_store *store;
     const struct auth_signer *signer; // its issuer is the token URL's origin, and the machine token's aud
     struct auth_trust *users;         // the server's own tokens, for enroll's bearer
+    const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
     auth_devices_log_fn *log;
     void *log_ctx;
