@@ -358,7 +358,10 @@ STATUS enum status auth_remove_host_trust(str root, str user, auth_apply_fn *app
 
 // --- Tailnet -----------------------------------------------------------------------------------
 
-STATUS enum status auth_join_tailnet(bool force, struct buf *message, struct error *err);
+STATUS enum status auth_join_tailnet(str tag, bool force, struct buf *message, struct error *err);
+// Whether a node advertising have may join as tag, the world's one: one with none takes it, one
+// advertising just it keeps it, and any other is refused with both named, never changed (ORD-1179).
+STATUS enum status auth_tailnet_tags(str tag, const str *have, size_t count, struct error *err);
 
 // tailscaled's LocalAPI (tailscaled.c), on the daemon's socket, where the tailscale CLI finds it:
 // a Unix socket, or on Windows its named pipe (netclient reaches it through platform's
@@ -371,11 +374,11 @@ STATUS enum status auth_join_tailnet(bool force, struct buf *message, struct err
 // "tailscale debug prefs: ...", as the CLI's runs were worded.
 STATUS enum status auth_tailscaled_state(str socket, struct netclient_cancel *cancel, struct auth_ts_answer *state,
                                          struct buf *prefs, struct error *err);
-// `tailscale up` with key and the node's own prefs (the JSON auth_tailscaled_state gave): Start,
-// then the IPN bus read until the node is Running, within 60 seconds. force re-authenticates.
-// err is "tailscale up: ...".
-STATUS enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, bool force,
-                                      bool have_node_key, struct error *err);
+// `tailscale up` with key and the node's own prefs (the JSON auth_tailscaled_state gave), restated
+// to advertise tag alone: Start, then the IPN bus read until the node is Running, within 60
+// seconds. force re-authenticates. err is "tailscale up: ...".
+STATUS enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, str tag,
+                                      bool force, bool have_node_key, struct error *err);
 
 // --- The PC sign-in certificate (pc_cert.rs) ---------------------------------------------------
 

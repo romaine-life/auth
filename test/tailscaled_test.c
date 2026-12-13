@@ -16,8 +16,13 @@
     "\"Config\":{\"NodeID\":\"n1\"},\"NoStatefulFiltering\":\"true\"}"
 // PREFS as up sends them: its Persist left to the daemon, wanting to run, not logged out.
 #define UP_PREFS                                                                                                       \
-    "{\"ControlURL\":\"https://controlplane.tailscale.com\",\"RouteAll\":true,\"AdvertiseTags\":[\"tag:pc\"],"      \
-    "\"Hostname\":\"nelsonpc\",\"ForceDaemon\":false,\"NoStatefulFiltering\":\"true\",\"WantRunning\":true,"         \
+    "{\"ControlURL\":\"https://controlplane.tailscale.com\",\"RouteAll\":true,\"Hostname\":\"nelsonpc\","             \
+    "\"ForceDaemon\":false,\"NoStatefulFiltering\":\"true\",\"AdvertiseTags\":[\"tag:pc\"],\"WantRunning\":true,"    \
+    "\"LoggedOut\":false}"
+// A fresh install's prefs: no tags advertised (ORD-1179).
+#define FRESH_PREFS "{\"ControlURL\":\"https://controlplane.tailscale.com\",\"WantRunning\":false,\"LoggedOut\":true}"
+#define FRESH_UP_PREFS                                                                                                 \
+    "{\"ControlURL\":\"https://controlplane.tailscale.com\",\"AdvertiseTags\":[\"tag:pc\"],\"WantRunning\":true,"    \
     "\"LoggedOut\":false}"
 
 // Starts f where tailscaled's LocalAPI is dialled, its path appended to path: on Windows a named pipe
@@ -111,7 +116,8 @@ TEST(up_starts_with_the_key_and_waits_for_running) {
     fake_json(&f, 204, "");
     fake_start(&f, &path);
     struct error err;
-    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("tskey-auth-k1"), false, false, &err) ==
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("tskey-auth-k1"), STR("tag:pc"), false, false,
+                             &err) ==
           status_ok);
     fake_stop(&f, buf_str(&path));
     CHECK(f.asked_count == 4);
@@ -127,6 +133,48 @@ TEST(up_starts_with_the_key_and_waits_for_running) {
 }
 
 // --force re-authenticates a running node: the bus's first Running is the state it was already in.
+// A fresh install advertises no tags: up restates it with the world's (ORD-1179).
+TEST(a_fresh_node_is_restated_with_the_worlds_tag) {
+    struct netclient_cancel *cancel = netclient_cancel_new();
+    struct serve_fake f;
+    serve_fake_init(&f);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    fake_json(&f, 200, "{\"Version\":\"1.80.0\"}\n{\"State\":6}\n");
+    fake_json(&f, 200, "{}");
+    fake_json(&f, 204, "");
+    fake_start(&f, &path);
+    struct error err;
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(FRESH_PREFS), STR("k"), STR("tag:pc"), false, true, &err) ==
+          status_ok);
+    fake_stop(&f, buf_str(&path));
+    CHECK(f.asked_count == 3);
+    expect_asked(&f, 1, "POST", "/localapi/v0/check-prefs");
+    EXPECT_STR_EQ(buf_str(&f.asked[1].body), STR(FRESH_UP_PREFS));
+    expect_asked(&f, 2, "POST", "/localapi/v0/start");
+    EXPECT_STR_EQ(buf_str(&f.asked[2].body), STR("{\"AuthKey\":\"k\",\"UpdatePrefs\":" FRESH_UP_PREFS "}"));
+    serve_fake_drop(&f);
+    buf_drop(&path);
+    netclient_cancel_unref(cancel);
+}
+
+// The world's tag: a node with none takes it, one with just it keeps it, and any other is refused
+// with both named; with no tag in the settings, join refuses.
+TEST(a_node_joins_with_the_worlds_tag_alone) {
+    struct error err;
+    EXPECT(auth_tailnet_tags(STR("tag:pc"), nullptr, 0, &err) == status_ok);
+    const str pc[] = {STR("tag:pc")};
+    EXPECT(auth_tailnet_tags(STR("tag:pc"), pc, 1, &err) == status_ok);
+    const str other[] = {STR("tag:server")};
+    CHECK(auth_tailnet_tags(STR("tag:pc"), other, 1, &err) == status_failed);
+    EXPECT(strstr(err.text, "tag:server") != nullptr && strstr(err.text, "tag:pc") != nullptr);
+    const str both[] = {STR("tag:pc"), STR("tag:server")};
+    CHECK(auth_tailnet_tags(STR("tag:pc"), both, 2, &err) == status_failed);
+    EXPECT(strstr(err.text, "tag:pc,tag:server") != nullptr);
+    CHECK(auth_tailnet_tags(STR(""), nullptr, 0, &err) == status_failed);
+    EXPECT(strstr(err.text, "no tailnet tag") != nullptr);
+}
+
 TEST(a_forced_up_waits_past_the_running_it_started_in) {
     struct netclient_cancel *cancel = netclient_cancel_new();
     struct serve_fake f;
@@ -139,7 +187,8 @@ TEST(a_forced_up_waits_past_the_running_it_started_in) {
     fake_json(&f, 204, "");
     fake_start(&f, &path);
     struct error err;
-    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), true, true, &err) == status_ok);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), STR("tag:pc"), true, true, &err) ==
+          status_ok);
     fake_stop(&f, buf_str(&path));
     EXPECT_EQ(f.asked_count, 4);
     serve_fake_drop(&f);
@@ -166,11 +215,14 @@ TEST(up_fails_in_the_clis_words) {
     fake_start(&f, &path);
     struct error err;
     // A node with a key: no login, and the bus's error ends it.
-    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), STR("tag:pc"), false, true, &err) ==
+          status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: backend error: invalid key: unable to validate API key"));
-    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), STR("tag:pc"), false, true, &err) ==
+          status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: Access denied: start access denied"));
-    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), false, true, &err) == status_failed);
+    CHECK(auth_tailscaled_up(buf_str(&path), cancel, STR(PREFS), STR("k"), STR("tag:pc"), false, true, &err) ==
+          status_failed);
     EXPECT_STR_EQ(str_from(err.text), STR("tailscale up: --advertise-exit-node is not supported"));
     fake_stop(&f, buf_str(&path));
     EXPECT_EQ(f.asked_count, 8);

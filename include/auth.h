@@ -12,9 +12,18 @@
 #include <decl.h>
 #include <stdint.h>
 
+// What the world says of romaine-auth: its settings live in the world's code, as every setting
+// of the world's does, never in a file or in what a machine was left with by hand (ORD-1179).
+struct auth_settings {
+    // The one tag a machine joins the tailnet with ("tag:pc" for the home PCs): `tailnet join`'s
+    // key carries it and the node's prefs advertise it. Without one, join refuses.
+    str tailnet_tag;
+};
+
 // The romaine-auth role: args are its arguments, after the role's name. It answers 0, or 1 once it
-// has printed why it failed ("romaine-auth: <why>" on stderr).
+// has printed why it failed ("romaine-auth: <why>" on stderr). auth_run has no settings.
 int auth_run(const str *args, size_t count);
+int auth_run_with(const struct auth_settings *settings, const str *args, size_t count);
 
 // ---- Calls for an app in the one process (ORD-442's Q1): what approve, deny and give do, as
 // records, printing nothing. An app reads these, never romaine-auth's text (ORD-684).
