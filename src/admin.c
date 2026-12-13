@@ -75,7 +75,8 @@ uint16_t auth_admin_gate(struct auth_store *store, struct auth_sessions *session
         struct auth_rec_user u = {};
         uint64_t version = 0;
         bool there = false;
-        if (gate == 0 && auth_store_get(store, auth_record_user, buf_str(user), &u, &version, &there, err) != status_ok) {
+        if (gate == 0 &&
+            auth_store_get(store, auth_record_user, buf_str(user), &u, &version, &there, err) != status_ok) {
             gate = 500;
         } else if (gate == 0) {
             buf_put(email, u.email);
