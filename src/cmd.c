@@ -13,7 +13,7 @@
     "[--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID "    \
     "--minutes N, approve|deny --kind break-glass|azure-access|agent-device ID, agent-device "                        \
     "key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], git-credential "      \
-    "get|store|erase|register, or version"
+    "get|store|erase|register, serve --config FILE, or version"
 
 void auth_op_path(str arg, struct buf *out) {
     bool drive = arg.len >= 3 &&
@@ -441,6 +441,9 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     }
     if (str_eq(name, STR("git-credential"))) {
         return auth_cmd_git_credential(&args[1], count - 1, err);
+    }
+    if (str_eq(name, STR("serve"))) {
+        return auth_cmd_serve(&args[1], count - 1, err);
     }
     error_set(err, "unknown command");
     return status_failed;

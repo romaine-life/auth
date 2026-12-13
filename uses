@@ -11,7 +11,7 @@ ix/decl
 # The sign-in page opened in the person's browser through the world.
 ix/language
 # platform's headers name logline's levels in their log calls, so romaine-auth reads logline's
-# header through them.
+# header through them; the server's request lines (server.c).
 ix/logline
 # Every call to auth, Tailscale and OpenBao, built for slow, lossy links, and PSA's SHA-256.
 ix/netclient

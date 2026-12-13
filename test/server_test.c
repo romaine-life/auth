@@ -1,0 +1,219 @@
+// auth's server (src/server.c, ORD-1174): its config read and checked, the signer's key made once
+// and read back after, what it answers each path, and a request over HTTP that it counts and logs.
+#include <ammon_test.h>
+
+#include "../src/auth_internal.h"
+
+#include <netclient.h>
+#include <platform.h>
+
+// A file of its own in the folder the tests run in.
+static void test_file(const char *leaf, struct buf *path) {
+    struct buf here;
+    buf_init(&here, alloc_heap());
+    struct error err;
+    CHECK_EQ(platform_current_dir(&here, &err), status_ok);
+    struct buf name;
+    buf_init(&name, alloc_heap());
+    buf_format(&name, "%s-%u", leaf, (unsigned)platform_process_id());
+    buf_init(path, alloc_heap());
+    platform_path_join(path, buf_str(&here), buf_str(&name));
+    buf_drop(&name);
+    buf_drop(&here);
+}
+
+// json read as a config: status_ok, or the refusal's text in why.
+STATUS static enum status read_config(const char *json, struct buf *why) {
+    struct auth_server_config c;
+    struct error err;
+    buf_clear(why);
+    if (auth_server_config_read(str_from(json), &c, &err) != status_ok) {
+        buf_put(why, str_from(err.text));
+        return status_failed;
+    }
+    auth_server_config_drop(&c);
+    return status_ok;
+}
+
+TEST(the_config_is_read_and_checked) {
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\"}", &why), status_ok);
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"bind\":\"0.0.0.0\",\"port\":8081,"
+                         "\"signer_key\":\"k.pem\",\"log\":\"\"}",
+                         &why),
+             status_ok);
+
+    CHECK_EQ(read_config("{\"signer_key\":\"k.pem\"}", &why), status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's issuer isn't an http(s) URL"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"port\":70000,\"signer_key\":\"k.pem\"}", &why),
+             status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's port isn't 0 to 65535"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\"}", &why), status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's signer_key names no file"));
+    // A misspelled key is refused rather than left at its default.
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"prot\":1}", &why),
+             status_failed);
+    buf_drop(&why);
+}
+
+// A server over key and log, or nullptr with the reason on stderr. (CHECK returns from the function
+// it is in, so the callers check what this gives.)
+static struct auth_server *new_server(str key, str log) {
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    struct buf k;
+    buf_init(&k, alloc_heap());
+    auth_json_string(&k, key);
+    struct buf l;
+    buf_init(&l, alloc_heap());
+    auth_json_string(&l, log);
+    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"log\":%.*s}", (int)k.len, k.ptr,
+               (int)l.len, l.ptr);
+    struct auth_server_config c;
+    struct error err;
+    struct auth_server *s = nullptr;
+    if (auth_server_config_read(buf_str(&json), &c, &err) != status_ok || auth_server_new(&c, &s, &err) != status_ok) {
+        (void)fprintf(stderr, "no server: %s\n", err.text);
+    }
+    buf_drop(&l);
+    buf_drop(&k);
+    buf_drop(&json);
+    return s;
+}
+
+static void answer(struct auth_server *s, const char *method, const char *path, struct auth_server_answer *a) {
+    auth_server_answer(s, str_from(method), str_from(path), a);
+}
+
+TEST(the_server_makes_its_key_once_and_answers_its_paths) {
+    struct buf key;
+    test_file("auth-server-key.pem", &key);
+    struct buf log;
+    test_file("auth-server.log", &log);
+    struct error err;
+    (void)platform_file_remove(buf_str(&key), &err);
+    (void)platform_file_remove(buf_str(&log), &err);
+
+    struct auth_server *s = new_server(buf_str(&key), buf_str(&log));
+    CHECK(s != nullptr);
+    CHECK(platform_file_exists(buf_str(&key)));
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+
+    answer(s, "GET", "/health", &a);
+    CHECK_EQ(a.status, (uint16_t)200);
+    CHECK_STR_EQ(buf_str(&a.body), STR("ok"));
+    answer(s, "GET", "/ready", &a);
+    CHECK_EQ(a.status, (uint16_t)200);
+
+    answer(s, "GET", "/.well-known/openid-configuration", &a);
+    CHECK_EQ(a.status, (uint16_t)200);
+    CHECK_STR_EQ(a.content_type, STR("application/json"));
+    CHECK(str_find(buf_str(&a.body), STR("\"issuer\":\"https://auth.example\"")) < a.body.len);
+
+    // The keys at both of the TypeScript service's paths, so a client of either keeps working.
+    answer(s, "GET", "/.well-known/jwks.json", &a);
+    CHECK_EQ(a.status, (uint16_t)200);
+    struct buf jwks;
+    buf_init(&jwks, alloc_heap());
+    buf_put(&jwks, buf_str(&a.body));
+    answer(s, "GET", "/api/auth/jwks", &a);
+    CHECK_STR_EQ(buf_str(&a.body), buf_str(&jwks));
+
+    answer(s, "GET", "/metrics", &a);
+    CHECK(str_find(buf_str(&a.body), STR("# TYPE auth_http_responses_total counter\n")) < a.body.len);
+    CHECK(str_find(buf_str(&a.body), STR("auth_http_responses_total{code=\"2xx\"} 0\n")) < a.body.len);
+
+    answer(s, "GET", "/nowhere", &a);
+    CHECK_EQ(a.status, (uint16_t)404);
+    answer(s, "POST", "/health", &a);
+    CHECK_EQ(a.status, (uint16_t)405);
+    answer(s, "HEAD", "/health", &a);
+    CHECK_EQ(a.status, (uint16_t)200);
+
+    // Started again over the same file, it reads the key it made: the same keys published.
+    auth_server_free(s);
+    s = new_server(buf_str(&key), buf_str(&log));
+    CHECK(s != nullptr);
+    answer(s, "GET", "/.well-known/jwks.json", &a);
+    CHECK_STR_EQ(buf_str(&a.body), buf_str(&jwks));
+    auth_server_free(s);
+
+    // A key file that isn't a key stops it, naming the file.
+    CHECK_EQ(platform_file_write(buf_str(&key), STR("not a key"), &err), status_ok);
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    struct buf k;
+    buf_init(&k, alloc_heap());
+    auth_json_string(&k, buf_str(&key));
+    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s}", (int)k.len, k.ptr);
+    struct auth_server_config c;
+    CHECK_EQ(auth_server_config_read(buf_str(&json), &c, &err), status_ok);
+    struct auth_server *bad = nullptr;
+    CHECK_EQ(auth_server_new(&c, &bad, &err), status_failed);
+    CHECK(bad == nullptr);
+    CHECK(str_starts_with(str_from(err.text), STR("the signer's key ")));
+    auth_server_config_drop(&c);
+
+    (void)platform_file_remove(buf_str(&key), &err);
+    (void)platform_file_remove(buf_str(&log), &err);
+    buf_drop(&k);
+    buf_drop(&json);
+    buf_drop(&jwks);
+    buf_drop(&a.body);
+    buf_drop(&log);
+    buf_drop(&key);
+}
+
+TEST(a_request_over_http_is_answered_counted_and_logged) {
+    struct buf key;
+    test_file("auth-server-http.pem", &key);
+    struct buf log;
+    test_file("auth-server-http.log", &log);
+    struct error err;
+    (void)platform_file_remove(buf_str(&log), &err);
+
+    struct auth_server *s = new_server(buf_str(&key), buf_str(&log));
+    CHECK(s != nullptr);
+    CHECK_EQ(auth_server_start(s, &err), status_ok);
+    struct buf url;
+    buf_init(&url, alloc_heap());
+    auth_server_url(s, &url);
+    buf_put(&url, STR("/health?code=secret"));
+
+    struct netclient_client *client = netclient_client_new(&(struct netclient_options){});
+    struct netclient_response *r = nullptr;
+    struct netclient_error e;
+    CHECK_EQ(netclient_get(client, buf_str(&url), &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)200);
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    CHECK_EQ(netclient_response_read_all(r, &body, &e), status_ok);
+    CHECK_STR_EQ(buf_str(&body), STR("ok"));
+    netclient_response_free(r);
+
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    answer(s, "GET", "/metrics", &a);
+    CHECK(str_find(buf_str(&a.body), STR("auth_http_responses_total{code=\"2xx\"} 1\n")) < a.body.len);
+
+    // One line for the start and one for the request: its path, without the query.
+    struct buf lines;
+    buf_init(&lines, alloc_heap());
+    CHECK_EQ(platform_file_read(buf_str(&log), &lines, &err), status_ok);
+    CHECK(str_find(buf_str(&lines), STR(" serving issuer=https://auth.example ")) < lines.len);
+    CHECK(str_find(buf_str(&lines), STR(" request method=GET path=/health status=200 ms=")) < lines.len);
+    CHECK(str_find(buf_str(&lines), STR("secret")) == lines.len);
+
+    netclient_client_free(client);
+    auth_server_free(s);
+    (void)platform_file_remove(buf_str(&key), &err);
+    (void)platform_file_remove(buf_str(&log), &err);
+    buf_drop(&lines);
+    buf_drop(&a.body);
+    buf_drop(&body);
+    buf_drop(&url);
+    buf_drop(&log);
+    buf_drop(&key);
+}

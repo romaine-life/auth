@@ -1,0 +1,264 @@
+// auth's server (ORD-1174, piece 2 of the plan): `romaine-auth serve --config FILE`. One program
+// at both of auth's places: at home in the world, and in the cloud as the same component built
+// alone. This first part answers what needs no records: the probes, the metrics, and the issuer's
+// discovery document and keys (the token library's signer). Each answered request is one logline
+// `request` line: on standard output (a pod's log) or in the file the config names.
+#include <stdatomic.h>
+#include <string.h>
+
+#include <logline.h>
+#include <serve.h>
+
+#include "auth_internal.h"
+
+DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
+
+// A signer's key made when the config's file isn't there yet, so the issuer's key stays the same
+// across restarts.
+enum : size_t { SERVER_KEY_BITS = 2048 };
+
+// The answers counted for /metrics, by status class (1xx..5xx).
+enum : size_t { SERVER_CLASSES = 5 };
+
+struct auth_server {
+    struct auth_server_config config;
+    struct auth_signer *signer;
+    struct serve_server http;
+    bool serving;
+    struct logline_logger log; // the config's log file, when it names one
+    atomic_uint_fast64_t answered[SERVER_CLASSES];
+};
+
+STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err) {
+    *out = (struct auth_server_config){};
+    if (auth_json_read(&auth_server_config_decl, json, out, err) != status_ok) {
+        return status_failed;
+    }
+    str issuer = buf_str(&out->issuer);
+    const char *why = nullptr;
+    if (!str_starts_with(issuer, STR("https://")) && !str_starts_with(issuer, STR("http://"))) {
+        why = "issuer isn't an http(s) URL";
+    } else if (out->port < 0 || out->port > 65535) {
+        why = "port isn't 0 to 65535";
+    } else if (out->signer_key.len == 0) {
+        why = "signer_key names no file";
+    }
+    if (why != nullptr) {
+        error_set(err, "the config's %s", why);
+        decl_drop(&auth_server_config_decl, out);
+        return status_failed;
+    }
+    return status_ok;
+}
+
+void auth_server_config_drop(struct auth_server_config *c) {
+    decl_drop(&auth_server_config_decl, c);
+}
+
+// The signer over the key at path, made there first when the file isn't there.
+STATUS static enum status server_signer(str issuer, str path, struct auth_signer **out, struct error *err) {
+    struct buf pem;
+    buf_init(&pem, alloc_heap());
+    *out = nullptr;
+    enum status st = status_ok;
+    if (platform_file_read(path, &pem, err) == status_ok) {
+        st = auth_signer_load(issuer, buf_str(&pem), out, err);
+    } else if (!platform_file_exists(path)) {
+        st = auth_signer_generate(issuer, SERVER_KEY_BITS, out, err);
+        buf_clear(&pem);
+        if (st == status_ok) {
+            st = auth_signer_pem(*out, &pem, err);
+        }
+        if (st == status_ok) {
+            st = platform_file_write(path, buf_str(&pem), err);
+        }
+        if (st != status_ok) {
+            auth_signer_free(*out);
+            *out = nullptr;
+        }
+    } else {
+        st = status_failed;
+    }
+    if (st != status_ok) {
+        struct buf why;
+        buf_init(&why, alloc_heap());
+        buf_put(&why, str_from(err->text));
+        error_set(err, "the signer's key %.*s: %.*s", (int)path.len, path.ptr, (int)why.len, why.ptr);
+        buf_drop(&why);
+    }
+    // The key's text doesn't outlive its use here.
+    if (pem.cap > 0) {
+        memset(pem.ptr, 0, pem.cap);
+    }
+    buf_drop(&pem);
+    return st;
+}
+
+STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
+    *out = nullptr;
+    struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
+    *s = (struct auth_server){.config = *config};
+    *config = (struct auth_server_config){};
+    logline_logger_open(&s->log, buf_str(&s->config.log));
+    if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), &s->signer, err) != status_ok) {
+        auth_server_free(s);
+        return status_failed;
+    }
+    *out = s;
+    return status_ok;
+}
+
+void auth_server_free(struct auth_server *s) {
+    if (s == nullptr) {
+        return;
+    }
+    if (s->serving) {
+        serve_stop(&s->http);
+    }
+    logline_close(&s->log);
+    auth_signer_free(s->signer);
+    decl_drop(&auth_server_config_decl, &s->config);
+    ALLOC_DROP(alloc_heap(), s, 1);
+}
+
+// One logline line: to the config's file, or standard output.
+static void server_log(struct auth_server *s, enum logline_level level, str msg, const struct logline_field *fields,
+                       size_t count) {
+    if (logline_path(&s->log).len > 0) {
+        logline_log(&s->log, level, msg, fields, count);
+        return;
+    }
+    struct buf line;
+    buf_init(&line, alloc_heap());
+    logline_format(&line, logline_now(), platform_process_id(), level, msg, fields, count);
+    auth_println(buf_str(&line));
+    buf_drop(&line);
+}
+
+static void server_metrics(struct auth_server *s, struct buf *out) {
+    buf_put(out, STR("# HELP auth_http_responses_total Requests answered, by status class.\n"
+                     "# TYPE auth_http_responses_total counter\n"));
+    for (size_t i = 0; i < SERVER_CLASSES; i++) {
+        buf_format(out, "auth_http_responses_total{code=\"%zuxx\"} %llu\n", i + 1,
+                   (unsigned long long)atomic_load(&s->answered[i]));
+    }
+}
+
+void auth_server_answer(struct auth_server *s, str method, str path, struct auth_server_answer *out) {
+    out->status = 200;
+    out->content_type = STR("application/json");
+    buf_clear(&out->body);
+    static const str text = STR("text/plain; charset=utf-8");
+    bool get = str_eq(method, STR("GET")) || str_eq(method, STR("HEAD"));
+    bool known = true;
+    if (str_eq(path, STR("/health")) || str_eq(path, STR("/ready"))) {
+        out->content_type = text;
+        buf_put(&out->body, STR("ok"));
+    } else if (str_eq(path, STR("/metrics"))) {
+        out->content_type = STR("text/plain; version=0.0.4; charset=utf-8");
+        server_metrics(s, &out->body);
+    } else if (str_eq(path, STR("/.well-known/openid-configuration"))) {
+        auth_signer_discovery(s->signer, &out->body);
+    } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
+        auth_signer_jwks(s->signer, &out->body);
+    } else {
+        known = false;
+    }
+    if (!known || !get) {
+        out->status = known ? 405 : 404;
+        out->content_type = text;
+        buf_clear(&out->body);
+        buf_put(&out->body, known ? STR("method not allowed") : STR("not found"));
+    }
+}
+
+static void server_handle(void *ctx, struct serve_request *req) {
+    struct auth_server *s = ctx;
+    int64_t started = platform_unix_ms();
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    auth_server_answer(s, req->method, req->path, &a);
+    // Counted and logged before it is sent, so whoever has the answer finds both already there;
+    // ms is the time the answer took to make.
+    size_t class = a.status / 100;
+    if (class >= 1 && class <= SERVER_CLASSES) {
+        atomic_fetch_add(&s->answered[class - 1], 1);
+    }
+    struct buf status;
+    buf_init(&status, alloc_heap());
+    buf_format(&status, "%u", (unsigned)a.status);
+    struct buf ms;
+    buf_init(&ms, alloc_heap());
+    buf_format(&ms, "%lld", (long long)(platform_unix_ms() - started));
+    // The path alone: a query can carry a code or a token.
+    const struct logline_field fields[] = {
+        {STR("method"), req->method}, {STR("path"), req->path}, {STR("status"), buf_str(&status)},
+        {STR("ms"), buf_str(&ms)}};
+    server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0]);
+    buf_drop(&ms);
+    buf_drop(&status);
+    static const struct serve_field allow = {STR("Allow"), STR("GET, HEAD")};
+    bool head = str_eq(req->method, STR("HEAD"));
+    serve_reply(req, a.status, a.content_type, head ? STR("") : buf_str(&a.body), a.status == 405 ? &allow : nullptr,
+                a.status == 405 ? 1 : 0);
+    buf_drop(&a.body);
+}
+
+STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
+    struct serve_options o = {
+        .port = (uint16_t)s->config.port,
+        .port_last = (uint16_t)s->config.port,
+        .bind = buf_str(&s->config.bind),
+        .head_ms = 30'000,
+        .write_ms = 30'000,
+        .max_body = 1 << 20,
+        .thread = "auth-serve",
+    };
+    if (serve_start(&s->http, &o, server_handle, s, err) != status_ok) {
+        return status_failed;
+    }
+    s->serving = true;
+    struct buf url;
+    buf_init(&url, alloc_heap());
+    serve_url(&s->http, &url);
+    const struct logline_field fields[] = {{STR("issuer"), auth_signer_issuer(s->signer)},
+                                           {STR("url"), buf_str(&url)},
+                                           {STR("kid"), auth_signer_kid(s->signer)}};
+    server_log(s, logline_level_info, STR("serving"), fields, sizeof fields / sizeof fields[0]);
+    buf_drop(&url);
+    return status_ok;
+}
+
+void auth_server_url(const struct auth_server *s, struct buf *out) {
+    serve_url(&s->http, out);
+}
+
+STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
+    if (count != 2 || !str_eq(args[0], STR("--config"))) {
+        error_set(err, "serve --config FILE");
+        return status_failed;
+    }
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    struct auth_server_config config;
+    enum status st = platform_file_read(args[1], &json, err);
+    if (st == status_ok) {
+        st = auth_server_config_read(buf_str(&json), &config, err);
+    }
+    buf_drop(&json);
+    if (st != status_ok) {
+        return status_failed;
+    }
+    struct auth_server *s = nullptr;
+    st = auth_server_new(&config, &s, err);
+    if (st == status_ok) {
+        st = auth_server_start(s, err);
+    }
+    if (st == status_ok) {
+        // Until SIGINT or SIGTERM (a pod's stop), then the open requests are finished.
+        (void)netclient_cancel_wait(auth_cancel());
+        server_log(s, logline_level_info, STR("stopping"), nullptr, 0);
+    }
+    auth_server_free(s);
+    return st;
+}

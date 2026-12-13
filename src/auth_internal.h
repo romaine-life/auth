@@ -457,6 +457,50 @@ enum auth_output : uint8_t {
 STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                                      enum auth_output where, struct buf *captured, struct error *err);
 
+// --- The server (server.c, ORD-1174) -----------------------------------------------------------
+
+// `serve --config FILE`'s config, JSON: the issuer's URL (its tokens' iss, and where its discovery
+// document says its keys are), the address and port to listen at ("" for loopback, "0.0.0.0" behind
+// a gateway; port 0 for one the OS picks), the signer's PEM key file (made when it isn't there
+// yet), and a log file ("" for standard output, a pod's log).
+#define AUTH_SERVER_CONFIG(X)                                                                                          \
+    X(string, issuer, "issuer")                                                                                        \
+    X(string, bind, "bind")                                                                                            \
+    X(i64, port, "port")                                                                                               \
+    X(string, signer_key, "signer_key")                                                                                \
+    X(string, log, "log")
+DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
+
+// json read into out (owning nothing yet), and checked. On failure out owns nothing.
+STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err);
+void auth_server_config_drop(struct auth_server_config *c);
+
+struct auth_server;
+
+// A server over config, which it takes (config owns nothing after). Its signer's key is read, or
+// made. Nothing listens until auth_server_start.
+STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err);
+// Stops it, when it was started, and gives back what it holds.
+void auth_server_free(struct auth_server *s);
+STATUS enum status auth_server_start(struct auth_server *s, struct error *err);
+// Where it listens ("http://127.0.0.1:<port>"), appended.
+void auth_server_url(const struct auth_server *s, struct buf *out);
+
+// An answer: its status, content type and body (which the caller initializes and drops).
+struct auth_server_answer {
+    uint16_t status;
+    str content_type;
+    struct buf body;
+};
+
+// What the server answers method at path (the target before any '?'): the probes, the metrics,
+// the issuer's discovery document and its keys; 404 for anything else, 405 for a method other than
+// GET or HEAD.
+void auth_server_answer(struct auth_server *s, str method, str path, struct auth_server_answer *out);
+
+// serve --config FILE: serves until SIGINT or SIGTERM.
+STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);
+
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
 
 // in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for
