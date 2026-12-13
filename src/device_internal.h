@@ -1,0 +1,107 @@
+// What device.c and approvals.c share (ORD-1174 pieces 4 and 7): the routes' state, one call's
+// state, and the helpers both use. Private to those two files.
+#pragma once
+
+#include <yyjson.h>
+
+#include "auth/records.h"
+#include "auth_internal.h"
+
+enum : size_t { DEVICE_TRIES = 3 };
+
+struct device_jti {
+    struct buf jti;
+    int64_t exp;
+};
+
+struct auth_devices {
+    struct auth_store *store;
+    const struct auth_signer *signer;
+    const struct auth_sshca *ssh_ca;
+    struct auth_trust *users; // the server's own tokens: enroll's bearer, and a machine's token
+    struct buf token_url;
+    struct buf tailscale_audience;
+    auth_clock_fn *now;
+    void *now_ctx;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+    struct platform_mutex lock; // over jtis
+    struct device_jti *jtis;
+    size_t len;
+    size_t cap;
+    // The approval routes (approvals.c): where decide's and give's assertions are addressed, the
+    // devices that may sign them (id, then name, each ending in a NUL), and a decision's signal to
+    // the status requests held open: decisions counts them, under decided_lock.
+    struct buf decide_url;
+    struct buf give_url;
+    struct buf approvers;
+    struct platform_mutex decided_lock;
+    struct platform_cond decided;
+    uint64_t decisions;
+};
+
+struct device_call {
+    struct auth_devices *d;
+    const struct auth_server_request *req;
+    struct auth_server_answer *out;
+    int64_t now;
+    // A refusal: its status and reason, the words in err; 500 is a failure of the server's own. A
+    // refusal without a reason is the grants route's own, answered { error } alone, with what lay
+    // behind it in detail, for the log.
+    uint16_t status;
+    const char *reason;
+    struct error err;
+    struct error detail;
+    // What the log says of the attempt: its action, and its refusal's and failure's message when not
+    // the device routes' own ("device request refused", "device request failed").
+    const char *action;
+    const char *refused;
+    const char *failed;
+    struct buf audience;
+    struct buf device;
+    struct buf subject;
+};
+
+struct device_identity {
+    struct buf id;
+    struct buf email;
+    struct buf name;
+};
+
+STATUS enum status device_refuse(struct device_call *c, uint16_t status, const char *reason);
+// A failure of the server's own (the store, the signer): its words go to the log, not the caller.
+STATUS enum status device_internal(struct device_call *c);
+void device_log(struct device_call *c, enum logline_level level, const char *msg, const char *extra_name,
+                str extra);
+// The refusal c holds, as the answer: { error, reason }, logged.
+void device_answer_refusal(struct device_call *c);
+str device_json_str(yyjson_val *v);
+// The request's body as a JSON object, in *doc (freed by the caller).
+STATUS enum status device_body(struct device_call *c, yyjson_doc **doc);
+// A person's account that may have machines: there, and approved (admin or user).
+STATUS enum status device_approved_user(struct device_call *c, str id, struct auth_rec_user *u);
+// A machine's account: device:<owner>/<name>, its name and its email.
+STATUS enum status device_identity_of(struct device_call *c, str owner, str name, struct device_identity *m);
+void device_identity_drop(struct device_identity *m);
+// The machine account a new one is: role service, owned by owner, with no SSH grants.
+void device_machine_record(const struct device_identity *m, str owner, int64_t now, struct buf *apps,
+                           struct auth_rec_user *u);
+// A change, with *stale when a record changed since it was read (the caller reads again).
+STATUS enum status device_change(struct device_call *c, const struct auth_store_put *puts, uint32_t count,
+                                 bool *stale);
+// An enroll's key: an EC P-256 public key, written as the device record keeps it.
+STATUS enum status device_enroll_key(struct device_call *c, yyjson_val *jwk, struct buf *out);
+// The device an assertion is from, checked, its aud audience (device.c says what is checked).
+STATUS enum status device_check_assertion(struct device_call *c, yyjson_val *assertion, str audience,
+                                          str request_hash, struct auth_rec_device *dev, struct buf *dev_id);
+// Records jti until exp; false when it is recorded already.
+bool device_claim_jti(struct auth_devices *d, str jti, int64_t exp, int64_t now);
+
+// The approval routes (approvals.c), each on one call.
+STATUS enum status device_approval(struct device_call *c, enum auth_device_route route);
+// A device's records written in one change: each live device of owner's named name revoked, the
+// new one (id, its key jwk), m's machine account when there is none yet, and extra when not
+// nullptr. *stale when a record changed since it was read: the caller reads again and retries.
+STATUS enum status device_enroll_try(struct device_call *c, str owner, str name, str id, str jwk,
+                                     const struct device_identity *m, const struct auth_store_put *extra,
+                                     bool *stale);

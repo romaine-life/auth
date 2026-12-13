@@ -381,6 +381,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                  .ssh_ca = s->ssh_ca,
                                                                  .tailscale_audience =
                                                                      buf_str(&s->config.tailscale_audience),
+                                                                 .approvers = auth_approver_devices,
+                                                                 .approver_count = auth_approver_device_count,
                                                                  .log = server_log_for,
                                                                  .log_ctx = s});
     // Forgejo is read only when a job's token names a key not read yet: a few seconds a phase, so a
@@ -565,6 +567,35 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             device_route = i;
         }
     }
+    // The approvals (approvals.c): a request's status is its path and the request's id after one
+    // more slash, as Hono's /:id matched one segment.
+    static const struct {
+        const char *path;
+        enum auth_device_route route;
+        bool post;
+        bool id;
+    } approval_routes[] = {
+        {"/api/azure-access/requests", auth_device_azure_request, true, false},
+        {"/api/azure-access/requests", auth_device_azure_status, false, true},
+        {"/api/break-glass/requests", auth_device_break_glass_request, true, false},
+        {"/api/break-glass/requests", auth_device_break_glass_status, false, true},
+        {"/api/break-glass/active", auth_device_break_glass_active, false, false},
+        {"/api/agent-devices/requests", auth_device_agent_request, true, false},
+        {"/api/agent-devices/requests", auth_device_agent_status, false, true},
+        {"/api/approvals/decide", auth_device_decide, true, false},
+        {"/api/approvals/give", auth_device_give, true, false},
+    };
+    size_t approval_route = sizeof approval_routes / sizeof approval_routes[0];
+    for (size_t i = 0; i < sizeof approval_routes / sizeof approval_routes[0]; i++) {
+        str base = str_from(approval_routes[i].path);
+        str id = path.len > base.len + 1 ? str_slice(path, base.len + 1, SIZE_MAX) : (str){};
+        bool match = approval_routes[i].id ? id.len > 0 && str_starts_with(path, base) && path.ptr[base.len] == '/' &&
+                                                 str_find(id, STR("/")) == id.len
+                                           : str_eq(path, base);
+        if (match) {
+            approval_route = i;
+        }
+    }
     // A browser's session: get-session and token by GET, the sign-outs by POST.
     static const struct {
         const char *path;
@@ -659,6 +690,14 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
             auth_devices_answer(s->devices, device_routes[device_route].route, req, out);
+            return;
+        }
+        get = false;
+    } else if (approval_route < sizeof approval_routes / sizeof approval_routes[0]) {
+        bool post = approval_routes[approval_route].post;
+        out->allow = post ? STR("POST") : STR("GET, HEAD");
+        if (post ? str_eq(method, STR("POST")) : get) {
+            auth_devices_answer(s->devices, approval_routes[approval_route].route, req, out);
             return;
         }
         get = false;
