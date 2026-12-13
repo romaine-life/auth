@@ -147,7 +147,7 @@ static str cli_trim(str value) {
 }
 
 // How much of s String.prototype.slice(0, max) keeps: max UTF-16 units, never half of a pair.
-static size_t cli_js_cut(str s, size_t max) {
+size_t auth_js_cut(str s, size_t max) {
     size_t units = 0;
     size_t i = 0;
     while (i < s.len) {
@@ -164,7 +164,7 @@ static size_t cli_js_cut(str s, size_t max) {
 }
 
 static void cli_put_cut(struct buf *out, str s, size_t max) {
-    buf_put(out, str_slice(s, 0, cli_js_cut(s, max)));
+    buf_put(out, str_slice(s, 0, auth_js_cut(s, max)));
 }
 
 // ---- what the requester says about itself, and what the approver gives
@@ -1155,8 +1155,8 @@ static void cli_consume(struct auth_cli_device *d, struct cli_found *f, struct a
         if (st == status_ok && stale) {
             cli_oauth_error(out, 400, "invalid_grant", nullptr, false);
         } else if (st == status_ok &&
-                   (st = auth_admin_token(d->signer, f->rec.approved_by_user, &approver, false, &token, &exp, &err)) ==
-                       status_ok) {
+                   (st = auth_admin_token(d->signer, f->rec.approved_by_user, &approver, false, STR("bot"), &token,
+                                          &exp, &err)) == status_ok) {
             cli_log(d, logline_level_info, "bot token minted", "user", f->rec.approved_by_user, "source",
                     STR("cli-device"));
             cli_values_json(&m, &values);
