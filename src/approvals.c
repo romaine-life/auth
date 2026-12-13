@@ -1433,8 +1433,11 @@ STATUS enum status device_approval(struct device_call *c, enum auth_device_route
         return approval_decide(c);
     case auth_device_give:
         return approval_give(c);
-    default:
-        error_set(&c->err, "no such approval route");
-        return device_internal(c);
+    case auth_device_enroll:
+    case auth_device_token:
+    case auth_device_grants:
+        break;
     }
+    error_set(&c->err, "no such approval route");
+    return device_internal(c);
 }

@@ -1,6 +1,7 @@
 // What device.c and approvals.c share (ORD-1174 pieces 4 and 7): the routes' state, one call's
 // state, and the helpers both use. Private to those two files.
-#pragma once
+#ifndef AUTH_DEVICE_INTERNAL_H
+#define AUTH_DEVICE_INTERNAL_H
 
 #include <yyjson.h>
 
@@ -105,3 +106,5 @@ STATUS enum status device_approval(struct device_call *c, enum auth_device_route
 STATUS enum status device_enroll_try(struct device_call *c, str owner, str name, str id, str jwk,
                                      const struct device_identity *m, const struct auth_store_put *extra,
                                      bool *stale);
+
+#endif
