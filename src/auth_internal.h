@@ -1141,4 +1141,30 @@ bool auth_rsa_public_parse(str der, str *n, str *e);
 // The signer's RSAPublicKey DER (signer.c), for the trust that holds it.
 str auth_signer_public_der(const struct auth_signer *s);
 
+
+// ---- the pages (pages.c, ORD-1174 piece 8)
+
+// The cookie a sign-out sets, for the browser's session, so that PC sign-in isn't tried at once.
+#define AUTH_PC_PAUSED_COOKIE "pc-sign-in-paused"
+
+struct auth_pages_options {
+    struct auth_sessions *sessions;
+    str issuer; // PC sign-in's host is pc.<its host>
+    bool pc;    // whether PC sign-in's port is served
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_page_route : uint8_t {
+    auth_page_landing,    // GET /
+    auth_page_pc_sign_in, // GET /pc-sign-in
+};
+
+struct auth_pages;
+
+struct auth_pages *auth_pages_new(const struct auth_pages_options *o);
+void auth_pages_free(struct auth_pages *p);
+void auth_pages_answer(struct auth_pages *p, enum auth_page_route route, const struct auth_server_request *req,
+                       struct auth_server_answer *out);
+
 #endif

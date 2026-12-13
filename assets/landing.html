@@ -1,0 +1,46 @@
+        {{!pc}}
+        <div class="vk-card">
+          <div class="iris-wrap">{{!iris}}</div>
+          <h1>Voight-Kampff</h1>
+          <p class="subtitle">Empathy Test · Subject Verification</p>
+          <p class="lede">
+            Examinee not identified. Authenticate to receive an RS256 token signed by this service; all <code>*.romaine.life</code> apps verify against this <code>jwks</code>.
+          </p>
+          <p class="epigraph">"more human than human" — Tyrell, 2019</p>
+
+          <div id="empathy" class="empathy-prompt" data-prompts="[&quot;You're walking through a corridor of mirrors. One reflection blinks before you do. You stop. Account for the time elapsed before you continue.&quot;,&quot;A neighbour's terrier slips on the sidewalk. Its leg breaks audibly. The owner is three apartments away. Describe the next thirty seconds.&quot;,&quot;Your grandmother sends a recording of her voice on your birthday. She has been dead nine years. You play it twice. Explain the second time.&quot;,&quot;A child you don't recognise hands you a folded paper boat. You unfold it; the inside is blank. The child has gone. Describe your face in the next moment.&quot;,&quot;An attendant at the duty-free counter asks if you have anything to declare. You are carrying only a paperback. You hesitate. Why.&quot;,&quot;You wake at 4:11 a.m. to a perfect copy of your own handwriting on the wall above the bed. The handwriting is dry. Continue.&quot;]">
+            <div class="empathy-head">
+              <span class="empathy-num">Q · 01 / 06</span>
+              <span>probe pre-roll · sample question</span>
+            </div>
+            <p class="empathy-body">You're walking through a corridor of mirrors. One reflection blinks before you do. You stop. Account for the time elapsed before you continue.</p>
+          </div>
+
+          <p class="pc-status">identifying this PC</p>
+          <div class="signin-stack">
+            <form class="signin-form" method="GET" action="/sign-in/microsoft">
+              {{!carry}}
+              <button class="signin-btn" type="submit">
+                <svg class="signin-logo" viewBox="0 0 21 21" aria-hidden="true"><rect x="1" y="1" width="9" height="9" fill="#F35325"/><rect x="11" y="1" width="9" height="9" fill="#81BC06"/><rect x="1" y="11" width="9" height="9" fill="#05A6F0"/><rect x="11" y="11" width="9" height="9" fill="#FFBA08"/></svg>
+                <span class="signin-label">Sign in with Microsoft</span>
+                <span class="signin-meta">entra</span>
+              </button>
+            </form>
+            <form class="signin-form" method="GET" action="/sign-in/google">
+              {{!carry}}
+              <button class="signin-btn" type="submit">
+                <svg class="signin-logo" viewBox="0 0 24 24" aria-hidden="true">
+  <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.24 1.5-1.7 4.3-5.5 4.3-3.3 0-6-2.7-6-6.1S8.7 6.2 12 6.2c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.9 3.7 14.6 2.7 12 2.7 6.9 2.7 2.8 6.8 2.8 12s4.1 9.3 9.2 9.3c5.3 0 8.8-3.7 8.8-9 0-.6-.1-1.1-.2-1.6H12z"/>
+  <path fill="#4285F4" d="M21 12.3c0-.6-.1-1.1-.2-1.6H12v3.9h5.5c-.2 1.3-1 2.4-2.1 3.1l3.3 2.5C20.8 18.7 21 15.7 21 12.3z"/>
+  <path fill="#FBBC05" d="M5.8 14.1c-.2-.6-.3-1.2-.3-1.9s.1-1.3.3-1.9L2.8 8.1A9.27 9.27 0 0 0 2.8 16l3-1.9z"/>
+</svg>
+                <span class="signin-label">Sign in with Google</span>
+                <span class="signin-meta">oidc</span>
+              </button>
+            </form>
+          </div>
+
+          <p class="vk-footnote">
+            session scoped to <code>.romaine.life</code> · sso across every subdomain
+          </p>
+        </div>

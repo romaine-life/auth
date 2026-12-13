@@ -45,7 +45,7 @@ enum : size_t {
 };
 
 #define SESSION_COOKIE "better-auth.session_token"
-#define SESSION_PAUSED_COOKIE "pc-sign-in-paused"
+
 
 // The service accounts' email domains (auth-service src/synthetic-email.ts): no browser session is
 // ever one of theirs.
@@ -853,8 +853,8 @@ static void session_sign_out_form(struct auth_sessions *s, const struct auth_ser
         session_log(s, logline_level_error, "session not deleted", "error", str_from(err.text));
     }
     auth_answer_field(out, STR("Set-Cookie"),
-                      s->secure ? STR(SESSION_PAUSED_COOKIE "=1; Path=/; HttpOnly; Secure; SameSite=Lax")
-                                : STR(SESSION_PAUSED_COOKIE "=1; Path=/; HttpOnly; SameSite=Lax"));
+                      s->secure ? STR(AUTH_PC_PAUSED_COOKIE "=1; Path=/; HttpOnly; Secure; SameSite=Lax")
+                                : STR(AUTH_PC_PAUSED_COOKIE "=1; Path=/; HttpOnly; SameSite=Lax"));
     auth_answer_field(out, STR("Location"), buf_str(&callback));
     out->status = 302;
     out->content_type = STR("");
