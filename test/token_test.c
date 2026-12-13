@@ -65,7 +65,7 @@ TEST(base64_written_and_base64url_read_strictly) {
         CHECK_STR_EQ(buf_str(&out), cases[i]);
     }
     buf_clear(&out);
-    auth_base64_put(&out, STR("ûÿ"), true);
+    auth_base64_put(&out, STR("\xfb\xff"), true);
     CHECK_STR_EQ(buf_str(&out), STR("-_8"));
     // Stray bits after the last character ("Zh" is "Zg" with one set) make a second spelling.
     const char *bad_url[] = {"Z", "Zg=", "Zh", "a+b", "a/b", "a b"};
