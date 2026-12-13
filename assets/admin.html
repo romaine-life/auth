@@ -1,0 +1,131 @@
+      <div class="dash">
+        <section class="dash-head">
+          <div class="iris-mini-wrap">{{!iris_mini}}</div>
+          <div class="head-text">
+            <div class="head-name">Subject Registry</div>
+            <div class="head-email">Authenticate · Classify · Retire</div>
+            <div class="head-designation">
+              <span class="nexus-tag">CONSOLE</span>
+              <span class="nexus-id">OPERATIONS</span>
+            </div>
+          </div>
+          <div class="head-aside">
+            <a class="admin-btn" href="/">← Dashboard</a>
+          </div>
+        </section>
+
+        {{!flash}}
+
+        {{!tank}}
+
+        <section class="section col-span-2">
+          <div class="section-head">
+            <span class="title"><span class="sigil">//</span>Active Subjects</span>
+            <span class="count">{{user_count}} on file</span>
+          </div>
+          <div class="section-body">
+            {{!users}}
+          </div>
+        </section>
+
+        <section class="section col-span-2">
+          <div class="section-head">
+            <span class="title"><span class="sigil">//</span>Home Devices</span>
+            <span class="count">{{device_count}} registered</span>
+          </div>
+          <div class="section-body">
+            {{!devices}}
+          </div>
+        </section>
+
+        <section class="section col-span-2">
+          <div class="section-head">
+            <span class="title"><span class="sigil">//</span>Enroll Subject</span>
+            <span class="count">pre-create row</span>
+          </div>
+          <div class="section-body">
+            <form class="admin-card" method="POST" action="/admin/users">
+              <div class="admin-grid">
+                <label>Email</label>
+                <input name="email" required placeholder="subject@example.com" />
+                <label>Name</label>
+                <input name="name" placeholder="Display name" />
+                <label>Role</label>
+                <select name="role">
+                  <option value="user">citizen</option>
+                  <option value="admin">blade runner</option>
+                </select>
+              </div>
+              <div class="admin-actions">
+                <button class="admin-btn" type="submit">Enroll</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <section class="section col-span-2">
+          <div class="section-head">
+            <span class="title"><span class="sigil">//</span>Bot token</span>
+            <span class="count">24h · role=admin · purpose=bot</span>
+          </div>
+          <div class="section-body">
+            <div class="admin-card" id="bot-token-card">
+              <p class="bot-token-lede">
+                Break-glass JWT for <code>Authorization: Bearer …</code> from
+                outside the browser — typically to salvage tank-operator state
+                when the chat UI is down. Pasteable into <code>curl</code>;
+                expires in 24h. To revoke before then,
+                <code>az keyvault key rotate auth-jwt-signing</code> rolls the
+                signing key and invalidates every outstanding
+                auth.romaine.life JWT.
+              </p>
+              <div class="admin-actions">
+                <button class="admin-btn" id="mint-bot-token">Mint bot token</button>
+              </div>
+              <div class="bot-token-result" id="bot-token-result" style="display:none">
+                <div class="bot-token-meta" id="bot-token-meta"></div>
+                <textarea class="bot-token-jwt" id="bot-token-jwt" readonly rows="6"></textarea>
+                <div class="admin-actions">
+                  <button class="admin-btn" id="bot-token-copy" type="button">Copy</button>
+                  <button class="admin-btn" id="bot-token-clear" type="button">Clear</button>
+                </div>
+              </div>
+              <div class="bot-token-error" id="bot-token-error" style="display:none"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section col-span-2">
+          <div class="section-head">
+            <span class="title"><span class="sigil">//</span>Service token</span>
+            <span class="count">24h · role=service · purpose=bot</span>
+          </div>
+          <div class="section-body">
+            <div class="admin-card" id="service-token-card">
+              <p class="bot-token-lede">
+                Sibling to the bot token, but issued with
+                <code>role=service</code> and
+                <code>actor_email=&lt;your email&gt;</code> so the JWT passes the
+                verifier contract that
+                <code>mcp-github</code> (and other service-only MCPs) pin on.
+                Use when you need to call those MCPs from a workstation
+                without setting up the full k8s service-account exchange.
+                Same revocation path as the bot token —
+                <code>az keyvault key rotate auth-jwt-signing</code>.
+              </p>
+              <div class="admin-actions">
+                <button class="admin-btn" id="mint-service-token">Mint service token</button>
+              </div>
+              <div class="bot-token-result" id="service-token-result" style="display:none">
+                <div class="bot-token-meta" id="service-token-meta"></div>
+                <textarea class="bot-token-jwt" id="service-token-jwt" readonly rows="6"></textarea>
+                <div class="admin-actions">
+                  <button class="admin-btn" id="service-token-copy" type="button">Copy</button>
+                  <button class="admin-btn" id="service-token-clear" type="button">Clear</button>
+                </div>
+              </div>
+              <div class="bot-token-error" id="service-token-error" style="display:none"></div>
+            </div>
+          </div>
+        </section>
+      </div>

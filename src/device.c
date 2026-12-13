@@ -70,6 +70,7 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
     *d = (struct auth_devices){.store = o->store,
                                .signer = o->signer,
                                .users = o->users,
+                               .sessions = o->sessions,
                                .ssh_ca = o->ssh_ca,
                                .now = device_system_now,
                                .log = o->log,
@@ -927,7 +928,7 @@ STATUS static enum status device_mint(struct auth_device_call *c, const struct d
 
 // The one OS login an agent device's certificates are for, and no other device's: the agents'
 // domain account as Win32-OpenSSH names it (auth-service src/agent-device.ts).
-static const str device_agent_login = STR("romaine\\claude");
+static const str device_agent_login = STR(AUTH_AGENT_SSH_LOGIN);
 
 static bool device_chars_ok(str s, size_t max, const char *first, const char *rest) {
     if (s.len == 0 || s.len > max || memchr(first, s.ptr[0], strlen(first)) == nullptr) {
@@ -1381,7 +1382,10 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
                                           [auth_device_agent_request] = "agent_request",
                                           [auth_device_agent_status] = "agent_status",
                                           [auth_device_decide] = "decide",
-                                          [auth_device_give] = "give"};
+                                          [auth_device_give] = "give",
+                                          [auth_device_azure_page] = "page",
+                                          [auth_device_break_glass_page] = "page",
+                                          [auth_device_agent_page] = "agent_page"};
     struct auth_device_call c = {.d = d, .req = req, .out = out, .now = d->now(d->now_ctx), .action = actions[route]};
     buf_init(&c.audience, alloc_heap());
     buf_init(&c.device, alloc_heap());

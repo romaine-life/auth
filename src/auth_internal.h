@@ -731,6 +731,7 @@ struct auth_devices_options {
     struct auth_store *store;
     const struct auth_signer *signer; // its issuer is the token URL's origin, and the machine token's aud
     struct auth_trust *users;         // the server's own tokens, for enroll's bearer and a machine's
+    struct auth_sessions *sessions;   // a browser's, for the approval pages
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
     // The devices whose assertion may decide an approval request or give break-glass, each by id
@@ -757,6 +758,10 @@ enum auth_device_route : uint8_t {
     auth_device_agent_status,        // GET /api/agent-devices/requests/<id>
     auth_device_decide,              // POST /api/approvals/decide
     auth_device_give,                // POST /api/approvals/give
+    // The approval pages (piece 8d), GET and POST, the id after the path's last slash.
+    auth_device_azure_page,       // /azure-access/<id>
+    auth_device_break_glass_page, // /break-glass/<id>
+    auth_device_agent_page,       // /agent-device/<id>
 };
 
 struct auth_approver {
@@ -829,11 +834,12 @@ STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth
                                       struct auth_server_answer *out, struct buf *user, struct buf *role, bool *found,
                                       struct error *err);
 // req's live session as auth_sessions_user finds it (renewed, or its dead cookie cleared, on out):
-// its user by id and its record's key, appended to the caller's bufs, and when it began.
+// its user by id and its record's key, appended to the caller's bufs, and when it began and ends.
 struct auth_signed_in {
     struct buf user;
     struct buf session;
     int64_t created_ms;
+    int64_t expires_ms;
 };
 STATUS enum status auth_sessions_signed_in(struct auth_sessions *s, const struct auth_server_request *req,
                                            struct auth_server_answer *out, struct auth_signed_in *in, bool *found,
@@ -988,6 +994,7 @@ struct auth_cli_device_options {
 enum auth_cli_device_route : uint8_t {
     auth_cli_guidance, // GET /api/cli/requester-guidance
     auth_cli_request,  // POST /api/cli/device
+    auth_cli_review,   // GET /cli, the page an admin reviews a request on
     auth_cli_approve,  // POST /cli/approve, an admin's decision
     auth_cli_token,    // POST /api/cli/token
 };
@@ -1005,7 +1012,8 @@ void auth_cli_device_answer(struct auth_cli_device *d, enum auth_cli_device_rout
 // How long an admin's bot or service token lasts: a day.
 #define AUTH_ADMIN_TOKEN_TTL_S ((int64_t)24 * 60 * 60)
 
-// requireAdmin: a signed-in admin (by session) or an admin's token from this issuer (by Bearer).
+// requireAdmin: a signed-in admin (by session) or an admin's token from this issuer (by Bearer; by
+// session only when users is nullptr, as requireAdminBrowserSession).
 // 0 with the admin's id appended to user and their email to email; 302 when there's neither (the
 // routes answer it 401), 403 for anyone else, 500 when it couldn't tell, saying why in err.
 uint16_t auth_admin_gate(struct auth_store *store, struct auth_sessions *sessions, struct auth_trust *users,
@@ -1035,6 +1043,15 @@ struct auth_admin_options {
     auth_devices_log_fn *log;
     void *log_ctx;
 };
+
+// A Tank test-slot model grant's request (parseTestSlotModelApprovalGrantRequest): its fields
+// point into the parsed JSON they came from.
+struct auth_admin_grant {
+    str session_id, scope, mode, provider, model, effort, low_model, low_effort, reason, event;
+    int64_t ttl;
+};
+// The request in root (an object, its camelCase names taken too), into g: why not, or nullptr.
+const char *auth_admin_grant_read(struct yyjson_val *root, struct auth_admin_grant *g);
 
 enum auth_admin_route : uint8_t {
     auth_admin_bot_tokens,     // POST /admin/bot-tokens
@@ -1148,8 +1165,10 @@ str auth_signer_public_der(const struct auth_signer *s);
 #define AUTH_PC_PAUSED_COOKIE "pc-sign-in-paused"
 
 struct auth_pages_options {
+    struct auth_store *store;
     struct auth_sessions *sessions;
-    str issuer; // PC sign-in's host is pc.<its host>
+    struct auth_trust *users;
+    str issuer; // the claims' iss; PC sign-in's host is pc.<its host>
     bool pc;    // whether PC sign-in's port is served
     auth_devices_log_fn *log;
     void *log_ctx;
@@ -1158,6 +1177,7 @@ struct auth_pages_options {
 enum auth_page_route : uint8_t {
     auth_page_landing,    // GET /
     auth_page_pc_sign_in, // GET /pc-sign-in
+    auth_page_admin,      // GET /admin
 };
 
 struct auth_pages;
@@ -1166,5 +1186,14 @@ struct auth_pages *auth_pages_new(const struct auth_pages_options *o);
 void auth_pages_free(struct auth_pages *p);
 void auth_pages_answer(struct auth_pages *p, enum auth_page_route route, const struct auth_server_request *req,
                        struct auth_server_answer *out);
+
+// text, HTML-escaped (& < > " '), appended to out.
+void auth_pages_escape(struct buf *out, str text);
+// A decision page (the approval pages, approvals.c): its card in the shell. grid and actions are
+// HTML; the rest is text.
+struct auth_page_decision {
+    str title, heading, subtitle, message, grid, actions;
+};
+void auth_pages_decision(struct auth_server_answer *out, uint16_t status, const struct auth_page_decision *d);
 
 #endif

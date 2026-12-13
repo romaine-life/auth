@@ -1,0 +1,78 @@
+      <div class="dash">
+        <section class="dash-head">
+          <div class="iris-mini-wrap">{{!iris_mini}}</div>
+          <div class="head-text">
+            <div class="head-name">{{name}}</div>
+            <div class="head-email">{{email}} · {{id}}</div>
+            <div class="head-designation">
+              <span class="nexus-tag">NEXUS-7</span>
+              <span class="nexus-id">{{nexus_id}}</span>
+              <span class="nexus-sep">·</span>
+              <span>inc. {{nexus_inc}}</span>
+            </div>
+            <div class="head-status">
+              <span class="blink-dot"></span>
+              {{status}}
+            </div>
+          </div>
+          <div class="head-aside">
+            <span class="role-badge {{role_class}}"><span class="dot"></span>{{role_label}}</span>
+            {{!admin}}
+            <form class="signout-form" method="POST" action="/sign-out">
+              <button class="end-btn" type="submit">End interview</button>
+            </form>
+          </div>
+        </section>
+
+        {{!pending}}
+
+        <div class="dash-grid">
+          <section class="section">
+            <div class="section-head">
+              <span class="title"><span class="sigil">//</span>Provenance</span>
+              <span class="count">{{account_count}} linked</span>
+            </div>
+            <div class="section-body">
+              {{!accounts}}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <span class="title"><span class="sigil">//</span>Prior Interrogations</span>
+              <span class="count">{{session_count}} active</span>
+            </div>
+            <div class="section-body">
+              {{!sessions}}
+            </div>
+          </section>
+
+          <section class="section col-span-2">
+            <div class="section-head">
+              <span class="title"><span class="sigil">//</span>Authorized Modules</span>
+              <span class="count">{{granted_count}} of {{app_count}} subdomains</span>
+            </div>
+            <div class="apps">
+              {{!apps}}
+            </div>
+          </section>
+
+          <section id="subject-profile" class="section col-span-2">
+            <div class="section-head">
+              <span class="title">
+                <span class="sigil">//</span>Subject Profile
+                <span class="meta">token claims surfaced to romaine.life apps</span>
+              </span>
+              <span class="claims-tabs">
+                <button class="claims-tab is-active" data-tab="decoded">decoded</button>
+                <button class="claims-tab" data-tab="raw">raw</button>
+                <button class="claims-copy" data-claims="{{claims}}">copy</button>
+              </span>
+            </div>
+            <div class="claims-wrap">
+              <pre class="claims" data-pane="decoded">{{!claims_pretty}}</pre>
+              <pre class="claims" data-pane="raw" style="display:none">{{jwt}}</pre>
+            </div>
+          </section>
+        </div>
+      </div>

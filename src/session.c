@@ -709,6 +709,7 @@ STATUS enum status auth_sessions_signed_in(struct auth_sessions *s, const struct
         buf_put(&in->user, f.session.user);
         buf_put(&in->session, buf_str(&f.key));
         in->created_ms = f.session.created_ms;
+        in->expires_ms = f.session.expires_ms;
     }
     session_found_drop(&f);
     return st;

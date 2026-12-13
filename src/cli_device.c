@@ -15,8 +15,7 @@
 //
 // A request is an auth.cli-grant record keyed by its id, its codes kept only as hashes. Records are
 // kept after use, as the TypeScript service kept them: the guidance's misc identifiers come from
-// them. The /cli page that shows a request to its approver is piece 8's; until then /cli/approve
-// answers its message as text.
+// them. GET /cli is the page an admin reviews a request on, and /cli/approve answers with it.
 #include <serve.h>
 #include <stdlib.h>
 #include <string.h>
@@ -938,10 +937,192 @@ static void cli_form(str body, const char *name, struct buf *out) {
     buf_drop(&v);
 }
 
+// ---- The /cli page (piece 8e; server.ts's cliApprovalPage)
+
+// What the page shows: the code asked about, the request (nullptr or not found: none), the message,
+// and after an approval its one-time code and the way back to the requester.
+struct cli_page {
+    uint16_t status;
+    str user_code;
+    const struct cli_found *f;
+    str message;
+    str code;
+    str callback;
+};
+
+static void cli_page_row(struct buf *out, const char *label, str value, bool area) {
+    buf_format(out, "\n              <label>%s</label>\n              ", label);
+    buf_put(out, area ? STR("<textarea readonly rows=\"5\">") : STR("<input readonly value=\""));
+    auth_pages_escape(out, value);
+    buf_put(out, area ? STR("</textarea>") : STR("\" />"));
+}
+
+static void cli_page(struct auth_cli_device *d, const struct cli_page *p, struct auth_server_answer *out) {
+    bool grant = p->f != nullptr && p->f->found;
+    struct cli_meta m;
+    cli_meta_init(&m);
+    struct error err;
+    if (grant && !cli_meta_read(p->f->rec.client_name, &m, &err)) {
+        cli_meta_drop(&m);
+        cli_meta_init(&m);
+    }
+    struct buf body, actions;
+    buf_init(&body, alloc_heap());
+    buf_init(&actions, alloc_heap());
+    if (!grant && p->code.len == 0) {
+        buf_put(&body, STR("<form class=\"admin-card\" method=\"GET\" action=\"/cli\">\n"
+                           "          <div class=\"admin-grid\">\n            <label>Code</label>\n"
+                           "            <input name=\"user_code\" value=\""));
+        auth_pages_escape(&body, p->user_code);
+        buf_put(&body, STR("\" placeholder=\"VK-ABCD-1234\" />\n          </div>\n"
+                           "          <div class=\"admin-actions\">\n"
+                           "            <button class=\"admin-btn\" type=\"submit\">Review request</button>\n"
+                           "          </div>\n        </form>"));
+    }
+    if (grant) {
+        const struct auth_rec_cli_grant *g = &p->f->rec;
+        int64_t year = 0;
+        int month = 0, day = 0, hour = 0, minute = 0, second = 0;
+        auth_civil(g->expires_ms / 1000, &year, &month, &day, &hour, &minute, &second);
+        buf_format(&body, "<div class=\"admin-card\">\n          <div class=\"admin-head\">\n"
+                          "            <span class=\"email\">Requester</span>\n"
+                          "            <span class=\"since\">%02d:%02d UTC</span>\n          </div>\n"
+                          "          <div class=\"admin-grid\">", hour, minute);
+        cli_page_row(&body, "Where", buf_str(&m.where), true);
+        cli_page_row(&body, "Intended use", buf_str(&m.intended), true);
+        cli_page_row(&body, "Misc identifier", buf_str(&m.misc), false);
+        cli_page_row(&body, "User code", p->user_code, false);
+        cli_page_row(&body, "Status", g->status, false);
+        cli_page_row(&body, "Return URL", g->redirect_uri.len > 0 ? g->redirect_uri : STR("none"), false);
+        if (m.env_asked && m.env.len > 0) {
+            cli_page_row(&body, "Environment name", buf_str(&m.env), false);
+        }
+        buf_put(&body, STR("\n          </div>\n        </div>"));
+        if (str_eq(g->status, STR("pending")) && !cli_expired(d, g)) {
+            buf_put(&actions, STR("<form class=\"signin-stack\" method=\"POST\" action=\"/cli/approve\">\n"
+                                  "          <input type=\"hidden\" name=\"user_code\" value=\""));
+            auth_pages_escape(&actions, p->user_code);
+            buf_put(&actions, STR("\" />"));
+            if (m.env_asked) {
+                buf_format(&actions,
+                           "\n          <div class=\"admin-card\">\n            <div class=\"admin-head\">\n"
+                           "              <span class=\"email\">Approval details</span>\n"
+                           "              <span class=\"since\">non-secret values only</span>\n            </div>\n"
+                           "            <div class=\"admin-grid\">\n"
+                           "              <label for=\"approval-environment_name\">Environment name</label>\n"
+                           "              <input id=\"approval-environment_name\" name=\"environment_name\" required "
+                           "maxlength=\"%d\" placeholder=\"loading-feature\" autocomplete=\"off\" autofocus />\n"
+                           "              <label></label>\n"
+                           "              <span class=\"field-help\">Choose the non-secret DNS-safe name the "
+                           "requesting development environment will use.</span>\n            </div>\n"
+                           "            <p class=\"vk-footnote\">These values are returned to the requesting CLI. Do "
+                           "not enter passwords, tokens, or other secrets.</p>\n          </div>",
+                           (int)CLI_ENVIRONMENT_MAX);
+            }
+            buf_put(&actions, STR("\n          <button class=\"signin-btn\" type=\"submit\" name=\"decision\" "
+                                  "value=\"approve\">\n"
+                                  "            <span class=\"signin-label\">Approve bot token</span>\n"
+                                  "            <span class=\"signin-meta\">24h</span>\n          </button>\n"
+                                  "          <button class=\"signin-btn\" type=\"submit\" name=\"decision\" "
+                                  "value=\"deny\" formnovalidate>\n"
+                                  "            <span class=\"signin-label\">Deny request</span>\n"
+                                  "            <span class=\"signin-meta\">cancel</span>\n          </button>\n"
+                                  "        </form>"));
+        }
+    }
+    if (p->code.len > 0) {
+        buf_put(&actions, STR("\n        <div class=\"bot-token-result\" style=\"display:block\">\n"
+                              "          <div class=\"bot-token-meta\">One-time fallback code</div>\n"
+                              "          <textarea class=\"bot-token-jwt\" readonly rows=\"3\">"));
+        auth_pages_escape(&actions, p->code);
+        buf_put(&actions, STR("</textarea>\n        </div>"));
+    }
+    if (p->callback.len > 0) {
+        buf_put(&actions, STR("\n        <p class=\"vk-footnote\">\n"
+                              "          The requester should finish through device polling. If it does not,\n"
+                              "          paste the fallback code into the requesting app or use the return link.\n"
+                              "        </p>\n        <p class=\"vk-footnote\"><a href=\""));
+        auth_pages_escape(&actions, p->callback);
+        buf_put(&actions, STR("\">Return to application</a></p>"));
+    }
+    auth_pages_decision(out, p->status,
+                        &(struct auth_page_decision){.title = STR("Approve CLI token - auth.romaine.life"),
+                                                     .heading = STR("CLI token approval"),
+                                                     .subtitle = STR("Bot token request"),
+                                                     .message = p->message,
+                                                     .grid = buf_str(&body),
+                                                     .actions = buf_str(&actions)});
+    buf_drop(&actions);
+    buf_drop(&body);
+    cli_meta_drop(&m);
+}
+
+// GET /cli: with ?user_code=, the request it names shown to an admin; without, the form that asks
+// for one.
+static void cli_review(struct auth_cli_device *d, const struct auth_server_request *req,
+                       struct auth_server_answer *out) {
+    struct buf raw, user, email, hash, back;
+    struct buf *bufs[] = {&raw, &user, &email, &hash, &back};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    struct cli_found f;
+    cli_found_init(&f);
+    struct error err;
+    (void)serve_query_get(req->query, STR("user_code"), &raw);
+    str code = cli_trim(buf_str(&raw));
+    uint16_t gate = code.len == 0 ? 0 : auth_admin_gate(d->store, d->sessions, d->users, req, out, &user, &email, &err);
+    enum status st = gate == 500 ? status_failed : status_ok;
+    if (code.len == 0) {
+        cli_page(d,
+                 &(struct cli_page){.status = 200,
+                                    .message = STR("Enter the code shown by the requester to approve a bot-token "
+                                                   "request.")},
+                 out);
+    } else if (gate == 302) {
+        // pcSignInPath(`/cli?user_code=${userCode}`).
+        struct buf path;
+        buf_init(&path, alloc_heap());
+        buf_put(&path, STR("/cli?user_code="));
+        buf_put(&path, code);
+        buf_put(&back, STR("/pc-sign-in?callbackURL="));
+        auth_query_escape(&back, buf_str(&path));
+        buf_drop(&path);
+        out->status = 302;
+        out->content_type = STR("");
+        buf_clear(&out->body);
+        auth_answer_field(out, STR("Location"), buf_str(&back));
+    } else if (gate == 403) {
+        cli_text(out, 403, STR("forbidden"));
+    } else if (gate == 0 && (st = cli_user_code_hash(code, &hash, &err)) == status_ok &&
+               (st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err)) == status_ok) {
+        if (f.found && cli_expired(d, &f.rec)) {
+            st = cli_mark_expired(d, &f, &err);
+            if (st == status_ok) {
+                st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err);
+            }
+        }
+        if (st == status_ok) {
+            cli_page(d,
+                     &(struct cli_page){
+                         .status = 200, .user_code = code, .f = &f, .message = cli_status_message(d, &f)},
+                     out);
+        }
+    }
+    if (st != status_ok) {
+        cli_log(d, logline_level_error, "cli review failed", "error", str_from(err.text), nullptr, STR(""));
+        cli_text(out, 500, STR("internal error"));
+    }
+    cli_found_drop(&f);
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+}
+
 // The approval itself, once the request is found pending: its values checked, its exchange code
-// made and kept. The answer's text is the message, the code, and the way back to the requester.
+// made and kept. The page shows the message, the code, and the way back to the requester.
 static void cli_approve_pending(struct auth_cli_device *d, const struct auth_server_request *req, str approver,
-                                str approver_email, struct cli_found *f,
+                                str approver_email, str user_code, str user_code_hash, struct cli_found *f,
                                 struct auth_server_answer *out) {
     struct cli_meta m;
     cli_meta_init(&m);
@@ -965,14 +1146,15 @@ static void cli_approve_pending(struct auth_cli_device *d, const struct auth_ser
     yyjson_doc_free(doc);
     buf_drop(&form);
     buf_drop(&env);
-    struct buf text, code, hash, meta;
+    struct buf text, code, hash, meta, callback;
     buf_init(&text, alloc_heap());
     buf_init(&code, alloc_heap());
     buf_init(&hash, alloc_heap());
     buf_init(&meta, alloc_heap());
+    buf_init(&callback, alloc_heap());
     if (!ok) {
         buf_format(&text, "Cannot approve this request: %s.", err.text);
-        cli_text(out, 400, buf_str(&text));
+        cli_page(d, &(struct cli_page){.status = 400, .user_code = user_code, .f = f, .message = buf_str(&text)}, out);
     } else {
         cli_meta_write(&m, &meta);
         bool stale = false;
@@ -990,35 +1172,43 @@ static void cli_approve_pending(struct auth_cli_device *d, const struct auth_ser
             g.approved_ms = d->now(d->now_ctx) * 1000;
             st = cli_put(d, buf_str(&f->key), f->version, &g, &stale, &err);
         }
-        if (st == status_ok && stale) {
-            st = cli_find(d, cli_by_user, f->rec.user_code_hash, f, &err);
-            if (st == status_ok) {
-                cli_text(out, 409, cli_status_message(d, f));
-            }
-        } else if (st == status_ok) {
+        if (st == status_ok && !stale) {
             cli_log(d, logline_level_info, "cli request approved", "id", buf_str(&f->key), "approver", approver);
+            // cliApprovedMessage, and appendCallbackParams: the redirect_uri, which has no query of
+            // its own, with the code and any state.
             buf_format(&text, "Approved. The requester identified as \"%.*s\" can now exchange this request for a bot "
                               "token.", (int)m.misc.len, m.misc.ptr);
             if (m.env_asked) {
                 buf_format(&text, " Environment name: \"%.*s\".", (int)m.env.len, m.env.ptr);
             }
-            buf_put(&text, STR("\n\nOne-time fallback code: "));
-            buf_put(&text, buf_str(&code));
-            buf_put_byte(&text, '\n');
             if (f->rec.redirect_uri.len > 0) {
-                // appendCallbackParams: the redirect_uri, which has no query of its own, with the
-                // code and any state.
-                buf_put(&text, STR("Return to application: "));
-                buf_put(&text, f->rec.redirect_uri);
-                buf_put(&text, STR("?code="));
-                auth_query_escape(&text, buf_str(&code));
+                buf_put(&callback, f->rec.redirect_uri);
+                buf_put(&callback, STR("?code="));
+                auth_query_escape(&callback, buf_str(&code));
                 if (f->rec.state.len > 0) {
-                    buf_put(&text, STR("&state="));
-                    auth_query_escape(&text, f->rec.state);
+                    buf_put(&callback, STR("&state="));
+                    auth_query_escape(&callback, f->rec.state);
                 }
-                buf_put_byte(&text, '\n');
             }
-            cli_text(out, 200, buf_str(&text));
+        }
+        // The request as it is now: approved, or as whoever changed it first left it.
+        if (st == status_ok) {
+            st = cli_find(d, cli_by_user, user_code_hash, f, &err);
+        }
+        if (st == status_ok && stale) {
+            cli_page(d,
+                     &(struct cli_page){
+                         .status = 409, .user_code = user_code, .f = f, .message = cli_status_message(d, f)},
+                     out);
+        } else if (st == status_ok) {
+            cli_page(d,
+                     &(struct cli_page){.status = 200,
+                                        .user_code = user_code,
+                                        .f = f,
+                                        .message = buf_str(&text),
+                                        .code = buf_str(&code),
+                                        .callback = buf_str(&callback)},
+                     out);
             auth_answer_field(out, STR("Cache-Control"), STR("no-store"));
         }
         if (st != status_ok) {
@@ -1029,6 +1219,10 @@ static void cli_approve_pending(struct auth_cli_device *d, const struct auth_ser
     if (code.cap > 0) {
         memset(code.ptr, 0, code.cap);
     }
+    if (callback.cap > 0) {
+        memset(callback.ptr, 0, callback.cap);
+    }
+    buf_drop(&callback);
     buf_drop(&meta);
     buf_drop(&hash);
     buf_drop(&code);
@@ -1070,30 +1264,49 @@ static void cli_approve(struct auth_cli_device *d, const struct auth_server_requ
                (st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err)) != status_ok) {
         // answered below
     } else if (!f.found) {
-        cli_text(out, 404, STR("No pending request matches that code."));
+        cli_page(d,
+                 &(struct cli_page){.status = 404,
+                                    .user_code = buf_str(&user_code),
+                                    .message = STR("No pending request matches that code.")},
+                 out);
     } else if (cli_expired(d, &f.rec)) {
         st = cli_mark_expired(d, &f, &err);
         if (st == status_ok) {
-            cli_text(out, 400, STR(CLI_EXPIRED_MESSAGE));
+            st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err);
+        }
+        if (st == status_ok) {
+            cli_page(d,
+                     &(struct cli_page){
+                         .status = 400, .user_code = buf_str(&user_code), .f = &f, .message = STR(CLI_EXPIRED_MESSAGE)},
+                     out);
         }
     } else if (!str_eq(f.rec.status, STR("pending"))) {
-        cli_text(out, 409, cli_status_message(d, &f));
+        cli_page(d,
+                 &(struct cli_page){
+                     .status = 409, .user_code = buf_str(&user_code), .f = &f, .message = cli_status_message(d, &f)},
+                 out);
     } else if (!approve) {
         struct auth_rec_cli_grant g = f.rec;
         g.status = STR("denied");
         bool stale = false;
         st = cli_put(d, buf_str(&f.key), f.version, &g, &stale, &err);
-        if (st == status_ok && stale) {
-            st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err);
-            if (st == status_ok) {
-                cli_text(out, 409, cli_status_message(d, &f));
-            }
-        } else if (st == status_ok) {
+        if (st == status_ok && !stale) {
             cli_log(d, logline_level_info, "cli request denied", "id", buf_str(&f.key), "approver", buf_str(&user));
-            cli_text(out, 200, STR("Request denied."));
+        }
+        // The request as it is now: denied, or as whoever changed it first left it.
+        if (st == status_ok) {
+            st = cli_find(d, cli_by_user, buf_str(&hash), &f, &err);
+        }
+        if (st == status_ok) {
+            cli_page(d,
+                     &(struct cli_page){.status = stale ? 409 : 200,
+                                        .user_code = buf_str(&user_code),
+                                        .f = &f,
+                                        .message = stale ? cli_status_message(d, &f) : STR("Request denied.")},
+                     out);
         }
     } else {
-        cli_approve_pending(d, req, buf_str(&user), buf_str(&email), &f, out);
+        cli_approve_pending(d, req, buf_str(&user), buf_str(&email), buf_str(&user_code), buf_str(&hash), &f, out);
     }
     if (st != status_ok) {
         cli_log(d, logline_level_error, "cli approval failed", "error", str_from(err.text), nullptr, STR(""));
@@ -1268,6 +1481,9 @@ void auth_cli_device_answer(struct auth_cli_device *d, enum auth_cli_device_rout
         return;
     case auth_cli_request:
         cli_device(d, req, out);
+        return;
+    case auth_cli_review:
+        cli_review(d, req, out);
         return;
     case auth_cli_approve:
         cli_approve(d, req, out);

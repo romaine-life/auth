@@ -10,6 +10,9 @@
 
 enum : size_t { AUTH_DEVICE_TRIES = 3 };
 
+// The one login an agent device's SSH certificates carry (agent-device.ts, AGENT_SSH_LOGIN).
+#define AUTH_AGENT_SSH_LOGIN "romaine\\claude"
+
 struct auth_device_jti {
     struct buf jti;
     int64_t exp;
@@ -20,6 +23,7 @@ struct auth_devices {
     const struct auth_signer *signer;
     const struct auth_sshca *ssh_ca;
     struct auth_trust *users; // the server's own tokens: enroll's bearer, and a machine's token
+    struct auth_sessions *sessions; // a browser's, for the approval pages' administrator
     struct buf token_url;
     struct buf tailscale_audience;
     auth_clock_fn *now;
