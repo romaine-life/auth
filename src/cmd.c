@@ -12,7 +12,8 @@
     "break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] | break-glass wait ID "    \
     "[--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID "    \
     "--minutes N, approve|deny --kind break-glass|azure-access|agent-device ID, agent-device "                        \
-    "key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], or version"
+    "key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], git-credential "      \
+    "get|store|erase|register, or version"
 
 void auth_op_path(str arg, struct buf *out) {
     bool drive = arg.len >= 3 &&
@@ -107,6 +108,8 @@ STATUS static enum status cmd_enroll(const str *args, size_t count, struct error
     if (st == status_ok) {
         auth_printlnf("Enrolled machine %.*s (%.*s).", (int)reg.name.len, reg.name.ptr, (int)reg.subject.len,
                       reg.subject.ptr);
+        // git signs in to source with this machine's tokens (git_credential.c).
+        st = auth_git_credential_register(err);
     }
     authclient_registration_drop(&reg);
     return st;
@@ -433,6 +436,9 @@ STATUS static enum status cmd_run(const str *args, size_t count, struct error *e
     }
     if (str_eq(name, STR("bao"))) {
         return cmd_bao(args, count, err);
+    }
+    if (str_eq(name, STR("git-credential"))) {
+        return auth_cmd_git_credential(&args[1], count - 1, err);
     }
     error_set(err, "unknown command");
     return status_failed;
