@@ -303,7 +303,7 @@ bool auth_sessions_origin_trusted(struct auth_sessions *s, str origin) {
 // Whether url is one a browser may be sent to after signing in or out: a path on this host ("/x",
 // never "//" or a backslash, which browsers read as another host), or an absolute URL whose origin
 // is trusted. Neither may hold a space or a control character.
-static bool session_callback_ok(struct auth_sessions *s, str url) {
+bool auth_sessions_callback_ok(struct auth_sessions *s, str url) {
     for (size_t i = 0; i < url.len; i++) {
         unsigned char ch = (unsigned char)url.ptr[i];
         if (ch <= ' ' || ch == 0x7f || ch == '\\') {
@@ -337,7 +337,7 @@ static str session_cookie_name(const struct auth_sessions *s) {
 }
 
 // The value of the first cookie named name in a Cookie header, false when there's none.
-static bool session_cookie_value(str header, str name, str *value) {
+bool auth_cookie_value(str header, str name, str *value) {
     str rest = header;
     while (rest.len > 0) {
         size_t semi = str_find(rest, STR(";"));
@@ -389,7 +389,7 @@ static bool session_token_form(str token) {
 }
 
 // The record's key for token: its SHA-256 as base64url.
-STATUS static enum status session_key(str token, struct buf *key, struct error *err) {
+STATUS enum status auth_hash_key(str token, struct buf *key, struct error *err) {
     uint8_t digest[32];
     size_t len = 0;
     if (netclient_crypto_start(err) != status_ok ||
@@ -402,7 +402,7 @@ STATUS static enum status session_key(str token, struct buf *key, struct error *
     return status_ok;
 }
 
-static bool session_service_email(str email) {
+bool auth_sessions_service_email(str email) {
     size_t at = str_find(email, STR("@"));
     if (at == email.len) {
         return false;
@@ -443,7 +443,7 @@ STATUS enum status auth_sessions_start(struct auth_sessions *s, str user, struct
     if (st == status_ok && !found) {
         error_set(err, "there's no user %.*s", (int)user.len, user.ptr);
         st = status_failed;
-    } else if (st == status_ok && session_service_email(u.email)) {
+    } else if (st == status_ok && auth_sessions_service_email(u.email)) {
         error_set(err, "machine/service accounts cannot start human sessions");
         st = status_failed;
     }
@@ -458,7 +458,7 @@ STATUS enum status auth_sessions_start(struct auth_sessions *s, str user, struct
     }
     if (st == status_ok) {
         auth_base64(&token, random, sizeof random, true);
-        st = session_key(buf_str(&token), &key, err);
+        st = auth_hash_key(buf_str(&token), &key, err);
     }
     int64_t now = s->now(s->now_ctx);
     bool done = false;
@@ -519,11 +519,11 @@ STATUS static enum status session_find(struct auth_sessions *s, const struct aut
     *f = (struct session_found){};
     buf_init(&f->key, alloc_heap());
     str token = {};
-    if (!session_cookie_value(req->cookie, session_cookie_name(s), &token) || !session_token_form(token)) {
+    if (!auth_cookie_value(req->cookie, session_cookie_name(s), &token) || !session_token_form(token)) {
         return status_ok;
     }
     f->presented = true;
-    if (session_key(token, &f->key, err) != status_ok) {
+    if (auth_hash_key(token, &f->key, err) != status_ok) {
         return status_failed;
     }
     bool found = false;
@@ -737,7 +737,7 @@ STATUS static enum status session_end(struct auth_sessions *s, const struct auth
 }
 
 // POST /api/auth/sign-out: { success: true }. A callbackURL, in a JSON body or the query, must be one
-// session_callback_ok takes, as Better Auth's origin check required.
+// auth_sessions_callback_ok takes, as Better Auth's origin check required.
 static void session_sign_out(struct auth_sessions *s, const struct auth_server_request *req,
                              struct auth_server_answer *out) {
     if (!session_origin_ok(s, req)) {
@@ -763,7 +763,7 @@ static void session_sign_out(struct auth_sessions *s, const struct auth_server_r
         buf_clear(&callback);
         (void)serve_query_get(req->query, STR("callbackURL"), &callback);
     }
-    bool callback_ok = callback.len == 0 || session_callback_ok(s, buf_str(&callback));
+    bool callback_ok = callback.len == 0 || auth_sessions_callback_ok(s, buf_str(&callback));
     yyjson_doc_free(doc);
     buf_drop(&callback);
     if (!typed) {
@@ -784,7 +784,7 @@ static void session_sign_out(struct auth_sessions *s, const struct auth_server_r
 
 // POST /sign-out, from a form: the session ended, PC sign-in paused for the browser's session, and
 // a redirect to the callbackURL (the form's, else the query's), or to / when it isn't one
-// session_callback_ok takes.
+// auth_sessions_callback_ok takes.
 static void session_sign_out_form(struct auth_sessions *s, const struct auth_server_request *req,
                                   struct auth_server_answer *out) {
     if (!session_origin_ok(s, req)) {
@@ -800,7 +800,7 @@ static void session_sign_out_form(struct auth_sessions *s, const struct auth_ser
         buf_clear(&callback);
         (void)serve_query_get(req->query, STR("callbackURL"), &callback);
     }
-    if (callback.len == 0 || !session_callback_ok(s, buf_str(&callback))) {
+    if (callback.len == 0 || !auth_sessions_callback_ok(s, buf_str(&callback))) {
         buf_clear(&callback);
         buf_put(&callback, STR("/"));
     }
@@ -839,24 +839,25 @@ void auth_sessions_answer(struct auth_sessions *s, enum auth_session_route route
 
 struct session_expired {
     int64_t now_ms;
+    int64_t (*expires_ms)(const void *msg);
     struct buf found; // a line for each expired one: its key (base64url), a space, its version
 };
 
 static bool session_expired_each(void *ctx, str key, uint64_t version, const void *msg) {
     struct session_expired *e = ctx;
-    const struct auth_rec_session *r = msg;
-    if (r->expires_ms <= e->now_ms) {
+    if (e->expires_ms(msg) <= e->now_ms) {
         buf_put(&e->found, key);
         buf_format(&e->found, " %llu\n", (unsigned long long)version);
     }
     return true;
 }
 
-STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *removed, struct error *err) {
+STATUS enum status auth_store_sweep(struct auth_store *store, enum auth_record r, int64_t now_ms,
+                                    int64_t (*expires_ms)(const void *msg), uint32_t *removed, struct error *err) {
     *removed = 0;
-    struct session_expired e = {.now_ms = s->now(s->now_ctx) * 1000};
+    struct session_expired e = {.now_ms = now_ms, .expires_ms = expires_ms};
     buf_init(&e.found, alloc_heap());
-    enum status st = auth_store_each(s->store, auth_record_session, STR(""), session_expired_each, &e, err);
+    enum status st = auth_store_each(store, r, STR(""), session_expired_each, &e, err);
     str rest = buf_str(&e.found);
     while (st == status_ok && rest.len > 0) {
         size_t nl = str_find(rest, STR("\n"));
@@ -867,13 +868,29 @@ STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *remove
         for (size_t i = space + 1; i < line.len; i++) {
             version = version * 10 + (uint64_t)(line.ptr[i] - '0');
         }
-        bool done = false;
-        st = session_put(s, str_slice(line, 0, space), version, nullptr, &done, err);
+        const struct auth_store_put put = {.record = r, .key = str_slice(line, 0, space), .version = version};
+        enum house_result result = HOUSE_DONE;
+        struct buf why;
+        buf_init(&why, alloc_heap());
+        st = auth_store_change(store, &put, 1, &result, &why, err);
+        if (st == status_ok && result == HOUSE_REFUSED) {
+            error_set(err, "the store refused a delete: %.*s", (int)why.len, why.ptr);
+            st = status_failed;
+        }
+        buf_drop(&why);
         // Stale: presented and deleted, or renewed, since the list was read.
-        if (done) {
+        if (st == status_ok && result == HOUSE_DONE) {
             (*removed)++;
         }
     }
     buf_drop(&e.found);
     return st;
+}
+
+static int64_t session_expires_ms(const void *msg) {
+    return ((const struct auth_rec_session *)msg)->expires_ms;
+}
+
+STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *removed, struct error *err) {
+    return auth_store_sweep(s->store, auth_record_session, s->now(s->now_ctx) * 1000, session_expires_ms, removed, err);
 }

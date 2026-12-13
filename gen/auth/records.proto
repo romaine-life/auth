@@ -175,3 +175,20 @@ message Session {
   int64 created_ms = 3;
   int64 updated_ms = 4;
 }
+
+// auth.sign-in: a browser's sign-in at a provider, from its start until the provider sends it back
+// (ten minutes at most), keyed by the SHA-256 (base64url) of the state the provider carries. Its
+// PKCE verifier is only in the browser's cookie, so the log holds nothing that redeems the
+// provider's code.
+message SignIn {
+  // microsoft or google.
+  string provider = 1;
+  // Where the browser goes once signed in: a path here, or a page of a trusted origin.
+  string callback_url = 2;
+  // The PKCE challenge the provider was sent: the SHA-256 (base64url) of the cookie's verifier.
+  string code_challenge = 3;
+  // The nonce the provider's id_token must carry.
+  string nonce = 4;
+  int64 created_ms = 5;
+  int64 expires_ms = 6;
+}

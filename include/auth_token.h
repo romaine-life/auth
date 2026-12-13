@@ -74,6 +74,11 @@ void auth_trust_set_jose_time(struct auth_trust *t, int64_t tolerance_s);
 // Trusts the tokens iss signs whose aud holds audience. Its keys are the JWKS at keys_url (RS256
 // and ES256), read on first need and again when a token names a key it doesn't have.
 void auth_trust_issuer(struct auth_trust *t, str iss, str audience, str keys_url);
+// auth_trust_issuer for an issuer that is one per tenant, as Microsoft's multi-tenant endpoint is
+// ("https://login.microsoftonline.com/{tid}/v2.0", every tenant's keys at keys_url): a token's iss
+// must be iss with the token's own tid claim, a lowercase GUID, in place of "{tid}". The token's
+// issuer (auth_token's iss) is then its tenant's.
+void auth_trust_tenant_issuer(struct auth_trust *t, str iss, str audience, str keys_url);
 // Trusts the tokens signer signs whose aud holds audience; its key is read from it. signer
 // outlives t.
 void auth_trust_signer(struct auth_trust *t, const struct auth_signer *signer, str audience);
