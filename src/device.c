@@ -29,7 +29,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
-#include "auth_device_internal.h"
+#include "device_internal.h"
 
 enum : int64_t {
     DEVICE_ASSERTION_MAX_S = 5 * 60,   // exp - iat, at most

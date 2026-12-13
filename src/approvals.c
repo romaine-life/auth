@@ -23,7 +23,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
-#include "auth_device_internal.h"
+#include "device_internal.h"
 
 enum : int64_t {
     APPROVAL_PENDING_S = 30 * 60,      // an Azure or break-glass request waits this long
