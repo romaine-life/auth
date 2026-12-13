@@ -498,6 +498,13 @@ DECL_RECORD(auth_forgejo_rule, AUTH_FORGEJO_RULE);
     X(list(record(auth_forgejo_rule)), rules, "rules")
 DECL_RECORD(auth_forgejo_config, AUTH_FORGEJO_CONFIG);
 
+// A sign-in provider (signin.c): the client auth is at it, and the file that holds its secret (a
+// Key Vault secret, mounted), read once at start.
+#define AUTH_PROVIDER_CONFIG(X)                                                                                        \
+    X(string, client_id, "client_id")                                                                                  \
+    X(string, client_secret_file, "client_secret_file")
+DECL_RECORD(auth_provider_config, AUTH_PROVIDER_CONFIG);
+
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, bind, "bind")                                                                                            \
@@ -511,7 +518,9 @@ DECL_RECORD(auth_forgejo_config, AUTH_FORGEJO_CONFIG);
     X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
     X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")                                           \
     X(list(string), trusted_origins, "trusted_origins")                                                                \
-    X(string, cookie_domain, "cookie_domain")
+    X(string, cookie_domain, "cookie_domain")                                                                          \
+    X(opt(record(auth_provider_config)), microsoft, "microsoft")                                                       \
+    X(opt(record(auth_provider_config)), google, "google")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 // trusted_origins: the origins ("https://homepage.romaine.life", "http://localhost:5173") a browser
 // page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
@@ -549,8 +558,9 @@ enum auth_record : uint8_t {
     auth_record_break_glass_grant,
     auth_record_agent_device_request,
     auth_record_session,
+    auth_record_sign_in,
 };
-#define AUTH_RECORD_COUNT 10U
+#define AUTH_RECORD_COUNT 11U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -767,8 +777,73 @@ bool auth_sessions_origin_trusted(struct auth_sessions *s, str origin);
 void auth_sessions_cors(struct auth_sessions *s, const struct auth_server_request *req, struct auth_server_answer *out);
 void auth_sessions_answer(struct auth_sessions *s, enum auth_session_route route, const struct auth_server_request *req,
                           struct auth_server_answer *out);
+// Whether url is a page a browser may be sent to after signing in or out: a path here ("/x", never
+// "//" or a backslash), or an absolute URL of a trusted origin; neither with a space, a control
+// character or userinfo.
+bool auth_sessions_callback_ok(struct auth_sessions *s, str url);
 // Deletes every expired session, *removed saying how many.
 STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *removed, struct error *err);
+
+// The value of the first cookie named name in a Cookie header, false when there's none.
+bool auth_cookie_value(str header, str name, str *value);
+// A secret's record key, and a PKCE challenge: its SHA-256 as base64url, appended to key.
+STATUS enum status auth_hash_key(str secret, struct buf *key, struct error *err);
+// Deletes every record of r whose expires_ms(msg) is at or before now_ms, *removed saying how many;
+// one changed since it was listed stays.
+STATUS enum status auth_store_sweep(struct auth_store *store, enum auth_record r, int64_t now_ms,
+                                    int64_t (*expires_ms)(const void *msg), uint32_t *removed, struct error *err);
+// Whether email is in a service account's domain (service.*.romaine.life), which no person signs in
+// with.
+bool auth_sessions_service_email(str email);
+
+// --- Signing in with Microsoft or Google (signin.c, ORD-1174 piece 5) ----------------------------
+
+enum : size_t { AUTH_SIGNIN_PROVIDERS = 2 };
+
+// POSTs form (application/x-www-form-urlencoded) to url, the answer's status and body into *status
+// and body, following no redirect: the host's HTTP client.
+typedef enum status auth_post_fn(void *ctx, str url, str form, uint16_t *status, struct buf *body, struct error *err);
+
+struct auth_signin_provider {
+    str name;          // microsoft or google: its routes' and its accounts' name
+    str client_id;     // the client auth is at it, and its id_tokens' aud
+    str client_secret; // never logged
+    str authorize_url;
+    str token_url;
+    str scope;
+    str prompt; // its default, which a start's ?prompt= replaces
+    str extra;  // more of the authorize URL's query, already escaped ("" for none)
+    bool microsoft; // the email_verified it gives, and its issuer, are Microsoft's
+};
+
+struct auth_signin_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions; // the session a sign-in ends in, and the pages it may land on
+    struct auth_trust *trust;       // the providers' issuers, each with its client id as audience
+    str issuer;                     // auth's own: its redirect_uri and error page
+    const struct auth_signin_provider *providers;
+    size_t provider_count;
+    auth_post_fn *post;
+    void *post_ctx;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_signin_route : uint8_t {
+    auth_signin_start,    // GET or POST /sign-in/<provider>
+    auth_signin_callback, // GET /api/auth/callback/<provider>
+    auth_signin_error,    // GET /api/auth/error
+};
+
+struct auth_signin;
+
+struct auth_signin *auth_signin_new(const struct auth_signin_options *o);
+void auth_signin_free(struct auth_signin *s);
+void auth_signin_set_clock(struct auth_signin *s, auth_clock_fn *now, void *ctx);
+void auth_signin_answer(struct auth_signin *s, enum auth_signin_route route, str provider,
+                        const struct auth_server_request *req, struct auth_server_answer *out);
+// Deletes every sign-in that has expired, *removed saying how many.
+STATUS enum status auth_signin_sweep(struct auth_signin *s, uint32_t *removed, struct error *err);
 
 // serve --config FILE: serves until SIGINT or SIGTERM.
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);

@@ -255,6 +255,8 @@ struct token_issuer {
     struct buf iss;
     struct buf audience;
     struct buf keys_url;
+    // iss names "{tid}": a token's iss must be it with the token's tid claim, a GUID, in its place.
+    bool per_tenant;
     const struct auth_signer *signer; // its key is the signer's, and keys stays empty
     struct token_keyset keys;          // under the trust's lock
     bool read;                          // the keys were read once
@@ -415,6 +417,15 @@ static struct token_issuer *token_trust_add(struct auth_trust *t, str iss, str a
 void auth_trust_issuer(struct auth_trust *t, str iss, str audience, str keys_url) {
     struct token_issuer *i = token_trust_add(t, iss, audience);
     buf_put(&i->keys_url, keys_url);
+}
+
+void auth_trust_tenant_issuer(struct auth_trust *t, str iss, str audience, str keys_url) {
+    if (str_find(iss, STR("{tid}")) == iss.len) {
+        fault("auth: a per-tenant issuer must name {tid}");
+    }
+    struct token_issuer *i = token_trust_add(t, iss, audience);
+    buf_put(&i->keys_url, keys_url);
+    i->per_tenant = true;
 }
 
 void auth_trust_signer(struct auth_trust *t, const struct auth_signer *signer, str audience) {
@@ -619,6 +630,25 @@ struct token_jwt {
     bool unread; // the issuer's keys couldn't be read
 };
 
+// Whether tid is a GUID (lowercase, 8-4-4-4-12) and iss is pattern with it for "{tid}".
+static bool token_tenant_iss(str pattern, str tid, str iss) {
+    if (tid.len != 36) {
+        return false;
+    }
+    for (size_t i = 0; i < tid.len; i++) {
+        char ch = tid.ptr[i];
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? ch != '-' : !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            return false;
+        }
+    }
+    size_t at = str_find(pattern, STR("{tid}"));
+    str head = str_slice(pattern, 0, at);
+    str tail = str_slice(pattern, at + 5, SIZE_MAX);
+    return iss.len == head.len + tid.len + tail.len && str_starts_with(iss, head) && str_ends_with(iss, tail) &&
+           str_eq(str_slice(iss, head.len, tid.len), tid);
+}
+
 // The check of parts j, the token's signing input being input.
 STATUS static enum status token_check_parts(struct auth_trust *t, struct token_jwt *j, str input,
                                                    struct auth_token *out, struct error *err) {
@@ -643,9 +673,11 @@ STATUS static enum status token_check_parts(struct auth_trust *t, struct token_j
         return status_failed;
     }
     str iss = token_json_str(yyjson_obj_get(p, "iss"));
+    str tid = token_json_str(yyjson_obj_get(p, "tid"));
     struct token_issuer *issuer = nullptr;
     for (size_t i = 0; i < t->len && issuer == nullptr; i++) {
-        if (str_eq(buf_str(&t->issuers[i].iss), iss)) {
+        if (t->issuers[i].per_tenant ? token_tenant_iss(buf_str(&t->issuers[i].iss), tid, iss)
+                                     : str_eq(buf_str(&t->issuers[i].iss), iss)) {
             issuer = &t->issuers[i];
         }
     }
@@ -664,7 +696,8 @@ STATUS static enum status token_check_parts(struct auth_trust *t, struct token_j
     if (token_check_payload(t, issuer, p, err) != status_ok) {
         return status_failed;
     }
-    buf_put(&out->iss, buf_str(&issuer->iss));
+    // A per-tenant issuer's token names its tenant's.
+    buf_put(&out->iss, issuer->per_tenant ? iss : buf_str(&issuer->iss));
     struct buf name;
     buf_init(&name, alloc_heap());
     token_flatten(out, &name, p);

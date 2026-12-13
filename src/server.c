@@ -15,6 +15,7 @@
 DECL_DESCRIBE(auth_public_jwk, AUTH_PUBLIC_JWK);
 DECL_DESCRIBE(auth_forgejo_rule, AUTH_FORGEJO_RULE, .deny_unknown = true);
 DECL_DESCRIBE(auth_forgejo_config, AUTH_FORGEJO_CONFIG, .deny_unknown = true);
+DECL_DESCRIBE(auth_provider_config, AUTH_PROVIDER_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
 
 // A signer's key made when the config's file isn't there yet and it says to make one
@@ -38,8 +39,11 @@ struct auth_server {
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
     struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
-    struct auth_sessions *sessions; // a browser's sign-in (session.c)
+    struct auth_sessions *sessions; // a browser's session (session.c)
+    struct auth_trust *providers;   // Microsoft's and Google's id_tokens
+    struct auth_signin *signin;     // signing in with them (signin.c), when the config names one
     struct netclient_client *client; // what server_fetch reads issuers' documents with
+    struct netclient_client *poster; // what server_post redeems a provider's code with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
@@ -222,6 +226,127 @@ STATUS static enum status server_fetch(void *ctx, str url, struct buf *out, stru
     return st;
 }
 
+// A provider's token endpoint: a form POST, never retried and never redirected, so the code and the
+// client secret go only to the URL named.
+STATUS static enum status server_post(void *ctx, str url, str form, uint16_t *status, struct buf *body,
+                                      struct error *err) {
+    struct auth_server *s = ctx;
+    const struct netclient_header headers[] = {{STR("Content-Type"), STR("application/x-www-form-urlencoded")},
+                                               {STR("Accept"), STR("application/json")}};
+    struct netclient_response *r = nullptr;
+    struct netclient_error nerr;
+    if (netclient_send(s->poster,
+                       &(struct netclient_request){.method = STR("POST"),
+                                                   .url = url,
+                                                   .headers = headers,
+                                                   .header_count = sizeof headers / sizeof headers[0],
+                                                   .has_body = true,
+                                                   .body = form,
+                                                   .replay = netclient_replay_never},
+                       &r, &nerr) != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s: %.*s", (int)url.len, url.ptr, (int)why.len, why.ptr);
+        return status_failed;
+    }
+    *status = netclient_response_status(r);
+    enum status st = status_ok;
+    if (netclient_response_read_all(r, body, &nerr) != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s: %.*s", (int)url.len, url.ptr, (int)why.len, why.ptr);
+        st = status_failed;
+    }
+    netclient_response_free(r);
+    return st;
+}
+
+// The providers the config names, their secrets read from their files, trusted in s->providers and
+// signed in with through s->signin.
+STATUS static enum status server_signin(struct auth_server *s, struct error *err) {
+    const struct {
+        const struct auth_provider_config *config;
+        struct auth_signin_provider provider;
+    } named[] = {
+        {s->config.microsoft.some ? &s->config.microsoft.value : nullptr,
+         {.name = STR("microsoft"),
+          .authorize_url = STR("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"),
+          .token_url = STR("https://login.microsoftonline.com/common/oauth2/v2.0/token"),
+          .scope = STR("openid profile email User.Read offline_access"),
+          .prompt = STR("select_account"),
+          .microsoft = true}},
+        {s->config.google.some ? &s->config.google.value : nullptr,
+         {.name = STR("google"),
+          .authorize_url = STR("https://accounts.google.com/o/oauth2/v2/auth"),
+          .token_url = STR("https://oauth2.googleapis.com/token"),
+          .scope = STR("email profile openid"),
+          .extra = STR("include_granted_scopes=true")}},
+    };
+    struct auth_signin_provider providers[AUTH_SIGNIN_PROVIDERS];
+    struct buf secrets[AUTH_SIGNIN_PROVIDERS];
+    size_t count = 0;
+    enum status st = status_ok;
+    s->providers = auth_trust_new(server_fetch, s);
+    for (size_t i = 0; i < sizeof named / sizeof named[0] && st == status_ok; i++) {
+        const struct auth_provider_config *c = named[i].config;
+        if (c == nullptr) {
+            continue;
+        }
+        buf_init(&secrets[count], alloc_heap());
+        str path = buf_str(&c->client_secret_file);
+        if (platform_file_read(path, &secrets[count], err) != status_ok) {
+            st = status_failed;
+        } else if (buf_str(&c->client_id).len == 0 || auth_trim_space(buf_str(&secrets[count])).len == 0) {
+            error_set(err, "the config's %.*s has no client_id or its client secret file is empty",
+                      (int)named[i].provider.name.len, named[i].provider.name.ptr);
+            st = status_failed;
+        }
+        providers[count] = named[i].provider;
+        providers[count].client_id = buf_str(&c->client_id);
+        providers[count].client_secret = auth_trim_space(buf_str(&secrets[count]));
+        count++;
+        if (st != status_ok) {
+            break;
+        }
+        str client_id = buf_str(&c->client_id);
+        if (named[i].provider.microsoft) {
+            // Every tenant's keys at one URL, each tenant its own issuer: a personal account's is
+            // the consumers tenant's.
+            auth_trust_tenant_issuer(s->providers, STR("https://login.microsoftonline.com/{tid}/v2.0"), client_id,
+                                     STR("https://login.microsoftonline.com/common/discovery/v2.0/keys"));
+        } else {
+            auth_trust_issuer(s->providers, STR("https://accounts.google.com"), client_id,
+                              STR("https://www.googleapis.com/oauth2/v3/certs"));
+            auth_trust_issuer(s->providers, STR("accounts.google.com"), client_id,
+                              STR("https://www.googleapis.com/oauth2/v3/certs"));
+        }
+    }
+    if (st == status_ok && count > 0) {
+        s->poster = netclient_client_new(&(struct netclient_options){.dial_ms = 5'000,
+                                                                     .headers_ms = 10'000,
+                                                                     .idle_ms = 5'000,
+                                                                     .give_up_ms = 15'000,
+                                                                     .no_retry = true,
+                                                                     .redirects = netclient_redirects_never});
+        s->signin = auth_signin_new(&(struct auth_signin_options){.store = s->store,
+                                                                  .sessions = s->sessions,
+                                                                  .trust = s->providers,
+                                                                  .issuer = buf_str(&s->config.issuer),
+                                                                  .providers = providers,
+                                                                  .provider_count = count,
+                                                                  .post = server_post,
+                                                                  .post_ctx = s,
+                                                                  .log = server_log_for,
+                                                                  .log_ctx = s});
+    }
+    // auth_signin_new keeps its own copies; these are wiped.
+    for (size_t i = 0; i < count; i++) {
+        if (secrets[i].cap > 0) {
+            memset(secrets[i].ptr, 0, secrets[i].cap);
+        }
+        buf_drop(&secrets[i]);
+    }
+    return st;
+}
+
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
     *out = nullptr;
     struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
@@ -253,7 +378,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                  .log_ctx = s});
     // Forgejo is read only when a job's token names a key not read yet: a few seconds a phase, so a
     // job waiting on a Forgejo that's down hears so in about as long as TypeScript's 5 s.
-    if (s->config.forgejo_actions.some) {
+    if (s->config.forgejo_actions.some || s->config.microsoft.some || s->config.google.some) {
         s->client = netclient_client_new(&(struct netclient_options){
             .dial_ms = 5'000, .headers_ms = 5'000, .idle_ms = 5'000, .give_up_ms = 10'000});
     }
@@ -264,6 +389,10 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                     .cookie_domain = buf_str(&s->config.cookie_domain),
                                                                     .log = server_log_for,
                                                                     .log_ctx = s});
+    if (server_signin(s, err) != status_ok) {
+        auth_server_free(s);
+        return status_failed;
+    }
     s->forgejo = auth_forgejo_new(&(struct auth_forgejo_options){
         .config = s->config.forgejo_actions.some ? &s->config.forgejo_actions.value : nullptr,
         .ssh_ca = s->ssh_ca,
@@ -281,6 +410,10 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_devices_set_clock(s->devices, now, ctx);
     auth_forgejo_set_clock(s->forgejo, now, ctx);
     auth_sessions_set_clock(s->sessions, now, ctx);
+    auth_trust_set_clock(s->providers, now, ctx);
+    if (s->signin != nullptr) {
+        auth_signin_set_clock(s->signin, now, ctx);
+    }
 }
 
 void auth_server_free(struct auth_server *s) {
@@ -291,9 +424,14 @@ void auth_server_free(struct auth_server *s) {
         serve_stop(&s->http);
     }
     auth_forgejo_free(s->forgejo);
+    auth_signin_free(s->signin);
+    auth_trust_free(s->providers);
     auth_sessions_free(s->sessions);
     if (s->client != nullptr) {
         netclient_client_free(s->client);
+    }
+    if (s->poster != nullptr) {
+        netclient_client_free(s->poster);
     }
     auth_devices_free(s->devices);
     auth_trust_free(s->users);
@@ -411,6 +549,31 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         out->allow = post ? STR("POST") : STR("GET, HEAD");
         if (post ? str_eq(method, STR("POST")) : get) {
             auth_sessions_answer(s->sessions, session_routes[session_route].route, req, out);
+            return;
+        }
+        get = false;
+    } else if (str_starts_with(path, STR("/sign-in/")) || str_starts_with(path, STR("/api/auth/callback/")) ||
+               str_eq(path, STR("/api/auth/error"))) {
+        // Signing in with a provider: the start by GET (a link) or POST (the sign-in page's
+        // buttons), the provider's answer and the error page by GET.
+        bool start = str_starts_with(path, STR("/sign-in/"));
+        bool error_page = str_eq(path, STR("/api/auth/error"));
+        str provider = error_page ? STR("")
+                                  : str_slice(path, start ? sizeof "/sign-in/" - 1 : sizeof "/api/auth/callback/" - 1,
+                                              path.len);
+        out->allow = start ? STR("GET, HEAD, POST") : STR("GET, HEAD");
+        if (get || (start && str_eq(method, STR("POST")))) {
+            if (s->signin == nullptr && !error_page) {
+                out->status = 503;
+                out->content_type = text;
+                buf_put(&out->body, STR("sign-in with a provider isn't set up here\n"));
+                return;
+            }
+            auth_signin_answer(s->signin,
+                               start        ? auth_signin_start
+                               : error_page ? auth_signin_error
+                                            : auth_signin_callback,
+                               provider, req, out);
             return;
         }
         get = false;
@@ -554,21 +717,38 @@ void auth_server_url(const struct auth_server *s, struct buf *out) {
     serve_url(&s->http, out);
 }
 
-// Deletes the expired sessions, saying how many when there were any; a store that fails is logged and
-// tried again at the next sweep.
-static void server_sweep(struct auth_server *s) {
-    uint32_t removed = 0;
-    struct error err;
-    if (auth_sessions_sweep(s->sessions, &removed, &err) != status_ok) {
-        const struct logline_field fields[] = {{STR("error"), str_from(err.text)}};
-        server_log(s, logline_level_error, STR("session sweep failed"), fields, 1);
+// Deletes one kind of expired record, saying how many when there were any; a store that fails is
+// logged and tried again at the next sweep.
+static void server_sweep_one(struct auth_server *s, const char *what, enum status st, uint32_t removed,
+                             const struct error *err) {
+    struct buf msg;
+    buf_init(&msg, alloc_heap());
+    if (st != status_ok) {
+        buf_format(&msg, "%s sweep failed", what);
+        const struct logline_field fields[] = {{STR("error"), str_from(err->text)}};
+        server_log(s, logline_level_error, buf_str(&msg), fields, 1);
     } else if (removed > 0) {
+        buf_format(&msg, "expired %ss removed", what);
         struct buf n;
         buf_init(&n, alloc_heap());
         buf_format(&n, "%u", removed);
         const struct logline_field fields[] = {{STR("removed"), buf_str(&n)}};
-        server_log(s, logline_level_info, STR("expired sessions removed"), fields, 1);
+        server_log(s, logline_level_info, buf_str(&msg), fields, 1);
         buf_drop(&n);
+    }
+    buf_drop(&msg);
+}
+
+// Deletes the expired sessions and sign-ins.
+static void server_sweep(struct auth_server *s) {
+    uint32_t removed = 0;
+    struct error err;
+    enum status st = auth_sessions_sweep(s->sessions, &removed, &err);
+    server_sweep_one(s, "session", st, removed, &err);
+    if (s->signin != nullptr) {
+        removed = 0;
+        st = auth_signin_sweep(s->signin, &removed, &err);
+        server_sweep_one(s, "sign-in", st, removed, &err);
     }
 }
 

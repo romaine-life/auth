@@ -175,7 +175,11 @@ take a token and sign out from their pages, beside the issuer's own and the mana
 for romaine.life they are the TypeScript service's list: the homepage, workout, investing, diagrams,
 tank, fzt-frontend and glimmung origins, and `http://localhost:3000`, `:5173` and `:5500`.
 `cookie_domain` is the session cookie's Domain, `romaine.life` there, so every app under it shares
-the sign-in; `""` keeps the cookie to the issuer's host. So far it answers
+the sign-in; `""` keeps the cookie to the issuer's host.
+`microsoft` and `google` each name a sign-in provider, `{"client_id": "...", "client_secret_file":
+"..."}`, the secret being the file's content (Key Vault's, mounted), read once at start; a provider
+named whose file is missing or blank stops the server, and one not named isn't offered (503). So
+far it answers
 `/health`, `/ready`, `/metrics` (Prometheus: answers by status class),
 `/.well-known/openid-configuration`, and its keys at `/.well-known/jwks.json` and `/api/auth/jwks`
 (the TypeScript service's two paths).
@@ -194,6 +198,25 @@ it are Better Auth's: `GET /api/auth/get-session` (`{session, user}`, or `null`)
 `/api/auth/*` answer carries CORS headers that echo the request's Origin only when it is trusted.
 A managed origin is a pattern `https://*.<labels>`, whose `*` is exactly one label of `[a-z0-9-]`. Each request is one logline `request` line with its method,
 path (never the query, which can carry a code), status and time. It stops on SIGINT or SIGTERM.
+
+### Signing in with Microsoft or Google (`src/signin.c`)
+
+`GET /sign-in/microsoft` (or `google`), with `callbackURL`, a path here or a page of a trusted
+origin, sends the browser to the provider; a `POST` there (the sign-in page's buttons) lands on `/`,
+and `prompt` is passed on. The provider sends it back to `/api/auth/callback/<provider>`, where
+the code is redeemed (with PKCE, never following a redirect) and the provider's id_token checked in
+full: its signature by the provider's published keys, `iss` (Microsoft's per tenant, with the
+token's own `tid`), `aud` (our client id), `exp` and the sign-in's `nonce`. An account of the
+provider's `sub` is its user's; otherwise a user of the same email is linked only when both the
+provider and the user say the email is verified, and otherwise a new user is made, `pending` until
+an admin approves them. Then a session starts and the browser goes to its `callbackURL`; a sign-in
+that fails goes to `/api/auth/error?error=<code>`, Better Auth's codes.
+
+A sign-in in flight is an `auth.sign-in` record keyed by the SHA-256 of its `state`, used once and
+for ten minutes at most, and a host-only cookie, `__Secure-better-auth.state`, holding its PKCE
+verifier, which only that browser has; the record holds only the verifier's challenge. Expired
+ones are swept with the sessions. The code, the state, the verifier and the provider's tokens are
+never logged or kept.
 
 ### Its signing key in the cloud: `romaine-auth make-key`
 
@@ -215,7 +238,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request` and `auth.session`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session` and `auth.sign-in`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

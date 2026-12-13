@@ -677,3 +677,68 @@ TEST(keys_that_cant_be_read_are_said_apart_from_a_bad_token) {
     (void)psa_destroy_key(key);
     buf_drop(&k.jwks);
 }
+
+// Microsoft's multi-tenant issuer: one per tenant, every tenant's keys in one set.
+TEST(a_per_tenant_issuer_takes_only_its_own_tenants_iss) {
+    struct issuer_keys k = {};
+    psa_key_id_t key = 0;
+    struct auth_trust *t = bao_trust(&k, &key);
+    auth_trust_tenant_issuer(t, STR("https://login.example/{tid}/v2.0"), STR("client-1"),
+                             STR("https://bao.example/v1/identity/oidc/.well-known/keys")); // the test fetch's one set
+    static const struct {
+        const char *iss;
+        const char *tid;
+        bool taken;
+    } cases[] = {
+        {"https://login.example/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0", "9188040d-6c67-4c5b-b112-36a304b66dad", true},
+        // another tenant's iss than its tid
+        {"https://login.example/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0", "9188040d-6c67-4c5b-b112-36a304b66dad", false},
+        // the template itself, or a tid that isn't a GUID
+        {"https://login.example/{tid}/v2.0", "{tid}", false},
+        {"https://login.example/common/v2.0", "common", false},
+        {"https://login.example/9188040D-6C67-4C5B-B112-36A304B66DAD/v2.0", "9188040D-6C67-4C5B-B112-36A304B66DAD", false},
+        {"https://login.example/9188040d-6c67-4c5b-b112-36a304b66da/v2.0", "9188040d-6c67-4c5b-b112-36a304b66da", false},
+        {"https://login.example/9188040d/6c67-4c5b-b112-36a304b66dad/v2.0", "9188040d/6c67-4c5b-b112-36a304b66dad", false},
+        // more around it
+        {"https://login.example/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0/x", "9188040d-6c67-4c5b-b112-36a304b66dad", false},
+        {"https://evil.login.example/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0", "9188040d-6c67-4c5b-b112-36a304b66dad", false},
+        // no tid
+        {"https://login.example/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0", "", false},
+    };
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct buf payload;
+    buf_init(&payload, alloc_heap());
+    struct buf jwt;
+    buf_init(&jwt, alloc_heap());
+    struct error err;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        buf_clear(&payload);
+        buf_format(&payload, "{\"iss\":\"%s\",\"sub\":\"s\",\"aud\":\"client-1\",\"exp\":1800000300", cases[i].iss);
+        if (cases[i].tid[0] != '\0') {
+            buf_format(&payload, ",\"tid\":\"%s\"", cases[i].tid);
+        }
+        buf_put_byte(&payload, '}');
+        es256(key, buf_str(&payload), &jwt);
+        bool taken = auth_trust_check(t, buf_str(&jwt), &token, &err) == status_ok;
+        if (taken != cases[i].taken) {
+            (void)fprintf(stderr, "case %zu: %s\n", i, taken ? "taken" : err.text);
+        }
+        CHECK(taken == cases[i].taken);
+        if (taken) {
+            CHECK_STR_EQ(buf_str(&token.iss), str_from(cases[i].iss));
+        }
+    }
+    // Its audience is its own: a tenant's token for another client is refused.
+    buf_clear(&payload);
+    buf_put(&payload, STR("{\"iss\":\"https://login.example/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0\",\"sub\":\"s\","
+                          "\"aud\":\"source\",\"tid\":\"9188040d-6c67-4c5b-b112-36a304b66dad\",\"exp\":1800000300}"));
+    es256(key, buf_str(&payload), &jwt);
+    CHECK(auth_trust_check(t, buf_str(&jwt), &token, &err) == status_failed);
+    (void)psa_destroy_key(key);
+    buf_drop(&jwt);
+    buf_drop(&payload);
+    auth_token_drop(&token);
+    auth_trust_free(t);
+    buf_drop(&k.jwks);
+}

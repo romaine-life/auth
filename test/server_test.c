@@ -574,3 +574,80 @@ TEST(the_release_certificate_route_and_its_config) {
     remove_store(buf_str(&key));
     buf_drop(&key);
 }
+
+// Signing in with a provider: without one in the config its routes say so (503); a provider's
+// secret file must be there and hold something, or the server stops; with one, its start sends the
+// browser to the provider.
+TEST(the_sign_in_routes_and_the_providers_config) {
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"microsoft\":{\"client_id\":\"c\",\"client_secret_file\":\"f\",\"tenant\":\"common\"}}",
+                         &why),
+             status_failed);
+    buf_drop(&why);
+
+    struct buf key;
+    test_file("auth-server-signin.pem", &key);
+    struct buf secret;
+    test_file("auth-server-signin-secret", &secret);
+    remove_store(buf_str(&key));
+    struct error err;
+    (void)platform_file_remove(buf_str(&secret), &err);
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    answer(s, "GET", "/sign-in/microsoft", &a);
+    CHECK_EQ(a.status, 503U);
+    answer(s, "POST", "/sign-in/google", &a);
+    CHECK_EQ(a.status, 503U);
+    answer(s, "GET", "/api/auth/callback/microsoft", &a);
+    CHECK_EQ(a.status, 503U);
+    answer(s, "GET", "/api/auth/error", &a);
+    CHECK_EQ(a.status, 200U);
+    answer(s, "PUT", "/sign-in/google", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("GET, HEAD, POST"));
+    answer(s, "POST", "/api/auth/callback/google", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("GET, HEAD"));
+    auth_server_free(s);
+
+    // Named, and its secret's file missing or blank: the server stops.
+    struct buf extra;
+    buf_init(&extra, alloc_heap());
+    buf_put(&extra, STR(",\"microsoft\":{\"client_id\":\"ms-client\",\"client_secret_file\":"));
+    auth_json_string(&extra, buf_str(&secret));
+    buf_put(&extra, STR("}"));
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s == nullptr);
+    CHECK_EQ(platform_file_write(buf_str(&secret), STR(" \n"), &err), status_ok);
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s == nullptr);
+    CHECK(str_find(str_from(err.text), STR("client secret file is empty")) < strlen(err.text));
+
+    // There: Microsoft's start sends the browser on; Google, not named, isn't set up.
+    CHECK_EQ(platform_file_write(buf_str(&secret), STR("the-secret\n"), &err), status_ok);
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s != nullptr);
+    answer(s, "GET", "/sign-in/microsoft", &a);
+    CHECK_EQ(a.status, 302U);
+    CHECK(str_find(buf_str(&a.fields),
+                   STR("Location: https://login.microsoftonline.com/common/oauth2/v2.0/authorize?response_type=code"
+                       "&client_id=ms-client&")) < a.fields.len);
+    CHECK(str_find(buf_str(&a.fields), STR("redirect_uri=https%3A%2F%2Fauth.example%2Fapi%2Fauth%2Fcallback%2Fmicrosoft")) <
+          a.fields.len);
+    CHECK(str_find(buf_str(&a.fields), STR("the-secret")) == a.fields.len);
+    answer(s, "GET", "/sign-in/google", &a);
+    CHECK_EQ(a.status, 503U);
+    auth_server_free(s);
+
+    auth_server_answer_drop(&a);
+    buf_drop(&extra);
+    (void)platform_file_remove(buf_str(&secret), &err);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&secret);
+    buf_drop(&key);
+}
