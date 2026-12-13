@@ -171,6 +171,19 @@ isn't there; `store` is the folder of its records (below); `log` is a logline fi
 (the TypeScript service's two paths). Each request is one logline `request` line with its method,
 path (never the query, which can carry a code), status and time. It stops on SIGINT or SIGTERM.
 
+### Its signing key in the cloud: `romaine-auth make-key`
+
+`romaine-auth make-key --vault URL --secret NAME --tenant ID --client ID --token-file PATH` makes the
+cloud server's RS256 key inside a pod and writes it straight to Key Vault as a PEM secret, so no
+session, person or file outside the pod ever holds it. A one-shot Job in the deploy runs it as a
+workload identity: it signs in to Entra ID with the pod's projected token (`--token-file`) as a
+client assertion, asks the vault whether the secret is there, and writes it only when it isn't.
+A secret already there, or deleted but still recoverable, stops it, since a new key would leave
+every app holding tokens it can no longer check. Its one line of output names the new key's kid,
+never anything of the key. The identity may set secrets in the vault only until the key exists
+(ORD-1174). The server then reads the key through the vault's ExternalSecret, mounted at its
+`signer_key`.
+
 ### Its records
 
 auth keeps its records in the house's records layer (ix/house), not in a database of its own: in
