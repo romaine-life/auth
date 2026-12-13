@@ -55,6 +55,21 @@ static const char pages_icon_key[] = {
 static const char pages_icon_clock[] = {
 #embed "../assets/icon-clock.svg"
 };
+static const char pages_iris_mini[] = {
+#embed "../assets/iris-mini.svg"
+};
+static const char pages_admin_html[] = {
+#embed "../assets/admin.html"
+};
+static const char pages_admin_test_slot[] = {
+#embed "../assets/admin-test-slot.js"
+};
+static const char pages_admin_bot_token[] = {
+#embed "../assets/admin-bot-token.js"
+};
+static const char pages_admin_service_token[] = {
+#embed "../assets/admin-service-token.js"
+};
 
 #define PAGES_ASSET(name) ((str){(name), sizeof(name)})
 #define PAGES_TITLE "Voight-Kampff — auth.romaine.life"
@@ -62,6 +77,7 @@ static const char pages_icon_clock[] = {
 struct auth_pages {
     struct auth_store *store;
     struct auth_sessions *sessions;
+    struct auth_trust *users; // the admin console takes an admin bearer token too
     struct buf issuer;   // the claims' iss, with no trailing slash
     struct buf code_url; // PC sign-in's code on the PC host, or "" when PC sign-in isn't served
     auth_devices_log_fn *log;
@@ -70,7 +86,8 @@ struct auth_pages {
 
 struct auth_pages *auth_pages_new(const struct auth_pages_options *o) {
     struct auth_pages *p = ALLOC(alloc_heap(), struct auth_pages, 1);
-    *p = (struct auth_pages){.store = o->store, .sessions = o->sessions, .log = o->log, .log_ctx = o->log_ctx};
+    *p = (struct auth_pages){
+        .store = o->store, .sessions = o->sessions, .users = o->users, .log = o->log, .log_ctx = o->log_ctx};
     buf_init(&p->issuer, alloc_heap());
     str issuer = o->issuer;
     while (issuer.len > 0 && issuer.ptr[issuer.len - 1] == '/') {
@@ -165,8 +182,8 @@ static void pages_fill(struct buf *out, str tmpl, const struct pages_field *fiel
     }
 }
 
-// The shell around main, as the answer.
-static void pages_page(struct auth_server_answer *out, str title, str main) {
+// The shell around main, with scripts after its footer, as the answer.
+static void pages_page(struct auth_server_answer *out, str title, str main, str scripts) {
     str build = buildinfo_tag();
     const struct pages_field fields[] = {
         {"title", title},
@@ -174,6 +191,7 @@ static void pages_page(struct auth_server_answer *out, str title, str main) {
         {"main", main},
         {"build", build.len > 0 ? build : STR("dev")},
         {"script", PAGES_ASSET(pages_script)},
+        {"scripts", scripts},
     };
     out->status = 200;
     out->content_type = STR("text/html; charset=utf-8");
@@ -550,6 +568,7 @@ static void pages_dashboard(struct auth_pages *p, const struct auth_signed_in *i
         (void)snprintf(granted_count, sizeof granted_count, "%zu", granted);
         (void)snprintf(app_count, sizeof app_count, "%zu", sizeof pages_apps / sizeof pages_apps[0]);
         const struct pages_field fields[] = {
+            {"iris_mini", PAGES_ASSET(pages_iris_mini)},
             {"name", u->name},
             {"email", u->email},
             {"id", buf_str(&in->user)},
@@ -578,9 +597,342 @@ static void pages_dashboard(struct auth_pages *p, const struct auth_signed_in *i
         pages_fill(&main, PAGES_ASSET(pages_dashboard_html), fields, sizeof fields / sizeof fields[0]);
         buf_put(&title, u->name);
         buf_put(&title, STR(" — Voight-Kampff"));
-        pages_page(out, buf_str(&title), buf_str(&main));
+        pages_page(out, buf_str(&title), buf_str(&main), STR(""));
     }
     buf_drop(&accounts.rows);
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+}
+
+// ---- the admin console (piece 8c)
+
+// A card on the console, and what it is ordered by: people newest first, devices by name.
+struct pages_card {
+    int64_t created_ms;
+    struct buf key; // a person's id and email ("id\nemail"), or a device's name
+    struct buf html;
+};
+
+struct pages_cards {
+    struct pages_card *items;
+    size_t len, cap;
+};
+
+static struct pages_card *pages_card_add(struct pages_cards *c) {
+    if (c->len == c->cap) {
+        size_t cap = c->cap == 0 ? 16 : c->cap * 2;
+        c->items = c->cap == 0 ? ALLOC(alloc_heap(), struct pages_card, cap)
+                               : ALLOC_RESIZE(alloc_heap(), c->items, c->cap, cap);
+        c->cap = cap;
+    }
+    struct pages_card *card = &c->items[c->len++];
+    *card = (struct pages_card){};
+    buf_init(&card->key, alloc_heap());
+    buf_init(&card->html, alloc_heap());
+    return card;
+}
+
+static void pages_cards_drop(struct pages_cards *c) {
+    for (size_t i = 0; i < c->len; i++) {
+        buf_drop(&c->items[i].key);
+        buf_drop(&c->items[i].html);
+    }
+    if (c->items != nullptr) {
+        ALLOC_DROP(alloc_heap(), c->items, c->cap);
+    }
+}
+
+// Whether card a goes before card b: by created_ms, newest first, or by key when by_key.
+static bool pages_card_before(const struct pages_card *a, const struct pages_card *b, bool by_key) {
+    if (!by_key) {
+        return a->created_ms > b->created_ms;
+    }
+    str x = buf_str(&a->key), y = buf_str(&b->key);
+    for (size_t i = 0; i < x.len && i < y.len; i++) {
+        if (x.ptr[i] != y.ptr[i]) {
+            return (unsigned char)x.ptr[i] < (unsigned char)y.ptr[i];
+        }
+    }
+    return x.len < y.len;
+}
+
+static void pages_cards_sort(struct pages_cards *c, bool by_key) {
+    for (size_t i = 1; i < c->len; i++) {
+        struct pages_card card = c->items[i];
+        size_t at = i;
+        while (at > 0 && pages_card_before(&card, &c->items[at - 1], by_key)) {
+            c->items[at] = c->items[at - 1];
+            at--;
+        }
+        c->items[at] = card;
+    }
+}
+
+static void pages_option(struct buf *out, const char *value, const char *label, str role) {
+    buf_format(out, "<option value=\"%s\" %s>%s</option>", value, str_eq(role, str_from(value)) ? "selected" : "",
+               label);
+}
+
+static bool pages_user_each(void *ctx, str key, uint64_t version, const void *msg) {
+    (void)version;
+    struct pages_cards *c = ctx;
+    const struct auth_rec_user *u = msg;
+    struct pages_card *card = pages_card_add(c);
+    card->created_ms = u->created_ms;
+    buf_put(&card->key, key);
+    buf_put_byte(&card->key, '\n');
+    buf_put(&card->key, u->email);
+    struct buf *h = &card->html;
+    buf_put(h, STR("\n                  <form class=\"admin-card\" method=\"POST\" action=\"/admin/users/"));
+    pages_escape(h, key);
+    buf_put(h, STR("\">\n                    <div class=\"admin-head\">\n"
+                   "                      <span class=\"email\">"));
+    pages_escape(h, u->email);
+    buf_put(h, STR("</span>\n                      <span class=\"since\">"));
+    pages_date(h, u->created_ms, false);
+    buf_put(h, STR("</span>\n                    </div>\n                    <div class=\"admin-grid\">\n"
+                   "                      <label>Name</label>\n                      <input name=\"name\" value=\""));
+    pages_escape(h, u->name);
+    buf_put(h, STR("\" />\n                      <label>Role</label>\n                      <select name=\"role\">\n"
+                   "                        "));
+    if (auth_sessions_service_email(u->email)) {
+        pages_option(h, "service", "machine / service", u->role);
+        pages_option(h, "pending", "disabled", u->role);
+    } else {
+        buf_put(h, STR("\n                          "));
+        pages_option(h, "user", "citizen", u->role);
+        buf_put(h, STR("\n                          "));
+        pages_option(h, "admin", "blade runner", u->role);
+    }
+    buf_put(h, STR("\n                      </select>\n                      <label>Apps</label>\n"
+                   "                      <textarea name=\"apps\" rows=\"2\">"));
+    pages_escape(h, u->apps);
+    buf_put(h, STR("</textarea>\n                    </div>\n                    <div class=\"admin-actions\">\n"
+                   "                      <button class=\"admin-btn\" type=\"submit\">Update</button>\n"
+                   "                    </div>\n                  </form>\n                "));
+    return true;
+}
+
+// The live devices, each with its person's email; a device whose person is gone isn't shown.
+struct pages_devices {
+    const struct pages_cards *users;
+    struct pages_cards cards;
+};
+
+static bool pages_device_each(void *ctx, str key, uint64_t version, const void *msg) {
+    (void)version;
+    struct pages_devices *d = ctx;
+    const struct auth_rec_device *dev = msg;
+    str email = {};
+    bool found = false;
+    for (size_t i = 0; i < d->users->len && !found; i++) {
+        str k = buf_str(&d->users->items[i].key);
+        size_t nl = str_find(k, STR("\n"));
+        if (str_eq(str_slice(k, 0, nl), dev->user)) {
+            email = str_slice(k, nl + 1, SIZE_MAX);
+            found = true;
+        }
+    }
+    if (dev->revoked_ms != 0 || !found) {
+        return true;
+    }
+    struct pages_card *card = pages_card_add(&d->cards);
+    buf_put(&card->key, dev->name);
+    struct buf *h = &card->html;
+    buf_put(h, STR("\n                  <form class=\"admin-card\" method=\"POST\" action=\"/admin/devices/"));
+    pages_escape(h, key);
+    buf_put(h, STR("/revoke\">\n                    <div class=\"admin-head\">\n"
+                   "                      <span class=\"email\">"));
+    pages_escape(h, dev->name);
+    buf_put(h, STR(" · "));
+    pages_escape(h, email);
+    buf_put(h, STR("</span>\n                      <span class=\"since\">"));
+    pages_date(h, dev->created_ms, false);
+    buf_put(h, STR("</span>\n                    </div>\n                    <div class=\"admin-grid\">\n"
+                   "                      <label>Last used</label>\n                      <span>"));
+    if (dev->last_used_ms != 0) {
+        pages_date(h, dev->last_used_ms, true);
+        buf_put(h, STR(" UTC"));
+    } else {
+        buf_put(h, STR("never"));
+    }
+    buf_put(h, STR("</span>\n                    </div>\n                    <div class=\"admin-actions\">\n"
+                   "                      <button class=\"admin-btn\" type=\"submit\">Revoke</button>\n"
+                   "                    </div>\n                  </form>\n                "));
+    return true;
+}
+
+static void pages_cards_put(const struct pages_cards *c, const char *empty, struct buf *out) {
+    if (c->len == 0) {
+        buf_format(out, "<div class=\"empty\">%s</div>", empty);
+        return;
+    }
+    buf_put(out, STR("<div class=\"admin-list\">\n                "));
+    for (size_t i = 0; i < c->len; i++) {
+        buf_put(out, buf_str(&c->items[i].html));
+    }
+    buf_put(out, STR("\n              </div>"));
+}
+
+// testSlotModelApprovalSection: with ?intent=test-slot-model, the grant the link asks an admin for,
+// read as the grant route reads its body, or why it can't be.
+static void pages_tank_section(const struct auth_server_request *req, struct buf *out) {
+    static const char *const names[] = {"session_id", "session_scope", "mode",   "provider",
+                                        "model",      "effort",        "low_model", "low_effort",
+                                        "reason",     "request_event_id", "ttl_seconds"};
+    struct buf value, json;
+    buf_init(&value, alloc_heap());
+    buf_init(&json, alloc_heap());
+    if (!serve_query_get(req->query, STR("intent"), &value) ||
+        !str_eq(auth_trim_space(buf_str(&value)), STR("test-slot-model"))) {
+        buf_drop(&json);
+        buf_drop(&value);
+        return;
+    }
+    struct auth_json j;
+    auth_json_begin(&j, &json);
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        buf_clear(&value);
+        (void)serve_query_get(req->query, str_from(names[i]), &value);
+        auth_json_str(&j, names[i], buf_str(&value));
+    }
+    auth_json_end(&j);
+    yyjson_alc alc;
+    auth_yyjson_alc(&alc);
+    yyjson_doc *doc = yyjson_read_opts((char *)json.ptr, json.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    struct auth_admin_grant g = {};
+    const char *bad = auth_admin_grant_read(yyjson_doc_get_root(doc), &g);
+    buf_put(out, STR("\n      <section class=\"section col-span-2\">\n        <div class=\"section-head\">\n"
+                     "          <span class=\"title\"><span class=\"sigil\">//</span>Test-slot model</span>\n"));
+    if (bad != nullptr) {
+        buf_put(out, STR("          <span class=\"count\">invalid request</span>\n        </div>\n"
+                         "        <div class=\"section-body\">\n          <div class=\"admin-card\">\n"
+                         "            <p class=\"bot-token-lede\">"));
+        pages_escape(out, str_from(bad));
+        buf_put(out, STR("</p>\n          </div>\n        </div>\n      </section>\n    "));
+    } else {
+        // Math.round(ttl / 60).
+        buf_format(out, "        <span class=\"count\">%lldm grant</span>\n      </div>\n",
+                   (long long)((g.ttl + 30) / 60));
+        buf_put(out, STR("      <div class=\"section-body\">\n        <div\n          class=\"admin-card\"\n"
+                         "          id=\"test-slot-model-card\"\n"));
+        const struct {
+            const char *attr;
+            str value;
+        } data[] = {{"session-id", g.session_id}, {"session-scope", g.scope},     {"mode", g.mode},
+                    {"provider", g.provider},     {"model", g.model},             {"effort", g.effort},
+                    {"low-model", g.low_model},   {"low-effort", g.low_effort},   {"reason", g.reason},
+                    {"request-event-id", g.event}};
+        for (size_t i = 0; i < sizeof data / sizeof data[0]; i++) {
+            buf_format(out, "          data-%s=\"", data[i].attr);
+            pages_escape(out, data[i].value);
+            buf_put(out, STR("\"\n"));
+        }
+        buf_format(out, "          data-ttl-seconds=\"%lld\"\n        >\n", (long long)g.ttl);
+        buf_put(out, STR("          <div class=\"admin-head\">\n            <span class=\"email\">"));
+        pages_escape(out, g.model);
+        buf_put(out, STR(" / "));
+        pages_escape(out, g.effort);
+        buf_put(out, STR("</span>\n            <span class=\"since\">"));
+        pages_escape(out, g.scope);
+        buf_put(out, STR(" / session "));
+        pages_escape(out, g.session_id);
+        buf_put(out, STR("</span>\n          </div>\n          <p class=\"bot-token-lede\">\n"
+                         "            Approve this Tank test-slot session to use a model or reasoning\n"
+                         "            effort above the low-cost baseline. The baseline for this request is\n"
+                         "            <code>"));
+        pages_escape(out, g.low_model);
+        buf_put(out, STR("</code> / <code>"));
+        pages_escape(out, g.low_effort);
+        buf_put(out, STR("</code>.\n            auth will mint a short-lived service JWT internally, call Tank's\n"
+                         "            grant endpoint, and return only the grant status here.\n          </p>\n"
+                         "          "));
+        if (g.reason.len > 0) {
+            buf_put(out, STR("<p class=\"bot-token-lede\"><code>reason</code> "));
+            pages_escape(out, g.reason);
+            buf_put(out, STR("</p>"));
+        }
+        buf_put(out, STR("\n          <div class=\"admin-actions\">\n"
+                         "            <button class=\"admin-btn\" id=\"approve-test-slot-model\" type=\"button\">\n"
+                         "              Approve test-slot model\n            </button>\n          </div>\n"
+                         "          <div class=\"bot-token-result\" id=\"test-slot-model-result\" "
+                         "style=\"display:none\">\n"
+                         "            <div class=\"bot-token-meta\" id=\"test-slot-model-meta\"></div>\n"
+                         "          </div>\n"
+                         "          <div class=\"bot-token-error\" id=\"test-slot-model-error\" style=\"display:none\">"
+                         "</div>\n        </div>\n      </div>\n    </section>\n  "));
+    }
+    yyjson_doc_free(doc);
+    buf_drop(&json);
+    buf_drop(&value);
+}
+
+// GET /admin: an admin's console. Signed out, the browser signs in first and comes back here; a
+// person who isn't an admin is refused.
+static void pages_admin(struct auth_pages *p, const struct auth_server_request *req, struct auth_server_answer *out) {
+    struct buf user, email, flash, tank, users_html, devices_html, main, scripts, back;
+    struct buf *bufs[] = {&user, &email, &flash, &tank, &users_html, &devices_html, &main, &scripts, &back};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    struct pages_cards users = {};
+    struct pages_devices devices = {.users = &users};
+    struct error err;
+    uint16_t gate = auth_admin_gate(p->store, p->sessions, p->users, req, out, &user, &email, &err);
+    if (gate == 302) {
+        // adminLoginRedirectPath: PC sign-in first, then back to this same page.
+        buf_put(&back, req->path);
+        if (req->query.len > 0) {
+            buf_put_byte(&back, '?');
+            buf_put(&back, req->query);
+        }
+        buf_put(&main, STR("/pc-sign-in?callbackURL="));
+        auth_query_escape(&main, buf_str(&back));
+        pages_redirect(out, buf_str(&main));
+    } else if (gate == 403) {
+        pages_text(out, 403, STR("forbidden"));
+    } else if (gate != 0 ||
+               auth_store_each(p->store, auth_record_user, STR(""), pages_user_each, &users, &err) != status_ok ||
+               auth_store_each(p->store, auth_record_device, STR(""), pages_device_each, &devices, &err) !=
+                   status_ok) {
+        pages_log(p, "the admin console failed", str_from(err.text));
+        pages_text(out, 500, STR("internal error\n"));
+    } else {
+        pages_cards_sort(&users, false);
+        pages_cards_sort(&devices.cards, true);
+        pages_cards_put(&users, "no subjects on file", &users_html);
+        pages_cards_put(&devices.cards, "no devices registered", &devices_html);
+        if (serve_query_get(req->query, STR("ok"), &back) && back.len > 0) {
+            buf_put(&flash, STR("<div class=\"admin-flash\">"));
+            pages_escape(&flash, buf_str(&back));
+            buf_put(&flash, STR("</div>"));
+        }
+        pages_tank_section(req, &tank);
+        char user_count[24], device_count[24];
+        (void)snprintf(user_count, sizeof user_count, "%zu", users.len);
+        (void)snprintf(device_count, sizeof device_count, "%zu", devices.cards.len);
+        const struct pages_field fields[] = {
+            {"iris_mini", PAGES_ASSET(pages_iris_mini)},
+            {"flash", buf_str(&flash)},
+            {"tank", buf_str(&tank)},
+            {"user_count", str_from(user_count)},
+            {"users", buf_str(&users_html)},
+            {"device_count", str_from(device_count)},
+            {"devices", buf_str(&devices_html)},
+        };
+        pages_fill(&main, PAGES_ASSET(pages_admin_html), fields, sizeof fields / sizeof fields[0]);
+        const str parts[] = {PAGES_ASSET(pages_admin_test_slot), PAGES_ASSET(pages_admin_bot_token),
+                             PAGES_ASSET(pages_admin_service_token)};
+        for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+            buf_put(&scripts, STR("\n    <script>"));
+            buf_put(&scripts, parts[i]);
+            buf_put(&scripts, STR("</script>"));
+        }
+        pages_page(out, STR("Tyrell Console — Subjects"), buf_str(&main), buf_str(&scripts));
+    }
+    pages_cards_drop(&devices.cards);
+    pages_cards_drop(&users);
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
         buf_drop(bufs[i]);
     }
@@ -623,7 +975,7 @@ static void pages_landing(struct auth_pages *p, const struct auth_server_request
             {"carry", buf_str(&carry)},
         };
         pages_fill(&main, PAGES_ASSET(pages_landing_html), fields, sizeof fields / sizeof fields[0]);
-        pages_page(out, STR(PAGES_TITLE), buf_str(&main));
+        pages_page(out, STR(PAGES_TITLE), buf_str(&main), STR(""));
     }
     buf_drop(&carry);
     buf_drop(&pc);
@@ -654,7 +1006,7 @@ static void pages_pc_sign_in(struct auth_pages *p, const struct auth_server_requ
             {"fallback", buf_str(&fallback)},
         };
         pages_fill(&main, PAGES_ASSET(pages_pc_html), fields, sizeof fields / sizeof fields[0]);
-        pages_page(out, STR(PAGES_TITLE), buf_str(&main));
+        pages_page(out, STR(PAGES_TITLE), buf_str(&main), STR(""));
     }
     buf_drop(&pc);
     buf_drop(&main);
@@ -667,6 +1019,9 @@ void auth_pages_answer(struct auth_pages *p, enum auth_page_route route, const s
     switch (route) {
     case auth_page_landing:
         pages_landing(p, req, out);
+        break;
+    case auth_page_admin:
+        pages_admin(p, req, out);
         break;
     case auth_page_pc_sign_in:
         pages_pc_sign_in(p, req, out);

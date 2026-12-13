@@ -1037,6 +1037,15 @@ struct auth_admin_options {
     void *log_ctx;
 };
 
+// A Tank test-slot model grant's request (parseTestSlotModelApprovalGrantRequest): its fields
+// point into the parsed JSON they came from.
+struct auth_admin_grant {
+    str session_id, scope, mode, provider, model, effort, low_model, low_effort, reason, event;
+    int64_t ttl;
+};
+// The request in root (an object, its camelCase names taken too), into g: why not, or nullptr.
+const char *auth_admin_grant_read(struct yyjson_val *root, struct auth_admin_grant *g);
+
 enum auth_admin_route : uint8_t {
     auth_admin_bot_tokens,     // POST /admin/bot-tokens
     auth_admin_service_tokens, // POST /admin/service-tokens
@@ -1151,6 +1160,7 @@ str auth_signer_public_der(const struct auth_signer *s);
 struct auth_pages_options {
     struct auth_store *store;
     struct auth_sessions *sessions;
+    struct auth_trust *users;
     str issuer; // the claims' iss; PC sign-in's host is pc.<its host>
     bool pc;    // whether PC sign-in's port is served
     auth_devices_log_fn *log;
@@ -1160,6 +1170,7 @@ struct auth_pages_options {
 enum auth_page_route : uint8_t {
     auth_page_landing,    // GET /
     auth_page_pc_sign_in, // GET /pc-sign-in
+    auth_page_admin,      // GET /admin
 };
 
 struct auth_pages;

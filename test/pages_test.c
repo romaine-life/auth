@@ -12,6 +12,7 @@ struct world {
     struct buf dir;
     struct auth_store *store;
     struct auth_signer *signer;
+    struct auth_trust *users;
     struct auth_sessions *sessions;
     struct auth_pages *pages;
     struct buf trusted;
@@ -41,13 +42,16 @@ static void world_open(struct world *w, const char *name, bool pc) {
                                                                     .trusted = &w->trusted,
                                                                     .trusted_count = 1,
                                                                     .cookie_domain = STR("romaine.life")});
-    w->pages = auth_pages_new(
-        &(struct auth_pages_options){.store = w->store, .sessions = w->sessions, .issuer = issuer, .pc = pc});
+    w->users = auth_trust_new(nullptr, nullptr);
+    auth_trust_signer(w->users, w->signer, issuer);
+    w->pages = auth_pages_new(&(struct auth_pages_options){
+        .store = w->store, .sessions = w->sessions, .users = w->users, .issuer = issuer, .pc = pc});
 }
 
 static void world_close(struct world *w) {
     auth_pages_free(w->pages);
     auth_sessions_free(w->sessions);
+    auth_trust_free(w->users);
     auth_signer_free(w->signer);
     auth_store_close(w->store);
     struct error err;
@@ -95,8 +99,10 @@ static void get(struct world *w, enum auth_page_route route, const char *query, 
     auth_server_answer_drop(a);
     *a = (struct auth_server_answer){.status = 200, .content_type = STR("application/json")};
     buf_init(&a->body, alloc_heap());
+    str path = route == auth_page_landing ? STR("/") : route == auth_page_admin ? STR("/admin") : STR("/pc-sign-in");
     auth_pages_answer(w->pages, route,
-                      &(struct auth_server_request){.method = STR("GET"), .query = str_from(query), .cookie = cookie},
+                      &(struct auth_server_request){
+                          .method = STR("GET"), .path = path, .query = str_from(query), .cookie = cookie},
                       a);
 }
 
@@ -209,6 +215,55 @@ TEST(a_signed_in_person_sees_their_accounts_sessions_apps_and_claims) {
     CHECK(has(body, STR("&quot;glimmung&quot;: {}")) && !has(body, STR("{{")));
     CHECK(has(body, STR("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.")));
 
+    buf_drop(&cookie);
+    auth_server_answer_drop(&a);
+    world_close(&w);
+}
+
+TEST(the_admin_console_lists_people_and_live_devices_and_a_grant_asked_for) {
+    struct world w;
+    world_open(&w, "admin", false);
+    struct auth_rec_device laptop = {.user = STR("u-ada"), .name = STR("laptop"), .created_ms = 1741952538000};
+    struct auth_rec_device gone = {.user = STR("u-ada"), .name = STR("old"), .revoked_ms = 1741952538000};
+    struct auth_rec_device orphan = {.user = STR("u-nobody"), .name = STR("orphan")};
+    put(&w, auth_record_device, "d-1", &laptop);
+    put(&w, auth_record_device, "d-2", &gone);
+    put(&w, auth_record_device, "d-3", &orphan);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    struct buf cookie, back;
+    buf_init(&cookie, alloc_heap());
+    buf_init(&back, alloc_heap());
+    buf_put(&back, STR("/pc-sign-in?callbackURL="));
+    auth_query_escape(&back, STR("/admin?ok=x"));
+
+    get(&w, auth_page_admin, "ok=x", STR(""), &a);
+    CHECK(sent_to(&a, buf_str(&back)));
+
+    sign_in(&w, &cookie);
+    get(&w, auth_page_admin, "ok=enrolled%20bob%40x", buf_str(&cookie), &a);
+    str body = buf_str(&a.body);
+    CHECK(a.status == 200 && has(body, STR("<title>Tyrell Console — Subjects</title>")) && !has(body, STR("{{")));
+    CHECK(has(body, STR("<div class=\"admin-flash\">enrolled bob@x</div>")));
+    CHECK(has(body, STR("1 on file")) && has(body, STR("action=\"/admin/users/u-ada\"")));
+    CHECK(has(body, STR("<option value=\"admin\" selected>blade runner</option>")));
+    CHECK(has(body, STR("1 registered")) && has(body, STR("action=\"/admin/devices/d-1/revoke\"")));
+    CHECK(has(body, STR("laptop · ada@romaine.life")) && has(body, STR("<span>never</span>")));
+    CHECK(!has(body, STR("orphan")) && !has(body, STR("Test-slot model")));
+    CHECK(has(body, STR("id=\"mint-bot-token\"")) && has(body, STR("getElementById(\"test-slot-model-card\")")));
+
+    get(&w, auth_page_admin,
+        "intent=test-slot-model&session_id=s1&session_scope=tank-operator-slot-2&mode=chat&model=opus&effort=high"
+        "&low_model=haiku&low_effort=low&ttl_seconds=600",
+        buf_str(&cookie), &a);
+    body = buf_str(&a.body);
+    CHECK(a.status == 200 && has(body, STR("10m grant")));
+    CHECK(has(body, STR("data-session-scope=\"tank-operator-slot-2\"")));
+    CHECK(has(body, STR("<code>haiku</code> / <code>low</code>")));
+    get(&w, auth_page_admin, "intent=test-slot-model&session_id=s1&session_scope=default", buf_str(&cookie), &a);
+    CHECK(a.status == 200 && has(buf_str(&a.body), STR("tank-operator-slot-N test slot")));
+
+    buf_drop(&back);
     buf_drop(&cookie);
     auth_server_answer_drop(&a);
     world_close(&w);

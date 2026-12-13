@@ -501,14 +501,8 @@ static int64_t admin_ttl(yyjson_val *root) {
     return digits.len == 0 ? -1 : n;
 }
 
-// A grant request (parseTestSlotModelApprovalGrantRequest).
-struct admin_grant {
-    str session_id, scope, mode, provider, model, effort, low_model, low_effort, reason, event;
-    int64_t ttl;
-};
-
-// The request in root, into g; why not, or nullptr.
-static const char *admin_grant_read(yyjson_val *root, struct admin_grant *g) {
+// parseTestSlotModelApprovalGrantRequest: the request in root, into g; why not, or nullptr.
+const char *auth_admin_grant_read(struct yyjson_val *root, struct auth_admin_grant *g) {
     if (!yyjson_is_obj(root)) {
         return "request body must be an object";
     }
@@ -559,7 +553,7 @@ static const char *admin_grant_read(yyjson_val *root, struct admin_grant *g) {
 
 // The slot's tank-operator grant URL: http://tank-operator.<slot>.svc.cluster.local/api/internal/
 // sessions/<session_id, as encodeURIComponent writes it>/test-slot-model-approvals/grants.
-static void admin_grant_url(const struct admin_grant *g, struct buf *out) {
+static void admin_grant_url(const struct auth_admin_grant *g, struct buf *out) {
     buf_put(out, STR("http://tank-operator."));
     buf_put(out, g->scope);
     buf_put(out, STR(".svc.cluster.local/api/internal/sessions/"));
@@ -599,8 +593,8 @@ static void admin_tank_grant(struct auth_admin *a, str admin, const struct auth_
         admin_json_error(out, 400, STR("invalid JSON body"));
         return;
     }
-    struct admin_grant g = {};
-    const char *bad = admin_grant_read(yyjson_doc_get_root(doc), &g);
+    struct auth_admin_grant g = {};
+    const char *bad = auth_admin_grant_read(yyjson_doc_get_root(doc), &g);
     if (bad != nullptr) {
         admin_json_error(out, 400, str_from(bad));
         yyjson_doc_free(doc);

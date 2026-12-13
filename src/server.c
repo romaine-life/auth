@@ -473,6 +473,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                              .no_retry = true,
                                                              .redirects = netclient_redirects_never});
     s->pages = auth_pages_new(&(struct auth_pages_options){.store = s->store,
+                                                           .users = s->users,
                                                            .sessions = s->sessions,
                                                            .issuer = buf_str(&s->config.issuer),
                                                            .pc = s->config.pc_sign_in.some,
@@ -812,15 +813,20 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             return;
         }
         get = false;
-    } else if (str_eq(path, STR("/")) || str_eq(path, STR("/pc-sign-in"))) {
-        // The pages (pages.c): the sign-in chooser, and the page that tries PC sign-in first.
+    } else if (str_eq(path, STR("/")) || str_eq(path, STR("/pc-sign-in")) || str_eq(path, STR("/admin"))) {
+        // The pages (pages.c): the sign-in chooser or the dashboard, the page that tries PC sign-in
+        // first, and the admin console.
         out->allow = STR("GET, HEAD");
         if (get) {
-            auth_pages_answer(s->pages, str_eq(path, STR("/")) ? auth_page_landing : auth_page_pc_sign_in, req, out);
+            auth_pages_answer(s->pages,
+                              str_eq(path, STR("/"))             ? auth_page_landing
+                              : str_eq(path, STR("/pc-sign-in")) ? auth_page_pc_sign_in
+                                                                 : auth_page_admin,
+                              req, out);
             return;
         }
     } else if (server_admin_route(path, &admin_route, &admin_id)) {
-        // An admin's actions (admin.c); the /admin page is piece 8's.
+        // An admin's actions (admin.c); the /admin page is pages.c's.
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
             auth_admin_answer(s->admin, admin_route, admin_id, req, out);
