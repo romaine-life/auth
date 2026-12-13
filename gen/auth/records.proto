@@ -204,3 +204,18 @@ message PcCode {
   int64 created_ms = 3;
   int64 expires_ms = 4;
 }
+
+// auth.user-login: a one-time code the CLI's personal sign-in (romaine-auth user-login, an RFC 8252
+// native app) got through the browser's loopback redirect, from when auth gave it until the app
+// exchanges it with its PKCE verifier (five minutes at most), keyed by the SHA-256 (base64url) of
+// the code, so the log holds nothing that exchanges it.
+message UserLogin {
+  // Who signed in, by id.
+  string user = 1;
+  // The loopback redirect_uri the code went to, exactly as the app gave it.
+  string redirect_uri = 2;
+  // The app's S256 code_challenge.
+  string code_challenge = 3;
+  int64 created_ms = 4;
+  int64 expires_ms = 5;
+}

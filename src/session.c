@@ -672,6 +672,33 @@ static void session_apps(str apps, struct buf *out) {
     yyjson_doc_free(doc);
 }
 
+STATUS enum status auth_user_token(const struct auth_signer *signer, str id, const struct auth_rec_user *u,
+                                   int64_t ttl_s, struct buf *token, int64_t *exp, struct error *err) {
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    session_apps(u->apps, &apps);
+    const struct auth_pair claims[] = {{STR("email"), u->email}, {STR("name"), u->name}, {STR("role"), u->role}};
+    const struct auth_pair json_claims[] = {{STR("apps"), buf_str(&apps)}};
+    enum status st = auth_signer_sign_json(signer, id, auth_signer_issuer(signer), ttl_s, claims,
+                                           sizeof claims / sizeof claims[0], json_claims, 1, token, exp, err);
+    buf_drop(&apps);
+    return st;
+}
+
+STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth_server_request *req,
+                                      struct auth_server_answer *out, struct buf *user, struct buf *role, bool *found,
+                                      struct error *err) {
+    struct session_found f;
+    enum status st = session_find(s, req, true, &f, out, err);
+    *found = st == status_ok && f.any;
+    if (*found) {
+        buf_put(user, f.session.user);
+        buf_put(role, f.user.role);
+    }
+    session_found_drop(&f);
+    return st;
+}
+
 // GET /api/auth/token.
 static void session_token(struct auth_sessions *s, const struct auth_server_request *req,
                           struct auth_server_answer *out) {
@@ -687,18 +714,10 @@ static void session_token(struct auth_sessions *s, const struct auth_server_requ
         session_found_drop(&f);
         return;
     }
-    struct buf apps;
-    buf_init(&apps, alloc_heap());
-    session_apps(f.user.apps, &apps);
-    const struct auth_pair claims[] = {
-        {STR("email"), f.user.email}, {STR("name"), f.user.name}, {STR("role"), f.user.role}};
-    const struct auth_pair json_claims[] = {{STR("apps"), buf_str(&apps)}};
     struct buf token;
     buf_init(&token, alloc_heap());
     int64_t exp = 0;
-    str issuer = auth_signer_issuer(s->signer);
-    if (auth_signer_sign_json(s->signer, f.session.user, issuer, SESSION_TOKEN_TTL_S, claims,
-                              sizeof claims / sizeof claims[0], json_claims, 1, &token, &exp, &err) != status_ok) {
+    if (auth_user_token(s->signer, f.session.user, &f.user, SESSION_TOKEN_TTL_S, &token, &exp, &err) != status_ok) {
         session_internal(s, out, &err);
     } else {
         struct auth_json j;
@@ -707,7 +726,6 @@ static void session_token(struct auth_sessions *s, const struct auth_server_requ
         auth_json_end(&j);
     }
     buf_drop(&token);
-    buf_drop(&apps);
     session_found_drop(&f);
 }
 

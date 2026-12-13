@@ -722,3 +722,45 @@ TEST(pc_sign_in_answers_the_code_on_its_own_port_alone) {
     remove_store(buf_str(&key));
     buf_drop(&key);
 }
+
+// The CLI's personal sign-in: user-login by GET (a browser not signed in goes to PC sign-in first),
+// user-token by POST.
+TEST(the_user_login_routes) {
+    struct buf key;
+    test_file("auth-server-ul.pem", &key);
+    remove_store(buf_str(&key));
+    struct error err;
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("GET"),
+                                                     .path = STR("/api/auth/cli/user-login"),
+                                                     .query = STR("redirect_uri=http%3A%2F%2F127.0.0.1%3A8723%2F&"
+                                                                  "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbu"
+                                                                  "GJSstw-cM")},
+                       &a);
+    CHECK_EQ(a.status, 302U);
+    CHECK(str_find(buf_str(&a.fields), STR("Location: /pc-sign-in?callbackURL=https%3A%2F%2Fauth.example%2Fapi%2F")) <
+          a.fields.len);
+    answer(s, "POST", "/api/auth/cli/user-login", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("GET, HEAD"));
+    answer(s, "GET", "/api/auth/cli/user-token", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("POST"));
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("POST"),
+                                                     .path = STR("/api/auth/cli/user-token"),
+                                                     .body = STR("{\"grant_type\":\"authorization_code\",\"code\":"
+                                                                 "\"x\",\"code_verifier\":\"y\",\"redirect_uri\":\"z\"}")},
+                       &a);
+    CHECK_EQ(a.status, 400U);
+    CHECK_STR_EQ(buf_str(&a.body), STR("{\"error\":\"invalid_grant\"}"));
+    auth_server_free(s);
+    auth_server_answer_drop(&a);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&key);
+}

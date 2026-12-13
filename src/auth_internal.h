@@ -565,8 +565,9 @@ enum auth_record : uint8_t {
     auth_record_session,
     auth_record_sign_in,
     auth_record_pc_code,
+    auth_record_user_login,
 };
-#define AUTH_RECORD_COUNT 12U
+#define AUTH_RECORD_COUNT 13U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -795,6 +796,16 @@ void auth_sessions_answer(struct auth_sessions *s, enum auth_session_route route
 // "//" or a backslash), or an absolute URL of a trusted origin; neither with a space, a control
 // character or userinfo.
 bool auth_sessions_callback_ok(struct auth_sessions *s, str url);
+// The user of req's live session and their role, appended to user and role; *found is false when
+// it has none. As get-session does, it renews the session, or clears a dead cookie, on out.
+STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth_server_request *req,
+                                      struct auth_server_answer *out, struct buf *user, struct buf *role, bool *found,
+                                      struct error *err);
+struct auth_rec_user;
+// A person's token, as the jwt plugin's definePayload made it: sub (id), email, name, role and
+// apps (their JSON object, or {}), good for ttl_s seconds, appended to token; its exp into *exp.
+STATUS enum status auth_user_token(const struct auth_signer *signer, str id, const struct auth_rec_user *u,
+                                   int64_t ttl_s, struct buf *token, int64_t *exp, struct error *err);
 // Deletes every expired session, *removed saying how many.
 STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *removed, struct error *err);
 
@@ -888,6 +899,34 @@ void auth_pc_answer(struct auth_pc *p, enum auth_pc_route route, const struct au
                     struct auth_server_answer *out);
 // Deletes every code that has expired, *removed saying how many.
 STATUS enum status auth_pc_sweep(struct auth_pc *p, uint32_t *removed, struct error *err);
+
+// ---- the CLI's personal sign-in (user_login.c)
+
+struct auth_user_login_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions;
+    struct auth_signer *signer;
+    str issuer;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_user_login_route : uint8_t {
+    auth_user_login_start, // GET /api/auth/cli/user-login, in the browser
+    auth_user_login_token, // POST /api/auth/cli/user-token, from the app
+};
+
+struct auth_user_login;
+
+struct auth_user_login *auth_user_login_new(const struct auth_user_login_options *o);
+void auth_user_login_free(struct auth_user_login *u);
+void auth_user_login_set_clock(struct auth_user_login *u, auth_clock_fn *now, void *ctx);
+void auth_user_login_answer(struct auth_user_login *u, enum auth_user_login_route route,
+                            const struct auth_server_request *req, struct auth_server_answer *out);
+// Deletes the codes that have expired, counting them into *removed.
+STATUS enum status auth_user_login_sweep(struct auth_user_login *u, uint32_t *removed, struct error *err);
+// Why redirect_uri isn't a loopback callback a code may go to, or nullptr when it is one.
+const char *auth_user_login_redirect_problem(str redirect_uri);
 // The client certificate's PEM in an X-Forwarded-Client-Cert header, appended to pem; false unless
 // it is exactly one element with exactly one Cert.
 bool auth_pc_xfcc_certificate(str header, struct buf *pem);
