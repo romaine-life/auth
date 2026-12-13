@@ -45,6 +45,7 @@ struct auth_server {
     struct auth_signin *signin;     // signing in with them (signin.c), when the config names one
     struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
     struct auth_user_login *user_login; // the CLI's personal sign-in (user_login.c)
+    struct auth_cli_device *cli;        // the CLI's bot-token device flow (cli_device.c)
     struct auth_oidc *oidc;             // the OIDC provider (oidc.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
@@ -410,6 +411,13 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                           .issuer = buf_str(&s->config.issuer),
                                                                           .log = server_log_for,
                                                                           .log_ctx = s});
+    s->cli = auth_cli_device_new(&(struct auth_cli_device_options){.store = s->store,
+                                                                  .sessions = s->sessions,
+                                                                  .signer = s->signer,
+                                                                  .users = s->users,
+                                                                  .issuer = buf_str(&s->config.issuer),
+                                                                  .log = server_log_for,
+                                                                  .log_ctx = s});
     s->oidc = auth_oidc_new(&(struct auth_oidc_options){.store = s->store,
                                                         .sessions = s->sessions,
                                                         .signer = s->signer,
@@ -440,6 +448,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_trust_set_clock(s->providers, now, ctx);
     auth_pc_set_clock(s->pc, now, ctx);
     auth_user_login_set_clock(s->user_login, now, ctx);
+    auth_cli_device_set_clock(s->cli, now, ctx);
     auth_oidc_set_clock(s->oidc, now, ctx);
     if (s->signin != nullptr) {
         auth_signin_set_clock(s->signin, now, ctx);
@@ -458,6 +467,7 @@ void auth_server_free(struct auth_server *s) {
     }
     auth_pc_free(s->pc);
     auth_user_login_free(s->user_login);
+    auth_cli_device_free(s->cli);
     auth_oidc_free(s->oidc);
     auth_forgejo_free(s->forgejo);
     auth_signin_free(s->signin);
@@ -676,6 +686,24 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         out->allow = token ? STR("POST") : STR("GET, HEAD");
         if (token ? str_eq(method, STR("POST")) : get) {
             auth_user_login_answer(s->user_login, token ? auth_user_login_token : auth_user_login_start, req, out);
+            return;
+        }
+        get = false;
+    } else if (str_eq(path, STR("/api/cli/requester-guidance"))) {
+        // The CLI's bot-token device flow (cli_device.c): what a requester says about itself.
+        out->allow = STR("GET, HEAD");
+        if (get) {
+            auth_cli_device_answer(s->cli, auth_cli_guidance, req, out);
+            return;
+        }
+    } else if (str_eq(path, STR("/api/cli/device")) || str_eq(path, STR("/api/cli/token")) ||
+               str_eq(path, STR("/cli/approve"))) {
+        out->allow = STR("POST");
+        if (str_eq(method, STR("POST"))) {
+            enum auth_cli_device_route route = str_eq(path, STR("/api/cli/device"))  ? auth_cli_request
+                                               : str_eq(path, STR("/api/cli/token")) ? auth_cli_token
+                                                                                     : auth_cli_approve;
+            auth_cli_device_answer(s->cli, route, req, out);
             return;
         }
         get = false;

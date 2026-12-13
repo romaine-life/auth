@@ -973,6 +973,33 @@ bool auth_pkce_text(str s, bool verifier);
 // Whether verifier has a verifier's form and its S256 challenge (RFC 7636 4.6) is challenge.
 STATUS enum status auth_pkce_ok(str verifier, str challenge, bool *ok, struct error *err);
 
+// ---- the CLI's bot-token device flow (cli_device.c)
+
+struct auth_cli_device_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions;
+    struct auth_signer *signer;
+    struct auth_trust *users; // the server's own tokens: an approver's admin token
+    str issuer;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_cli_device_route : uint8_t {
+    auth_cli_guidance, // GET /api/cli/requester-guidance
+    auth_cli_request,  // POST /api/cli/device
+    auth_cli_approve,  // POST /cli/approve, an admin's decision
+    auth_cli_token,    // POST /api/cli/token
+};
+
+struct auth_cli_device;
+
+struct auth_cli_device *auth_cli_device_new(const struct auth_cli_device_options *o);
+void auth_cli_device_free(struct auth_cli_device *d);
+void auth_cli_device_set_clock(struct auth_cli_device *d, auth_clock_fn *now, void *ctx);
+void auth_cli_device_answer(struct auth_cli_device *d, enum auth_cli_device_route route,
+                            const struct auth_server_request *req, struct auth_server_answer *out);
+
 // ---- the OIDC provider (oidc.c)
 
 struct auth_oidc_options {
