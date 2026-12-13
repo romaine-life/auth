@@ -192,8 +192,8 @@ TEST(an_admin_enrolls_a_person_changes_an_account_and_revokes_a_device) {
     CHECK(sent_to(&a, "/admin?ok=enrolled%20cy@example.com"));
     call(&w, auth_admin_enroll, "", STR("email=cy%40example.com"), buf_str(&admin), &a);
     CHECK(a.status == 400 && str_eq(buf_str(&a.body), STR("insert failed (email likely already exists)")));
-    call(&w, auth_admin_enroll, "", STR("email=x%40service.romaine.life"), buf_str(&admin), &a);
-    CHECK_EQ(a.status, 400);
+    call(&w, auth_admin_enroll, "", STR("email=x%40service.machine.romaine.life"), buf_str(&admin), &a);
+    CHECK(a.status == 400 && str_eq(buf_str(&a.body), STR("email is in a reserved service-principal domain")));
     call(&w, auth_admin_enroll, "", STR("email=z%40example.com&role=owner"), buf_str(&admin), &a);
     CHECK(a.status == 400 && str_eq(buf_str(&a.body), STR("invalid role")));
 
