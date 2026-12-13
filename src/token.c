@@ -11,6 +11,8 @@
 bool auth_base64url_strict(str in, struct buf *out) {
     size_t start = out->len;
     if (!auth_base64_decode(in, true, out)) {
+        // The lenient decoder can leave what it read before the bad character.
+        out->len = start;
         return false;
     }
     // Written back, it must be the same text: no stray bits after the last character.
