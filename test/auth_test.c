@@ -32,6 +32,47 @@ TEST(op_path_undoes_git_bash) {
     }
 }
 
+// --- git_credential.c -----------------------------------------------------------------------------
+
+TEST(git_credential_answers_source_only) {
+    EXPECT(auth_git_credential_for_world(STR("protocol=https\nhost=ix.romaine.life\npath=source/ix/platform.git\n\n")));
+    EXPECT(auth_git_credential_for_world(STR("host=IX.romaine.life\r\nprotocol=https\r\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=http\nhost=ix.romaine.life\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\nhost=forgejo.romaine.life\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\nhost=ix.romaine.life.example\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\n\nhost=ix.romaine.life\n")));
+    EXPECT(!auth_git_credential_for_world(STR("")));
+    struct buf got;
+    buf_init(&got, alloc_heap());
+    auth_git_credential_answer(STR("jwt"), &got);
+    EXPECT_STR_EQ(B(got), STR("username=x-access-token\npassword=jwt\n"));
+    buf_drop(&got);
+}
+
+TEST(git_config_gets_one_section_for_source) {
+#define SOURCE_SECTION "[credential \"https://ix.romaine.life\"]\n\thelper =\n\thelper = !romaine-auth git-credential\n"
+    static const str cases[][2] = {
+        {STR(""), STR(SOURCE_SECTION)},
+        {STR("[user]\n\tname = N"), STR("[user]\n\tname = N\n" SOURCE_SECTION)},
+        {STR("[user]\n\tname = N\n"), STR("[user]\n\tname = N\n" SOURCE_SECTION)},
+        // Its own section is replaced where it was, and a second copy dropped; others are kept.
+        {STR("[a]\n[credential \"https://ix.romaine.life\"]\n\thelper = manager\n[b]\n\tx = 1\n"
+             "  [credential \"https://ix.romaine.life\"]\r\n\thelper = old\n"),
+         STR("[a]\n" SOURCE_SECTION "[b]\n\tx = 1\n")},
+        {STR("[credential \"https://forgejo.romaine.life\"]\n\thelper = manager\n"),
+         STR("[credential \"https://forgejo.romaine.life\"]\n\thelper = manager\n" SOURCE_SECTION)},
+        {STR(SOURCE_SECTION), STR(SOURCE_SECTION)},
+    };
+#undef SOURCE_SECTION
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct buf got;
+        buf_init(&got, alloc_heap());
+        auth_git_config_with_helper(cases[i][0], &got);
+        EXPECT_STR_EQ(B(got), cases[i][1]);
+        buf_drop(&got);
+    }
+}
+
 // --- client/ssh_host/tests.rs --------------------------------------------------------------------
 
 TEST(logins) {

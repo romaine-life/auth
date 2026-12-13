@@ -688,6 +688,21 @@ local-socket door). The key travels in that request alone, never a process list 
 left alone unless `--force`. Tailscale's trust credential decides which subjects and tags it
 accepts.
 
+## Signing git in to source (ORD-1173)
+
+`romaine-auth git-credential get|store|erase` is git's credential helper for source, the
+world's git service at `https://ix.romaine.life` (`src/git_credential.c`). On `get` for that
+host over https it asks the device-token exchange for audience `source`, a ten-minute token
+whose `aud` is `source` alone, and answers git `username=x-access-token` with the token as the
+password; source's access file grants on its `purpose`, `device` and `owner_sub` claims. Any
+other host, `store` and `erase` get no answer, and it refuses to write a token to a terminal.
+The token lasts minutes and is fetched on every fetch or push, so git's config lists this
+helper alone for that host (an empty entry first, clearing helpers read before it), and nothing
+saves it. That config is part of registering: `enroll` and `agent-device adopt` write the
+`[credential "https://ix.romaine.life"]` section into the account's `.gitconfig` (replacing any
+section of that name, leaving the rest), and `git-credential register` writes it for an account
+registered before them.
+
 ## CLI-approved bot-token flow
 
 `/api/cli/device` is the safer CLI path for agents like Codex. The local client
