@@ -1,16 +1,11 @@
-.git
-.github
-tofu
-k8s
-node_modules
-dist
-*.md
-.gitignore
-.dockerignore
-.env
-.env.*
-out
-src/*.c
-src/*.h
-include
-test
+# The C image's context (Dockerfile): what Ammon builds auth from, and nothing else. The
+# TypeScript sources beside them aren't built here.
+*
+!uses
+!prefix
+!links
+!include
+!gen
+!src/*.c
+!src/*.h
+!test/*.c

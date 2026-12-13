@@ -585,6 +585,10 @@ struct auth_make_key_options {
 STATUS enum status auth_make_key(const struct auth_make_key_options *o, struct buf *kid, struct error *err);
 STATUS enum status auth_cmd_make_key(const str *args, size_t count, struct error *err);
 
+// --self-test (selftest.c): the image check's run, in memory: a key made, a token signed and
+// checked, a forged one refused, the JWKS and a config. Prints "self-test: ok".
+STATUS enum status auth_cmd_self_test(struct error *err);
+
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
 
 // in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for
