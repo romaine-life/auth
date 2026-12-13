@@ -32,8 +32,8 @@ static struct {
     const char *content_type, *body;
 } tank;
 
-static enum status tank_post(void *ctx, str url, str bearer, str json, uint16_t *status, struct buf *content_type,
-                             struct buf *body, struct error *err) {
+STATUS static enum status tank_post(void *ctx, str url, str bearer, str json, uint16_t *status,
+                                    struct buf *content_type, struct buf *body, struct error *err) {
     (void)ctx;
     (void)err;
     buf_clear(&tank.url);
