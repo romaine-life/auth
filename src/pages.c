@@ -10,6 +10,7 @@
 //   dashboard: who the person is, their accounts, their live sessions, their apps and their claims.
 // - GET /pc-sign-in?callbackURL=: the page a Microsoft-only client's browser waits on while this
 //   PC's key is tried, falling back to /sign-in/microsoft with the same callbackURL.
+#include "auth/records.h"
 #include "auth_internal.h"
 
 #include <buildinfo.h>
