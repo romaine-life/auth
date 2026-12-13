@@ -12,12 +12,16 @@
 //      /api/auth/oauth2/token, authenticating as the client (its secret, by HTTP Basic or in the
 //      form, or none for a public client), and gets an access token and, with openid, an id_token.
 //   3. It may read GET /api/auth/oauth2/userinfo with the access token.
+//   4. One that asked offline_access also gets a refresh token, which it POSTs to the token
+//      endpoint for new tokens. Each use rotates it, the new one expiring when the first did, and a
+//      used one presented again ends every refresh token of that client and person (RFC 9700
+//      4.14.2). At sign-out the client POSTs its tokens to /api/auth/oauth2/revoke (RFC 7009).
 //
 // The clients are the auth.oauth-client records the importer carried (their secrets as the
 // TypeScript service stored them, a SHA-256 in hex). A code is an auth.oauth-code record, an access
-// token an auth.oauth-access record, each keyed by the SHA-256 of the secret, so the log holds
-// nothing that redeems either; a code is taken (deleted) at its first presenting, valid or not, and
-// expired ones of both are swept with the sessions.
+// token an auth.oauth-access record and a refresh token an auth.oauth-refresh record, each keyed by
+// the SHA-256 of the secret, so the log holds nothing that redeems any. A code is taken (deleted) at
+// its first presenting, valid or not, and expired ones of each are swept with the sessions.
 #include <string.h>
 
 #include <netclient.h>
@@ -30,6 +34,7 @@ enum : int64_t {
     OIDC_CODE_LIFE_S = 10 * 60,          // the plugin's codeExpiresIn
     OIDC_ACCESS_LIFE_S = 60 * 60,        // accessTokenExpiresIn
     OIDC_ID_TOKEN_LIFE_S = 10 * 60 * 60, // idTokenExpiresIn
+    OIDC_REFRESH_LIFE_S = 90 * 24 * 60 * 60, // refreshTokenExpiresIn: a family's whole life
 };
 enum : size_t {
     OIDC_SECRET_BYTES = 32,
@@ -118,9 +123,10 @@ void auth_oidc_discovery(const struct auth_oidc *p, struct buf *out) {
     oidc_endpoint(out, p, "authorization_endpoint", OIDC_AUTHORIZE_PATH);
     oidc_endpoint(out, p, "token_endpoint", "/api/auth/oauth2/token");
     oidc_endpoint(out, p, "userinfo_endpoint", "/api/auth/oauth2/userinfo");
+    oidc_endpoint(out, p, "revocation_endpoint", "/api/auth/oauth2/revoke");
     buf_put(out, STR(",\"id_token_signing_alg_values_supported\":[\"RS256\"],\"subject_types_supported\":[\"public\"],"
                      "\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],"
-                     "\"grant_types_supported\":[\"authorization_code\"],"
+                     "\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],"
                      "\"code_challenge_methods_supported\":[\"S256\"],"
                      "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\","
                      "\"none\"],"
@@ -640,6 +646,10 @@ enum : uint8_t {
     TK_VERIFIER,
     TK_CLIENT_ID,
     TK_CLIENT_SECRET,
+    TK_REFRESH_TOKEN,
+    TK_SCOPE,
+    TK_TOKEN,
+    TK_HINT,
     TK_COUNT,
 };
 
@@ -865,22 +875,40 @@ static void oidc_claims_drop(struct oidc_claims *cl) {
     buf_drop(&cl->apps);
 }
 
+// What tokens are given for: a code exchanged, or a refresh token presented and rotated.
+struct oidc_grant {
+    str client;
+    str user;
+    const struct lang_strs *scopes;
+    str session;
+    int64_t auth_time_ms;
+    str nonce;
+    const struct auth_rec_user *person;
+    bool refresh;              // give a refresh token
+    str family;                // the refresh family rotated in, or empty to start one
+    int64_t family_expires_ms; // that family's end
+    // The refresh token rotated, by key, its version and record: marked used in the same change.
+    str rotated;
+    uint64_t rotated_version;
+    const struct auth_rec_oauth_refresh *rotated_rec;
+};
+
 // The id_token (OIDC Core 2): the person's claims, auth_time, acr and the nonce, for the client.
-STATUS static enum status oidc_id_token(struct auth_oidc *p, const struct auth_rec_oauth_code *code,
-                                        const struct auth_rec_user *u, struct buf *out, struct error *err) {
+STATUS static enum status oidc_id_token(struct auth_oidc *p, const struct oidc_grant *g, struct buf *out,
+                                        struct error *err) {
     struct oidc_claims cl;
-    oidc_claims_make(&cl, u, &code->scopes);
+    oidc_claims_make(&cl, g->person, g->scopes);
     struct buf auth_time;
     buf_init(&auth_time, alloc_heap());
-    buf_format(&auth_time, "%lld", (long long)(code->auth_time_ms / 1000));
+    buf_format(&auth_time, "%lld", (long long)(g->auth_time_ms / 1000));
     struct auth_pair pairs[8];
     size_t n = 0;
     for (size_t i = 0; i < cl.pair_count; i++) {
         pairs[n++] = cl.pairs[i];
     }
     pairs[n++] = (struct auth_pair){STR("acr"), STR("urn:mace:incommon:iap:bronze")};
-    if (code->nonce.len > 0) {
-        pairs[n++] = (struct auth_pair){STR("nonce"), code->nonce};
+    if (g->nonce.len > 0) {
+        pairs[n++] = (struct auth_pair){STR("nonce"), g->nonce};
     }
     struct auth_pair json[5];
     size_t m = 0;
@@ -890,21 +918,123 @@ STATUS static enum status oidc_id_token(struct auth_oidc *p, const struct auth_r
     json[m++] = (struct auth_pair){STR("auth_time"), buf_str(&auth_time)};
     int64_t exp = 0;
     enum status st =
-        auth_signer_sign_json(p->signer, code->user, code->client, OIDC_ID_TOKEN_LIFE_S, pairs, n, json, m, out, &exp,
-                              err);
+        auth_signer_sign_json(p->signer, g->user, g->client, OIDC_ID_TOKEN_LIFE_S, pairs, n, json, m, out, &exp, err);
     buf_drop(&auth_time);
     oidc_claims_drop(&cl);
     return st;
+}
+
+// The grant's tokens, kept in one change and answered (RFC 6749 5.1): an access token, a refresh
+// token when g->refresh, and an id_token with openid. A rotation marks the presented refresh token
+// used in the same change, so of two requests presenting it only one is answered tokens. *failed
+// when the store or the signer failed.
+static void oidc_tokens_give(struct auth_oidc *p, const struct oidc_grant *g, bool *failed, struct error *err,
+                             struct auth_server_answer *out) {
+    struct buf access, access_key, refresh, refresh_key, id_token, why;
+    buf_init(&access, alloc_heap());
+    buf_init(&access_key, alloc_heap());
+    buf_init(&refresh, alloc_heap());
+    buf_init(&refresh_key, alloc_heap());
+    buf_init(&id_token, alloc_heap());
+    buf_init(&why, alloc_heap());
+    int64_t now = p->now(p->now_ctx);
+    enum house_result result = HOUSE_DONE;
+    enum status st = status_ok;
+    if (oidc_has(g->scopes, STR("openid"))) {
+        st = oidc_id_token(p, g, &id_token, err);
+    }
+    if (st == status_ok) {
+        st = oidc_secret(&access, &access_key, err);
+    }
+    if (st == status_ok && g->refresh) {
+        st = oidc_secret(&refresh, &refresh_key, err);
+    }
+    if (st == status_ok) {
+        str family = g->family.len > 0 ? g->family : g->refresh ? buf_str(&refresh_key) : STR("");
+        int64_t family_end = g->family.len > 0 ? g->family_expires_ms : (now + OIDC_REFRESH_LIFE_S) * 1000;
+        const struct auth_rec_oauth_access a = {.client = g->client,
+                                                .user = g->user,
+                                                .scopes = *g->scopes,
+                                                .session = g->session,
+                                                .created_ms = now * 1000,
+                                                .expires_ms = (now + OIDC_ACCESS_LIFE_S) * 1000,
+                                                .family = family};
+        const struct auth_rec_oauth_refresh r = {.client = g->client,
+                                                 .user = g->user,
+                                                 .scopes = *g->scopes,
+                                                 .session = g->session,
+                                                 .auth_time_ms = g->auth_time_ms,
+                                                 .family = family,
+                                                 .created_ms = now * 1000,
+                                                 .expires_ms = family_end};
+        struct auth_rec_oauth_refresh used = {};
+        struct auth_store_put puts[3];
+        uint32_t n = 0;
+        puts[n++] = (struct auth_store_put){.record = auth_record_oauth_access, .key = buf_str(&access_key), .msg = &a};
+        if (g->refresh) {
+            puts[n++] =
+                (struct auth_store_put){.record = auth_record_oauth_refresh, .key = buf_str(&refresh_key), .msg = &r};
+        }
+        if (g->rotated.len > 0) {
+            used = *g->rotated_rec; // borrowed: not cleared here
+            used.revoked_ms = now * 1000;
+            puts[n++] = (struct auth_store_put){.record = auth_record_oauth_refresh,
+                                                .key = g->rotated,
+                                                .version = g->rotated_version,
+                                                .msg = &used};
+        }
+        st = auth_store_change(p->store, puts, n, &result, &why, err);
+        if (st == status_ok && result == HOUSE_REFUSED) {
+            error_set(err, "new tokens weren't kept: %.*s", (int)why.len, why.ptr);
+            st = status_failed;
+        }
+    }
+    if (st != status_ok) {
+        *failed = true;
+    } else if (result == HOUSE_STALE) {
+        // Another request used the refresh token first.
+        oidc_oauth_error(out, 400, "invalid_grant", "invalid refresh token");
+    } else {
+        oidc_log(p, logline_level_info, g->rotated.len > 0 ? "oauth tokens refreshed" : "oauth tokens given", "client",
+                 g->client, "user", g->user);
+        struct buf scope;
+        buf_init(&scope, alloc_heap());
+        oidc_scope_join(&scope, g->scopes);
+        out->status = 200;
+        out->content_type = STR("application/json");
+        buf_clear(&out->body);
+        auth_answer_field(out, STR("Cache-Control"), STR("no-store"));
+        auth_answer_field(out, STR("Pragma"), STR("no-cache"));
+        struct auth_json j;
+        auth_json_begin(&j, &out->body);
+        auth_json_str(&j, "access_token", buf_str(&access));
+        auth_json_str(&j, "token_type", STR("Bearer"));
+        auth_json_i64(&j, "expires_in", OIDC_ACCESS_LIFE_S);
+        auth_json_i64(&j, "expires_at", now + OIDC_ACCESS_LIFE_S);
+        if (g->refresh) {
+            auth_json_str(&j, "refresh_token", buf_str(&refresh));
+        }
+        auth_json_str(&j, "scope", buf_str(&scope));
+        if (id_token.len > 0) {
+            auth_json_str(&j, "id_token", buf_str(&id_token));
+        }
+        auth_json_end(&j);
+        buf_drop(&scope);
+    }
+    oidc_wipe(&access);
+    oidc_wipe(&refresh);
+    buf_drop(&access);
+    buf_drop(&access_key);
+    buf_drop(&refresh);
+    buf_drop(&refresh_key);
+    buf_drop(&id_token);
+    buf_drop(&why);
 }
 
 static void oidc_code_grant(struct auth_oidc *p, struct oidc_param *params, struct auth_server_answer *out) {
     struct auth_rec_oauth_code code = {};
     struct auth_rec_oauth_client client = {};
     struct auth_rec_user person = {};
-    struct buf access, key, id_token;
-    buf_init(&access, alloc_heap());
-    buf_init(&key, alloc_heap());
-    buf_init(&id_token, alloc_heap());
     bool found = false, expired = false, pkce = false, failed = false, live = false;
     uint64_t version = 0;
     struct error err;
@@ -947,56 +1077,212 @@ static void oidc_code_grant(struct auth_oidc *p, struct oidc_param *params, stru
         failed = true;
     } else if (!live) {
         oidc_oauth_error(out, 400, "invalid_grant", "session no longer exists");
-    } else if (oidc_has(&code.scopes, STR("openid")) &&
-               oidc_id_token(p, &code, &person, &id_token, &err) != status_ok) {
-        failed = true;
-    } else if (oidc_secret(&access, &key, &err) != status_ok) {
-        failed = true;
     } else {
-        int64_t now = p->now(p->now_ctx);
-        const struct auth_rec_oauth_access rec = {.client = client_id,
-                                                  .user = code.user,
-                                                  .scopes = code.scopes,
-                                                  .session = code.session,
-                                                  .created_ms = now * 1000,
-                                                  .expires_ms = (now + OIDC_ACCESS_LIFE_S) * 1000};
-        if (oidc_put(p, auth_record_oauth_access, buf_str(&key), &rec, &err) != status_ok) {
-            failed = true;
-        } else {
-            oidc_log(p, logline_level_info, "oauth tokens given", "client", client_id, "user", code.user);
-            struct buf scope;
-            buf_init(&scope, alloc_heap());
-            oidc_scope_join(&scope, &code.scopes);
-            out->status = 200;
-            out->content_type = STR("application/json");
-            buf_clear(&out->body);
-            auth_answer_field(out, STR("Cache-Control"), STR("no-store"));
-            auth_answer_field(out, STR("Pragma"), STR("no-cache"));
-            struct auth_json j;
-            auth_json_begin(&j, &out->body);
-            auth_json_str(&j, "access_token", buf_str(&access));
-            auth_json_str(&j, "token_type", STR("Bearer"));
-            auth_json_i64(&j, "expires_in", OIDC_ACCESS_LIFE_S);
-            auth_json_i64(&j, "expires_at", now + OIDC_ACCESS_LIFE_S);
-            auth_json_str(&j, "scope", buf_str(&scope));
-            if (id_token.len > 0) {
-                auth_json_str(&j, "id_token", buf_str(&id_token));
-            }
-            auth_json_end(&j);
-            buf_drop(&scope);
-        }
+        const struct oidc_grant g = {.client = client_id,
+                                     .user = code.user,
+                                     .scopes = &code.scopes,
+                                     .session = code.session,
+                                     .auth_time_ms = code.auth_time_ms,
+                                     .nonce = code.nonce,
+                                     .person = &person,
+                                     .refresh = oidc_has(&code.scopes, STR("offline_access"))};
+        oidc_tokens_give(p, &g, &failed, &err, out);
     }
     if (failed) {
         oidc_log(p, logline_level_error, "oauth token failed", "error", str_from(err.text), nullptr, STR(""));
         oidc_oauth_error(out, 500, "server_error", "failed to issue tokens");
     }
-    oidc_wipe(&access);
-    buf_drop(&access);
-    buf_drop(&key);
-    buf_drop(&id_token);
     lang_clear(alloc_heap(), &auth_rec_user_desc, &person);
     lang_clear(alloc_heap(), &auth_rec_oauth_client_desc, &client);
     lang_clear(alloc_heap(), &auth_rec_oauth_code_desc, &code);
+}
+
+// ---- refresh tokens
+
+// A refresh family's records, or a client and person's: what oidc_delete_where matches.
+struct oidc_match {
+    str client;
+    str user;
+    str family;       // empty: every family of the client and person
+    struct buf found; // a line for each match: its key (base64url), a space, its version
+};
+
+static void oidc_match_found(struct oidc_match *m, str key, uint64_t version) {
+    buf_put(&m->found, key);
+    buf_format(&m->found, " %llu\n", (unsigned long long)version);
+}
+
+static bool oidc_match_refresh(void *ctx, str key, uint64_t version, const void *msg) {
+    struct oidc_match *m = ctx;
+    const struct auth_rec_oauth_refresh *r = msg;
+    if (str_eq(r->client, m->client) && str_eq(r->user, m->user)) {
+        oidc_match_found(m, key, version);
+    }
+    return true;
+}
+
+static bool oidc_match_access(void *ctx, str key, uint64_t version, const void *msg) {
+    struct oidc_match *m = ctx;
+    const struct auth_rec_oauth_access *a = msg;
+    if (str_eq(a->client, m->client) && str_eq(a->user, m->user) && a->family.len > 0 &&
+        (m->family.len == 0 || str_eq(a->family, m->family))) {
+        oidc_match_found(m, key, version);
+    }
+    return true;
+}
+
+// Deletes every record of r that each matches, listing them again while one changed between the
+// list and its delete (a rotation made a new one), a few times at most.
+STATUS static enum status oidc_delete_where(struct auth_oidc *p, enum auth_record r,
+                                            bool (*each)(void *ctx, str key, uint64_t version, const void *msg),
+                                            struct oidc_match *m, struct error *err) {
+    enum status st = status_ok;
+    bool again = true;
+    for (int round = 0; st == status_ok && again && round < 5; round++) {
+        again = false;
+        buf_clear(&m->found);
+        st = auth_store_each(p->store, r, STR(""), each, m, err);
+        str rest = buf_str(&m->found);
+        while (st == status_ok && rest.len > 0) {
+            size_t nl = str_find(rest, STR("\n"));
+            str line = str_slice(rest, 0, nl);
+            rest = str_slice(rest, nl + 1, rest.len);
+            size_t space = str_find(line, STR(" "));
+            uint64_t version = 0;
+            for (size_t i = space + 1; i < line.len; i++) {
+                version = version * 10 + (uint64_t)(line.ptr[i] - '0');
+            }
+            const struct auth_store_put put = {.record = r, .key = str_slice(line, 0, space), .version = version};
+            enum house_result result = HOUSE_DONE;
+            struct buf why;
+            buf_init(&why, alloc_heap());
+            st = auth_store_change(p->store, &put, 1, &result, &why, err);
+            if (st == status_ok && result == HOUSE_REFUSED) {
+                error_set(err, "the store refused a delete: %.*s", (int)why.len, why.ptr);
+                st = status_failed;
+            }
+            again = again || result == HOUSE_STALE;
+            buf_drop(&why);
+        }
+    }
+    return st;
+}
+
+// With family empty, ends every refresh token of the client and person and the access tokens given
+// with them (the plugin's invalidateRefreshFamily); else only that family's access tokens, its refresh
+// token having been revoked already. Refresh tokens are never ended by family, so oidc_match_refresh
+// doesn't look at it.
+STATUS static enum status oidc_family_end(struct auth_oidc *p, str client, str user, str family, struct error *err) {
+    struct oidc_match m = {.client = client, .user = user, .family = family};
+    buf_init(&m.found, alloc_heap());
+    enum status st = status_ok;
+    if (family.len == 0) {
+        st = oidc_delete_where(p, auth_record_oauth_refresh, oidc_match_refresh, &m, err);
+    }
+    if (st == status_ok) {
+        st = oidc_delete_where(p, auth_record_oauth_access, oidc_match_access, &m, err);
+    }
+    buf_drop(&m.found);
+    return st;
+}
+
+// The plugin's clientAllowsGrant: a client that may exchange a code may refresh.
+static bool oidc_may_refresh(const struct auth_rec_oauth_client *c) {
+    return c->grant_types.len == 0 || oidc_has(&c->grant_types, STR("authorization_code")) ||
+           oidc_has(&c->grant_types, STR("refresh_token"));
+}
+
+// The scopes a refresh asks for (RFC 6749 6: the token's, or some of them), into out; false when one
+// wasn't granted or the client may no longer have it.
+static bool oidc_refresh_scopes(const struct oidc_param *params, const struct auth_rec_oauth_refresh *r,
+                                const struct auth_rec_oauth_client *c, struct lang_strs *out) {
+    if (params[TK_SCOPE].seen) {
+        oidc_scope_list(az(params, TK_SCOPE), out);
+    } else {
+        for (size_t i = 0; i < r->scopes.len; i++) {
+            lang_strs_push(alloc_heap(), out, r->scopes.items[i]);
+        }
+    }
+    bool ok = out->len > 0;
+    for (size_t i = 0; ok && i < out->len; i++) {
+        ok = oidc_has(&r->scopes, out->items[i]) && oidc_scope_allowed(c, out->items[i]);
+    }
+    return ok;
+}
+
+static void oidc_refresh_grant(struct auth_oidc *p, struct oidc_param *params, struct auth_server_answer *out) {
+    struct auth_rec_oauth_client client = {};
+    struct auth_rec_oauth_refresh rec = {};
+    struct auth_rec_user person = {};
+    struct lang_strs scopes = {};
+    struct buf key;
+    buf_init(&key, alloc_heap());
+    bool found = false, failed = false;
+    uint64_t version = 0, user_version = 0;
+    struct error err;
+    const char *refused = nullptr;
+    str client_id = az(params, TK_CLIENT_ID);
+    int64_t now = p->now(p->now_ctx);
+    if (!params[TK_CLIENT_ID].seen) {
+        oidc_oauth_error(out, 400, "invalid_request", "client_id is required");
+    } else if (!params[TK_REFRESH_TOKEN].seen) {
+        oidc_oauth_error(out, 400, "invalid_request", "refresh_token is required");
+    } else if ((refused = oidc_client_auth(p, client_id, params, &client, &failed, &err)) != nullptr) {
+        if (!failed) {
+            oidc_oauth_error(out, 401, "invalid_client", refused);
+        }
+    } else if (!oidc_may_refresh(&client)) {
+        oidc_oauth_error(out, 400, "unauthorized_client", "client is not authorized to use grant type refresh_token");
+    } else if (auth_hash_key(az(params, TK_REFRESH_TOKEN), &key, &err) != status_ok ||
+               auth_store_get(p->store, auth_record_oauth_refresh, buf_str(&key), &rec, &version, &found, &err) !=
+                   status_ok) {
+        failed = true;
+    } else if (!found) {
+        oidc_oauth_error(out, 400, "invalid_grant", "invalid refresh token");
+    } else if (!str_eq(rec.client, client_id)) {
+        oidc_oauth_error(out, 400, "invalid_grant", "refresh token was issued to another client");
+    } else if (rec.expires_ms <= now * 1000) {
+        oidc_oauth_error(out, 400, "invalid_grant", "refresh token expired");
+    } else if (rec.revoked_ms != 0) {
+        // Used, and presented again: someone else holds the family, so none of it is the client's alone.
+        failed = oidc_family_end(p, rec.client, rec.user, STR(""), &err) != status_ok;
+        if (!failed) {
+            oidc_log(p, logline_level_warn, "a used refresh token came again; the client's tokens for the person ended",
+                     "client", rec.client, "user", rec.user);
+            oidc_oauth_error(out, 400, "invalid_grant", "invalid refresh token");
+        }
+    } else if (!oidc_refresh_scopes(params, &rec, &client, &scopes)) {
+        oidc_oauth_error(out, 400, "invalid_scope",
+                         "a scope asked for wasn't granted, or isn't one this client may have");
+    } else if (auth_store_get(p->store, auth_record_user, rec.user, &person, &user_version, &found, &err) !=
+               status_ok) {
+        failed = true;
+    } else if (!found) {
+        oidc_oauth_error(out, 400, "invalid_grant", "user no longer exists");
+    } else {
+        const struct oidc_grant g = {.client = client_id,
+                                     .user = rec.user,
+                                     .scopes = &scopes,
+                                     .session = rec.session,
+                                     .auth_time_ms = rec.auth_time_ms,
+                                     .person = &person,
+                                     .refresh = true,
+                                     .family = rec.family,
+                                     .family_expires_ms = rec.expires_ms,
+                                     .rotated = buf_str(&key),
+                                     .rotated_version = version,
+                                     .rotated_rec = &rec};
+        oidc_tokens_give(p, &g, &failed, &err, out);
+    }
+    if (failed) {
+        oidc_log(p, logline_level_error, "oauth refresh failed", "error", str_from(err.text), nullptr, STR(""));
+        oidc_oauth_error(out, 500, "server_error", "failed to issue tokens");
+    }
+    lang_strs_drop(alloc_heap(), &scopes);
+    buf_drop(&key);
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &person);
+    lang_clear(alloc_heap(), &auth_rec_oauth_client_desc, &client);
+    lang_clear(alloc_heap(), &auth_rec_oauth_refresh_desc, &rec);
 }
 
 static bool oidc_form(str content_type) {
@@ -1012,6 +1298,8 @@ static void oidc_token(struct auth_oidc *p, const struct auth_server_request *re
         [TK_GRANT_TYPE] = {.name = "grant_type"},       [TK_CODE] = {.name = "code"},
         [TK_REDIRECT_URI] = {.name = "redirect_uri"},   [TK_VERIFIER] = {.name = "code_verifier"},
         [TK_CLIENT_ID] = {.name = "client_id"},         [TK_CLIENT_SECRET] = {.name = "client_secret"},
+        [TK_REFRESH_TOKEN] = {.name = "refresh_token"}, [TK_SCOPE] = {.name = "scope"},
+        [TK_TOKEN] = {.name = "token"},                 [TK_HINT] = {.name = "token_type_hint"},
     };
     oidc_params_init(params, TK_COUNT);
     bool basic = false;
@@ -1023,14 +1311,140 @@ static void oidc_token(struct auth_oidc *p, const struct auth_server_request *re
         // answered
     } else if (!params[TK_GRANT_TYPE].seen) {
         oidc_oauth_error(out, 400, "unsupported_grant_type", "missing required grant_type");
-    } else if (!str_eq(az(params, TK_GRANT_TYPE), STR("authorization_code"))) {
-        oidc_oauth_error(out, 400, "unsupported_grant_type", "unsupported grant_type");
-    } else {
+    } else if (str_eq(az(params, TK_GRANT_TYPE), STR("authorization_code"))) {
         oidc_code_grant(p, params, out);
+    } else if (str_eq(az(params, TK_GRANT_TYPE), STR("refresh_token"))) {
+        oidc_refresh_grant(p, params, out);
+    } else {
+        oidc_oauth_error(out, 400, "unsupported_grant_type", "unsupported grant_type");
     }
     if (out->status == 401 && basic) {
         out->www_authenticate = STR("Basic realm=\"auth\"");
     }
+    oidc_params_drop(params, TK_COUNT);
+}
+
+// ---- revocation, from the client (RFC 7009)
+
+// The access token keyed key, revoked if it's the client's. *found when there's one.
+STATUS static enum status oidc_revoke_access(struct auth_oidc *p, str key, str client, bool *found,
+                                             struct error *err) {
+    struct auth_rec_oauth_access rec = {};
+    uint64_t version = 0;
+    enum status st = auth_store_get(p->store, auth_record_oauth_access, key, &rec, &version, found, err);
+    if (st == status_ok && *found && str_eq(rec.client, client)) {
+        const struct auth_store_put put = {.record = auth_record_oauth_access, .key = key, .version = version};
+        enum house_result result = HOUSE_DONE;
+        struct buf why;
+        buf_init(&why, alloc_heap());
+        st = auth_store_change(p->store, &put, 1, &result, &why, err);
+        buf_drop(&why);
+        if (st == status_ok && result == HOUSE_DONE) {
+            oidc_log(p, logline_level_info, "oauth access token revoked", "client", client, "user", rec.user);
+        }
+    }
+    lang_clear(alloc_heap(), &auth_rec_oauth_access_desc, &rec);
+    return st;
+}
+
+// The refresh token keyed key, revoked if it's the client's, with the access tokens of its family
+// (RFC 7009 2.1). One already used or revoked ends the client's tokens for the person, as presenting
+// it for new tokens would. *found when there's one.
+STATUS static enum status oidc_revoke_refresh(struct auth_oidc *p, str key, str client, bool *found,
+                                              struct error *err) {
+    struct auth_rec_oauth_refresh rec = {};
+    uint64_t version = 0;
+    enum status st = auth_store_get(p->store, auth_record_oauth_refresh, key, &rec, &version, found, err);
+    if (st == status_ok && *found && str_eq(rec.client, client)) {
+        enum house_result result = HOUSE_STALE;
+        if (rec.revoked_ms == 0) {
+            struct auth_rec_oauth_refresh used = rec;
+            used.revoked_ms = p->now(p->now_ctx) * 1000;
+            const struct auth_store_put put = {
+                .record = auth_record_oauth_refresh, .key = key, .version = version, .msg = &used};
+            struct buf why;
+            buf_init(&why, alloc_heap());
+            st = auth_store_change(p->store, &put, 1, &result, &why, err);
+            buf_drop(&why);
+        }
+        if (st == status_ok && result == HOUSE_DONE) {
+            st = oidc_family_end(p, rec.client, rec.user, rec.family, err);
+            if (st == status_ok) {
+                oidc_log(p, logline_level_info, "oauth refresh token revoked", "client", client, "user", rec.user);
+            }
+        } else if (st == status_ok) {
+            st = oidc_family_end(p, rec.client, rec.user, STR(""), err);
+            if (st == status_ok) {
+                oidc_log(p, logline_level_warn,
+                         "a used refresh token came to be revoked; the client's tokens for the person ended", "client",
+                         client, "user", rec.user);
+            }
+        }
+    }
+    lang_clear(alloc_heap(), &auth_rec_oauth_refresh_desc, &rec);
+    return st;
+}
+
+static void oidc_revoke(struct auth_oidc *p, const struct auth_server_request *req, struct auth_server_answer *out) {
+    struct oidc_param params[TK_COUNT] = {
+        [TK_GRANT_TYPE] = {.name = "grant_type"},       [TK_CODE] = {.name = "code"},
+        [TK_REDIRECT_URI] = {.name = "redirect_uri"},   [TK_VERIFIER] = {.name = "code_verifier"},
+        [TK_CLIENT_ID] = {.name = "client_id"},         [TK_CLIENT_SECRET] = {.name = "client_secret"},
+        [TK_REFRESH_TOKEN] = {.name = "refresh_token"}, [TK_SCOPE] = {.name = "scope"},
+        [TK_TOKEN] = {.name = "token"},                 [TK_HINT] = {.name = "token_type_hint"},
+    };
+    oidc_params_init(params, TK_COUNT);
+    struct auth_rec_oauth_client client = {};
+    struct buf key;
+    buf_init(&key, alloc_heap());
+    bool basic = false, failed = false, found = false;
+    struct error err;
+    const char *refused = nullptr;
+    if (!oidc_form(req->content_type)) {
+        oidc_oauth_error(out, 400, "invalid_request", "the body must be application/x-www-form-urlencoded");
+    } else if (!oidc_params(req->body, params, TK_COUNT)) {
+        oidc_oauth_error(out, 400, "invalid_request", "a parameter is malformed or sent more than once");
+    } else if (!oidc_credentials(req, params, &basic, out)) {
+        // answered
+    } else if (!params[TK_CLIENT_ID].seen) {
+        oidc_oauth_error(out, 401, "invalid_client", "missing required credentials");
+    } else if ((refused = oidc_client_auth(p, az(params, TK_CLIENT_ID), params, &client, &failed, &err)) !=
+               nullptr) {
+        if (!failed) {
+            oidc_oauth_error(out, 401, "invalid_client", refused);
+        }
+    } else if (!params[TK_TOKEN].seen) {
+        oidc_oauth_error(out, 400, "invalid_request", "token is required");
+    } else if (auth_hash_key(az(params, TK_TOKEN), &key, &err) != status_ok) {
+        failed = true;
+    } else {
+        // The hint orders the search; an unknown one is ignored (RFC 7009 2.1). A token that isn't
+        // one, or isn't this client's, is answered as one revoked (2.2).
+        str client_id = az(params, TK_CLIENT_ID);
+        bool refresh_first = str_eq(az(params, TK_HINT), STR("refresh_token"));
+        enum status st = refresh_first ? oidc_revoke_refresh(p, buf_str(&key), client_id, &found, &err)
+                                       : oidc_revoke_access(p, buf_str(&key), client_id, &found, &err);
+        if (st == status_ok && !found) {
+            st = refresh_first ? oidc_revoke_access(p, buf_str(&key), client_id, &found, &err)
+                               : oidc_revoke_refresh(p, buf_str(&key), client_id, &found, &err);
+        }
+        failed = st != status_ok;
+        if (!failed) {
+            out->status = 200;
+            out->content_type = STR("");
+            buf_clear(&out->body);
+            auth_answer_field(out, STR("Cache-Control"), STR("no-store"));
+        }
+    }
+    if (failed) {
+        oidc_log(p, logline_level_error, "oauth revoke failed", "error", str_from(err.text), nullptr, STR(""));
+        oidc_oauth_error(out, 500, "server_error", "failed to revoke the token");
+    }
+    if (out->status == 401 && basic) {
+        out->www_authenticate = STR("Basic realm=\"auth\"");
+    }
+    buf_drop(&key);
+    lang_clear(alloc_heap(), &auth_rec_oauth_client_desc, &client);
     oidc_params_drop(params, TK_COUNT);
 }
 
@@ -1134,6 +1548,9 @@ void auth_oidc_answer(struct auth_oidc *p, enum auth_oidc_route route, const str
     case auth_oidc_userinfo:
         oidc_userinfo(p, req, out);
         return;
+    case auth_oidc_revoke:
+        oidc_revoke(p, req, out);
+        return;
     }
 }
 
@@ -1145,13 +1562,20 @@ static int64_t oidc_access_expires_ms(const void *msg) {
     return ((const struct auth_rec_oauth_access *)msg)->expires_ms;
 }
 
+static int64_t oidc_refresh_expires_ms(const void *msg) {
+    return ((const struct auth_rec_oauth_refresh *)msg)->expires_ms;
+}
+
 STATUS enum status auth_oidc_sweep(struct auth_oidc *p, uint32_t *removed, struct error *err) {
     int64_t now_ms = p->now(p->now_ctx) * 1000;
-    uint32_t codes = 0, tokens = 0;
+    uint32_t codes = 0, tokens = 0, refreshes = 0;
     enum status st = auth_store_sweep(p->store, auth_record_oauth_code, now_ms, oidc_code_expires_ms, &codes, err);
     if (st == status_ok) {
         st = auth_store_sweep(p->store, auth_record_oauth_access, now_ms, oidc_access_expires_ms, &tokens, err);
     }
-    *removed = codes + tokens;
+    if (st == status_ok) {
+        st = auth_store_sweep(p->store, auth_record_oauth_refresh, now_ms, oidc_refresh_expires_ms, &refreshes, err);
+    }
+    *removed = codes + tokens + refreshes;
     return st;
 }

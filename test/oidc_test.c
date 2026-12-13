@@ -713,7 +713,8 @@ TEST(a_token_request_is_refused_without_its_client_code_verifier_and_session) {
         {"grant_type=password", "", 400, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"unsupported "
                                          "grant_type\"}"},
         {"grant_type=client_credentials", "", 400, "{\"error\":\"unsupported_grant_type\","},
-        {"grant_type=refresh_token", "", 400, "{\"error\":\"unsupported_grant_type\","},
+        {"grant_type=refresh_token", "", 400, "{\"error\":\"invalid_request\",\"error_description\":\"client_id is "
+                                              "required\"}"},
         {"code=x", "", 400, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"missing required "
                             "grant_type\"}"},
         {"grant_type=authorization_code&grant_type=authorization_code", "", 400, "{\"error\":\"invalid_request\","},
@@ -1009,13 +1010,391 @@ TEST(the_discovery_document_names_the_provider_s_endpoints) {
             "\"authorization_endpoint\":\"https://auth.romaine.life/api/auth/oauth2/authorize\","
             "\"token_endpoint\":\"https://auth.romaine.life/api/auth/oauth2/token\","
             "\"userinfo_endpoint\":\"https://auth.romaine.life/api/auth/oauth2/userinfo\","
+            "\"revocation_endpoint\":\"https://auth.romaine.life/api/auth/oauth2/revoke\","
             "\"id_token_signing_alg_values_supported\":[\"RS256\"],\"subject_types_supported\":[\"public\"],"
             "\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],"
-            "\"grant_types_supported\":[\"authorization_code\"],\"code_challenge_methods_supported\":[\"S256\"],"
+            "\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],"
+            "\"code_challenge_methods_supported\":[\"S256\"],"
             "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"none\"],"
             "\"scopes_supported\":[\"openid\",\"profile\",\"email\",\"offline_access\"],"
             "\"prompt_values_supported\":[\"none\",\"login\",\"create\"],"
             "\"authorization_response_iss_parameter_supported\":true}"));
     buf_drop(&doc);
+    world_close(&w);
+}
+
+// ---- refresh tokens and revocation (piece 6b)
+
+static void revoke(struct world *w, str body, str authorization, struct auth_server_answer *a) {
+    answer_clear(a);
+    auth_oidc_answer(w->oidc, auth_oidc_revoke,
+                     &(struct auth_server_request){.method = STR("POST"),
+                                                   .path = STR("/api/auth/oauth2/revoke"),
+                                                   .content_type = STR("application/x-www-form-urlencoded"),
+                                                   .authorization = authorization,
+                                                   .body = body},
+                     a);
+}
+
+// A refresh request's form for token, with more appended (the client's credentials, a scope).
+static void refresh_form(str token, str more, struct buf *out) {
+    buf_init(out, alloc_heap());
+    buf_put(out, STR("grant_type=refresh_token&refresh_token="));
+    auth_query_escape(out, token);
+    buf_put(out, more);
+}
+
+// grafana's tokens for a browser with cookie and scope: its access and refresh tokens, cleared
+// first; false unless the answer was 200.
+static bool grafana_tokens(struct world *w, str cookie, const char *scope, struct buf *access, struct buf *refresh) {
+    struct buf code, form;
+    grafana_code(w, cookie, scope, &code);
+    token_form(buf_str(&code), verifier, grafana_cb, grafana_post, &form);
+    struct auth_server_answer a;
+    answer_init(&a);
+    token(w, buf_str(&form), STR(""), &a);
+    buf_clear(access);
+    buf_clear(refresh);
+    (void)json_field(buf_str(&a.body), "access_token", access);
+    (void)json_field(buf_str(&a.body), "refresh_token", refresh);
+    bool ok = a.status == 200;
+    auth_server_answer_drop(&a);
+    buf_drop(&form);
+    buf_drop(&code);
+    return ok;
+}
+
+// A refresh by grafana with token and more: the new tokens into access and refresh, cleared first.
+static void grafana_refresh(struct world *w, str token_, const char *more, struct auth_server_answer *a,
+                            struct buf *access, struct buf *refresh) {
+    struct buf form, extra;
+    buf_init(&extra, alloc_heap());
+    buf_put(&extra, str_from(grafana_post));
+    if (more != nullptr) {
+        buf_put(&extra, str_from(more));
+    }
+    refresh_form(token_, buf_str(&extra), &form);
+    token(w, buf_str(&form), STR(""), a);
+    buf_clear(access);
+    buf_clear(refresh);
+    (void)json_field(buf_str(&a->body), "access_token", access);
+    (void)json_field(buf_str(&a->body), "refresh_token", refresh);
+    buf_drop(&form);
+    buf_drop(&extra);
+}
+
+// Whether userinfo takes access.
+static bool live(struct world *w, str access) {
+    struct buf bearer;
+    buf_init(&bearer, alloc_heap());
+    buf_put(&bearer, STR("Bearer "));
+    buf_put(&bearer, access);
+    struct auth_server_answer a;
+    answer_init(&a);
+    userinfo(w, buf_str(&bearer), &a);
+    bool ok = a.status == 200;
+    auth_server_answer_drop(&a);
+    buf_drop(&bearer);
+    return ok;
+}
+
+TEST(a_refresh_token_rotates_and_one_used_again_ends_the_client_s_tokens_for_the_person) {
+    struct world w;
+    world_open(&w, "rotate");
+    put_user(&w, "u2", "Grace Hopper", true);
+    struct buf cookie, cookie2, a1, r1, a2, r2, a3, r3, other_a, other_r, argo_a, argo_r, u2_a, u2_r, id_token, payload;
+    struct buf *bufs[] = {&a1, &r1, &a2, &r2, &a3, &r3, &other_a, &other_r, &argo_a, &argo_r, &u2_a, &u2_r,
+                          &id_token, &payload};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    sign_in(&w, "u1", &cookie);
+    sign_in(&w, "u2", &cookie2);
+    test_now += 100;
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access email", &a1, &r1));
+    CHECK_EQ(r1.len, (size_t)43);
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 1U);
+    // Without offline_access, none.
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid email", &other_a, &other_r));
+    CHECK_EQ(other_r.len, (size_t)0);
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 1U);
+
+    // Rotated: new tokens, the same scopes, the first sign-in's auth_time and no nonce.
+    test_now += 1000;
+    struct auth_server_answer a;
+    answer_init(&a);
+    grafana_refresh(&w, buf_str(&r1), nullptr, &a, &a2, &r2);
+    CHECK_EQ(a.status, 200);
+    str v = {};
+    CHECK(field(&a, "Cache-Control", &v) && str_eq(v, STR("no-store")));
+    CHECK(has(buf_str(&a.body), STR("\"token_type\":\"Bearer\",\"expires_in\":3600,\"expires_at\":1797004700,"
+                                    "\"refresh_token\":\"")));
+    CHECK(has(buf_str(&a.body), STR("\"scope\":\"openid offline_access email\",\"id_token\":\"")));
+    CHECK_EQ(r2.len, (size_t)43);
+    CHECK(!str_eq(buf_str(&r2), buf_str(&r1)) && !str_eq(buf_str(&a2), buf_str(&a1)));
+    CHECK(json_field(buf_str(&a.body), "id_token", &id_token));
+    payload_of(buf_str(&id_token), &payload);
+    CHECK(has(buf_str(&payload), STR("\"aud\":\"grafana\"")));
+    CHECK(has(buf_str(&payload), STR("\"auth_time\":1797000000")));
+    CHECK(has(buf_str(&payload), STR("\"email\":\"ada@example.com\"")));
+    CHECK(!has(buf_str(&payload), STR("nonce")));
+    CHECK(has(buf_str(&w.log), STR("oauth tokens refreshed client=grafana user=u1")));
+    CHECK(!has(buf_str(&w.log), buf_str(&r1)) && !has(buf_str(&w.log), buf_str(&r2)));
+    CHECK(live(&w, buf_str(&a1)) && live(&w, buf_str(&a2)));
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 2U);
+
+    // Fewer scopes; one not granted is refused and leaves the token as it was.
+    grafana_refresh(&w, buf_str(&r2), "&scope=openid+profile", &a, &a3, &r3);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_scope\",\"error_description\":\"a scope asked for wasn't granted, "
+                           "or isn't one this client may have\"}"));
+    grafana_refresh(&w, buf_str(&r2), "&scope=openid", &a, &a3, &r3);
+    CHECK_EQ(a.status, 200);
+    CHECK(has(buf_str(&a.body), STR("\"scope\":\"openid\",\"id_token\":\"")));
+    CHECK(!has(buf_str(&a.body), STR("\"email\"")));
+    CHECK_EQ(r3.len, (size_t)43);
+
+    // Other families: grafana's second for u1, Argo CD's for u1 and grafana's for u2.
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access", &other_a, &other_r));
+    CHECK(grafana_tokens(&w, buf_str(&cookie2), "openid offline_access", &u2_a, &u2_r));
+    {
+        struct buf q, code, form;
+        az_query(&w, "argocd", argocd_cb, "openid offline_access", nullptr, &q);
+        authorize(&w, buf_str(&q), buf_str(&cookie), &a);
+        CHECK(code_of(&a, argocd_cb, &code));
+        token_form(buf_str(&code), verifier, argocd_cb, "&client_id=argocd", &form);
+        token(&w, buf_str(&form), STR(""), &a);
+        (void)json_field(buf_str(&a.body), "access_token", &argo_a);
+        (void)json_field(buf_str(&a.body), "refresh_token", &argo_r);
+        CHECK_EQ(argo_r.len, (size_t)43);
+        buf_drop(&form);
+        buf_drop(&code);
+        buf_drop(&q);
+    }
+
+    // r1, used, comes again: every grafana refresh token of u1's ends, with their access tokens.
+    grafana_refresh(&w, buf_str(&r1), nullptr, &a, &a3, &r3);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"invalid refresh token\"}"));
+    CHECK(has(buf_str(&w.log), STR("a used refresh token came again; the client's tokens for the person ended "
+                                   "client=grafana user=u1")));
+    CHECK(!live(&w, buf_str(&a1)) && !live(&w, buf_str(&a2)) && !live(&w, buf_str(&other_a)));
+    grafana_refresh(&w, buf_str(&other_r), nullptr, &a, &a3, &r3);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"invalid refresh token\"}"));
+    // An access token given without a refresh token stays, and so do the other families.
+    CHECK(live(&w, buf_str(&u2_a)) && live(&w, buf_str(&argo_a)));
+    grafana_refresh(&w, buf_str(&u2_r), nullptr, &a, &a3, &r3);
+    CHECK_EQ(a.status, 200);
+    {
+        struct buf form;
+        refresh_form(buf_str(&argo_r), STR("&client_id=argocd"), &form);
+        token(&w, buf_str(&form), STR(""), &a);
+        CHECK_EQ(a.status, 200);
+        buf_drop(&form);
+    }
+
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+    buf_drop(&cookie);
+    buf_drop(&cookie2);
+    auth_server_answer_drop(&a);
+    world_close(&w);
+}
+
+TEST(a_refresh_token_family_ends_ninety_days_after_its_first_token) {
+    struct world w;
+    world_open(&w, "family-end");
+    struct buf cookie, access, r, next;
+    buf_init(&access, alloc_heap());
+    buf_init(&r, alloc_heap());
+    buf_init(&next, alloc_heap());
+    sign_in(&w, "u1", &cookie);
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access", &access, &r));
+    struct auth_server_answer a;
+    answer_init(&a);
+    // The session it began under may end: a refresh token outlives it, as the plugin's did.
+    end_session(&w, buf_str(&cookie));
+    test_now += 89 * 24 * 60 * 60;
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK_EQ(a.status, 200);
+    buf_clear(&r);
+    buf_put(&r, buf_str(&next));
+    test_now += 24 * 60 * 60 - 1;
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK_EQ(a.status, 200);
+    buf_clear(&r);
+    buf_put(&r, buf_str(&next));
+    test_now += 1;
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"refresh token expired\"}"));
+    // Swept then, every one of the family.
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 3U);
+    uint32_t removed = 0;
+    struct error err;
+    CHECK(auth_oidc_sweep(w.oidc, &removed, &err) == status_ok);
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 0U);
+    buf_drop(&access);
+    buf_drop(&r);
+    buf_drop(&next);
+    buf_drop(&cookie);
+    auth_server_answer_drop(&a);
+    world_close(&w);
+}
+
+TEST(a_refresh_is_refused_without_its_client_and_person) {
+    struct world w;
+    world_open(&w, "refresh-refused");
+    put_client(&w, (struct client_spec){.id = "m2m", .secret = STR("x"), .skip_consent = true,
+                                        .redirect_uri = argocd_cb, .grant = "client_credentials"});
+    struct buf cookie, access, r, next, form;
+    buf_init(&access, alloc_heap());
+    buf_init(&r, alloc_heap());
+    buf_init(&next, alloc_heap());
+    sign_in(&w, "u1", &cookie);
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access", &access, &r));
+    struct auth_server_answer a;
+    answer_init(&a);
+    static const struct {
+        const char *more;
+        uint16_t status;
+        const char *body;
+    } bad[] = {
+        {"", 400, "{\"error\":\"invalid_request\",\"error_description\":\"client_id is required\"}"},
+        {"&client_id=grafana", 401,
+         "{\"error\":\"invalid_client\",\"error_description\":\"client secret must be provided\"}"},
+        {"&client_id=grafana&client_secret=nope", 401,
+         "{\"error\":\"invalid_client\",\"error_description\":\"invalid client_secret\"}"},
+        {"&client_id=argocd", 400,
+         "{\"error\":\"invalid_grant\",\"error_description\":\"refresh token was issued to another client\"}"},
+        {"&client_id=m2m&client_secret=x", 400,
+         "{\"error\":\"unauthorized_client\",\"error_description\":\"client is not authorized to use grant type "
+         "refresh_token\"}"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        refresh_form(buf_str(&r), str_from(bad[i].more), &form);
+        token(&w, buf_str(&form), STR(""), &a);
+        if (!str_eq(buf_str(&a.body), str_from(bad[i].body))) {
+            (void)fprintf(stderr, "refresh case %zu: %u %.*s\n", i, a.status, (int)a.body.len, a.body.ptr);
+        }
+        CHECK(body_is(&a, bad[i].status, bad[i].body));
+        buf_drop(&form);
+    }
+    token(&w, STR("grant_type=refresh_token&client_id=grafana"), STR(""), &a);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_request\",\"error_description\":\"refresh_token is required\"}"));
+    grafana_refresh(&w, STR("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), nullptr, &a, &access, &next);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"invalid refresh token\"}"));
+    // The client disabled; the person gone. Neither uses the token.
+    put_client(&w, (struct client_spec){.id = "grafana", .secret = secret, .skip_consent = true, .disabled = true,
+                                        .redirect_uri = grafana_cb});
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK(body_is(&a, 401, "{\"error\":\"invalid_client\",\"error_description\":\"client is disabled\"}"));
+    put_client(&w, (struct client_spec){.id = "grafana", .secret = secret, .skip_consent = true,
+                                        .redirect_uri = grafana_cb});
+    put_user(&w, "u1", "", false);
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"user no longer exists\"}"));
+    put_user(&w, "u1", "Ada", true);
+    // A scope the client may no longer have.
+    put_client(&w, (struct client_spec){.id = "grafana", .secret = secret, .skip_consent = true,
+                                        .redirect_uri = grafana_cb, .scopes = "offline_access email"});
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK_EQ(a.status, 400);
+    CHECK(has(buf_str(&a.body), STR("\"error\":\"invalid_scope\"")));
+    put_client(&w, (struct client_spec){.id = "grafana", .secret = secret, .skip_consent = true,
+                                        .redirect_uri = grafana_cb});
+    // Still the client's after all of them.
+    grafana_refresh(&w, buf_str(&r), nullptr, &a, &access, &next);
+    CHECK_EQ(a.status, 200);
+    buf_drop(&access);
+    buf_drop(&r);
+    buf_drop(&next);
+    buf_drop(&cookie);
+    auth_server_answer_drop(&a);
+    world_close(&w);
+}
+
+TEST(a_client_revokes_its_tokens_at_sign_out) {
+    struct world w;
+    world_open(&w, "revoke");
+    struct buf cookie, a1, r1, a2, r2, other_a, other_r, form;
+    struct buf *bufs[] = {&a1, &r1, &a2, &r2, &other_a, &other_r};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    sign_in(&w, "u1", &cookie);
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access", &a1, &r1));
+    struct auth_server_answer a;
+    answer_init(&a);
+    grafana_refresh(&w, buf_str(&r1), nullptr, &a, &a2, &r2);
+    CHECK(grafana_tokens(&w, buf_str(&cookie), "openid offline_access", &other_a, &other_r));
+
+    // Refused: no client, a wrong secret (by Basic, which says so), no token.
+    revoke(&w, STR("token=x"), STR(""), &a);
+    CHECK(body_is(&a, 401, "{\"error\":\"invalid_client\",\"error_description\":\"missing required credentials\"}"));
+    revoke(&w, STR("token=x"), STR("Basic Z3JhZmFuYTp4"), &a);
+    CHECK(body_is(&a, 401, "{\"error\":\"invalid_client\",\"error_description\":\"invalid client_secret\"}"));
+    CHECK_STR_EQ(a.www_authenticate, STR("Basic realm=\"auth\""));
+    revoke(&w, STR("client_id=grafana&client_secret=grafana%2Bsecret%2F1%3D"), STR(""), &a);
+    CHECK(body_is(&a, 400, "{\"error\":\"invalid_request\",\"error_description\":\"token is required\"}"));
+    answer_clear(&a);
+    auth_oidc_answer(w.oidc, auth_oidc_revoke,
+                     &(struct auth_server_request){.method = STR("POST"),
+                                                   .content_type = STR("application/json"),
+                                                   .body = STR("{\"token\":\"x\"}")},
+                     &a);
+    CHECK_EQ(a.status, 400);
+
+    // A token that isn't one, or is another client's: answered as revoked, and nothing changes.
+    revoke(&w, STR("token=AAAA&client_id=grafana&client_secret=grafana%2Bsecret%2F1%3D"), STR(""), &a);
+    CHECK_EQ(a.status, 200);
+    CHECK_EQ(a.body.len, (size_t)0);
+    buf_init(&form, alloc_heap());
+    buf_put(&form, STR("client_id=argocd&token="));
+    buf_put(&form, buf_str(&r2));
+    revoke(&w, buf_str(&form), STR(""), &a);
+    CHECK_EQ(a.status, 200);
+    buf_clear(&form);
+    buf_put(&form, STR("client_id=argocd&token="));
+    buf_put(&form, buf_str(&a2));
+    revoke(&w, buf_str(&form), STR(""), &a);
+    CHECK_EQ(a.status, 200);
+    CHECK(live(&w, buf_str(&a2)));
+
+    // An access token, whatever the hint: only it.
+    buf_clear(&form);
+    buf_put(&form, STR("token_type_hint=refresh_token&token="));
+    buf_put(&form, buf_str(&a1));
+    buf_put(&form, str_from(grafana_post));
+    revoke(&w, buf_str(&form), STR(""), &a);
+    CHECK_EQ(a.status, 200);
+    CHECK(!live(&w, buf_str(&a1)) && live(&w, buf_str(&a2)));
+    CHECK(has(buf_str(&w.log), STR("oauth access token revoked client=grafana user=u1")));
+
+    // The refresh token (as Chess Tactics sends it, by Basic): it and its family's access tokens.
+    buf_clear(&form);
+    buf_put(&form, STR("token_type_hint=access_token&token="));
+    buf_put(&form, buf_str(&r2));
+    revoke(&w, buf_str(&form), STR("Basic Z3JhZmFuYTpncmFmYW5hJTJCc2VjcmV0JTJGMSUzRA=="), &a);
+    CHECK_EQ(a.status, 200);
+    CHECK(has(buf_str(&w.log), STR("oauth refresh token revoked client=grafana user=u1")));
+    CHECK(!live(&w, buf_str(&a2)));
+    CHECK(!has(buf_str(&w.log), buf_str(&r2)) && !has(buf_str(&w.log), buf_str(&a2)));
+    // The other family stays...
+    CHECK(live(&w, buf_str(&other_a)));
+    // ...until the revoked one comes again, to be revoked or refreshed.
+    revoke(&w, buf_str(&form), STR("Basic Z3JhZmFuYTpncmFmYW5hJTJCc2VjcmV0JTJGMSUzRA=="), &a);
+    CHECK_EQ(a.status, 200);
+    CHECK(has(buf_str(&w.log), STR("a used refresh token came to be revoked; the client's tokens for the person "
+                                   "ended client=grafana user=u1")));
+    CHECK(!live(&w, buf_str(&other_a)));
+    grafana_refresh(&w, buf_str(&other_r), nullptr, &a, &a1, &r1);
+    CHECK_EQ(a.status, 400);
+    CHECK_EQ(count(&w, auth_record_oauth_refresh), 0U);
+
+    buf_drop(&form);
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+    buf_drop(&cookie);
+    auth_server_answer_drop(&a);
     world_close(&w);
 }

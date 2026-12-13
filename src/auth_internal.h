@@ -568,8 +568,9 @@ enum auth_record : uint8_t {
     auth_record_user_login,
     auth_record_oauth_code,
     auth_record_oauth_access,
+    auth_record_oauth_refresh,
 };
-#define AUTH_RECORD_COUNT 15U
+#define AUTH_RECORD_COUNT 16U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -987,6 +988,7 @@ enum auth_oidc_route : uint8_t {
     auth_oidc_authorize, // GET /api/auth/oauth2/authorize, in the browser
     auth_oidc_token,     // POST /api/auth/oauth2/token, from the client
     auth_oidc_userinfo,  // GET /api/auth/oauth2/userinfo, from the client
+    auth_oidc_revoke,    // POST /api/auth/oauth2/revoke, from the client
 };
 
 struct auth_oidc;
@@ -998,7 +1000,7 @@ void auth_oidc_answer(struct auth_oidc *o, enum auth_oidc_route route, const str
                       struct auth_server_answer *out);
 // The issuer's discovery document (/.well-known/openid-configuration), appended to out.
 void auth_oidc_discovery(const struct auth_oidc *o, struct buf *out);
-// Deletes the codes and access tokens that have expired, counting them into *removed.
+// Deletes the codes, access tokens and refresh tokens that have expired, counting them into *removed.
 STATUS enum status auth_oidc_sweep(struct auth_oidc *o, uint32_t *removed, struct error *err);
 // The client certificate's PEM in an X-Forwarded-Client-Cert header, appended to pem; false unless
 // it is exactly one element with exactly one Cert.
