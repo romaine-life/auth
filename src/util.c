@@ -441,6 +441,10 @@ void auth_base64(struct buf *out, const uint8_t *data, size_t len, bool url) {
     }
 }
 
+void auth_base64_put(struct buf *out, str bytes, bool url) {
+    auth_base64(out, (const uint8_t *)bytes.ptr, bytes.len, url);
+}
+
 static int util_b64_value(char c, bool url) {
     if (c >= 'A' && c <= 'Z') {
         return c - 'A';

@@ -143,6 +143,16 @@ minutes for first-party machine tokens and ten for SSH certificates. Old clients
 discarded by clients; fzt rejects them. Other existing JWT verifiers may accept such
 tokens until their original 24-hour expiry.
 
+## Tokens: the library (ORD-1174)
+
+`include/auth_token.h` is the C side's token library, moved here from ix/source (ORD-1173) so that
+auth and source share one copy. It checks JWTs (RS256 and ES256) against the issuers a program
+trusts (`auth_trust`: an issuer's JWKS read through the host's fetch, re-read only for a key it lacks),
+says what a checked token may do (`auth_rules`: grants by issuer, claim patterns and targets, plus
+targets anyone may read), and signs RS256 tokens as an issuer of its own (`auth_signer`: its JWKS and
+OpenID discovery document, its key kept as PEM). It is the first piece of one auth program in C, run
+at home and in the cloud (ORD-1174), where each side trusts the other for named grants.
+
 ## Stack
 
 - **Hono** on Node 22 (Web Standards request/response, portable to Bun / edge if we want it)
