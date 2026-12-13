@@ -1,0 +1,165 @@
+// auth's records on the house's log (ORD-1174): each message below is one record type's, declared
+// by auth, which alone writes them (kb c-world-house-records). Fields are only ever added: a
+// field's number keeps its meaning, and none goes. Times are milliseconds since 1970, UTC; 0 for
+// none. Ids are the TypeScript service's, kept by the import, so a token or a page that names one
+// still finds it.
+//
+// The signing key is not a record: it stays in the server's key file (signer_key), which no other
+// app reads. Sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
+syntax = "proto3";
+
+package auth;
+
+// auth.user, keyed by its id.
+message User {
+  string email = 1;
+  string name = 2;
+  bool email_verified = 3;
+  string image = 4;
+  // pending, user or admin. A new user starts pending.
+  string role = 5;
+  // The user's per-app settings: a JSON object, as the TypeScript service kept it.
+  string apps = 6;
+  int64 created_ms = 7;
+  int64 updated_ms = 8;
+}
+
+// auth.account: a user's sign-in at a provider, keyed by its id. The provider's tokens aren't kept:
+// sign-in needs only whose account it is.
+message Account {
+  // The user, by id.
+  string user = 1;
+  // microsoft or google.
+  string provider = 2;
+  // The user's id at the provider.
+  string account = 3;
+  string scope = 4;
+  int64 created_ms = 5;
+  int64 updated_ms = 6;
+}
+
+// auth.device: a machine a user registered once by the public half of a key the machine can't
+// export, keyed by its id. Revoking keeps the record, for the audit trail.
+message Device {
+  // The user who registered it, by id.
+  string user = 1;
+  string name = 2;
+  // The public key, a JWK as JSON.
+  string public_key_jwk = 3;
+  int64 created_ms = 4;
+  int64 last_used_ms = 5;
+  int64 revoked_ms = 6;
+}
+
+// auth.oauth-client: a client of auth's OAuth provider, keyed by its client id.
+message OauthClient {
+  // The TypeScript service's row id.
+  string id = 1;
+  // As the TypeScript service stored it, or empty for a public client.
+  string client_secret = 2;
+  bool disabled = 3;
+  bool skip_consent = 4;
+  bool enable_end_session = 5;
+  string subject_type = 6;
+  repeated string scopes = 7;
+  // The user who registered it, by id, or empty.
+  string user = 8;
+  int64 created_ms = 9;
+  int64 updated_ms = 10;
+  string name = 11;
+  string uri = 12;
+  string icon = 13;
+  repeated string contacts = 14;
+  string tos = 15;
+  string policy = 16;
+  string software_id = 17;
+  string software_version = 18;
+  string software_statement = 19;
+  repeated string redirect_uris = 20;
+  repeated string post_logout_redirect_uris = 21;
+  string token_endpoint_auth_method = 22;
+  repeated string grant_types = 23;
+  repeated string response_types = 24;
+  bool public = 25;
+  string type = 26;
+  bool require_pkce = 27;
+  string reference_id = 28;
+  // A JSON object, or empty.
+  string metadata = 29;
+}
+
+// auth.managed-origin: one origin pattern glimmung's reconciler allows for a project, keyed by its
+// id. Each is a trusted origin for sign-in and CORS.
+message ManagedOrigin {
+  // glimmung's project name ("tank-operator").
+  string project = 1;
+  // A host pattern, "https://*.tank.dev.romaine.life".
+  string wildcard = 2;
+  int64 created_ms = 3;
+  int64 updated_ms = 4;
+}
+
+// auth.cli-grant: a CLI's request for a bot token, approved in a browser, keyed by its id. Its
+// codes are kept only as hashes.
+message CliGrant {
+  string device_code_hash = 1;
+  string user_code_hash = 2;
+  string exchange_code_hash = 3;
+  // Versioned JSON: what the requester showed and what the approver gave (the TypeScript
+  // service's client_name column).
+  string client_name = 4;
+  string redirect_uri = 5;
+  string state = 6;
+  string code_challenge = 7;
+  string code_challenge_method = 8;
+  // pending, approved, denied or consumed.
+  string status = 9;
+  // Who approved it, by user id and email.
+  string approved_by_user = 10;
+  string approved_by_email = 11;
+  int64 created_ms = 12;
+  int64 expires_ms = 13;
+  int64 approved_ms = 14;
+  int64 consumed_ms = 15;
+}
+
+// auth.azure-grant and auth.break-glass-grant: a machine's request for Azure access or for break
+// glass, and the grant it became, keyed by its id. Every one is kept as the audit record.
+message AccessGrant {
+  string machine_subject = 1;
+  string device_name = 2;
+  // The Claude session it is for, or empty.
+  string session = 3;
+  string reason = 4;
+  int32 minutes = 5;
+  // pending, approved, denied, expired or revoked.
+  string status = 6;
+  int64 created_ms = 7;
+  int64 request_expires_ms = 8;
+  int64 decided_ms = 9;
+  string decided_by_email = 10;
+  int64 grant_expires_ms = 11;
+  int64 revoked_ms = 12;
+  int64 last_token_ms = 13;
+  int32 token_count = 14;
+  // A break-glass grant's scope ("ssh upstairspc"), or empty for full break glass.
+  string scope = 15;
+}
+
+// auth.agent-device-request: a PC's request to enrol an agent as a device, keyed by its id. Every
+// one is kept as the audit record.
+message AgentDeviceRequest {
+  string machine_subject = 1;
+  string pc_device = 2;
+  string agent_name = 3;
+  // The agent's public key, a JWK as JSON.
+  string public_key_jwk = 4;
+  // pending, approved or denied.
+  string status = 5;
+  int64 created_ms = 6;
+  int64 request_expires_ms = 7;
+  int64 decided_ms = 8;
+  string decided_by_email = 9;
+  // The device it became, by id, once approved.
+  string device = 10;
+}

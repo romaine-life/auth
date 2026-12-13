@@ -4,6 +4,8 @@
 
 #include <authclient.h>
 #include <decl.h>
+#include <house.h>
+#include <language.h>
 #include <netclient.h>
 #include <platform.h>
 #include <serve.h>
@@ -468,6 +470,7 @@ STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct 
     X(string, bind, "bind")                                                                                            \
     X(i64, port, "port")                                                                                               \
     X(string, signer_key, "signer_key")                                                                                \
+    X(string, store, "store")                                                                                          \
     X(string, log, "log")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 
@@ -482,6 +485,61 @@ struct auth_server;
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err);
 // Stops it, when it was started, and gives back what it holds.
 void auth_server_free(struct auth_server *s);
+
+// --- The store (store.c, ORD-1174) ---------------------------------------------------------------
+//
+// auth's records on the house's records layer, run by a house_host of one member over a folder: in
+// the cloud a volume's, and the house's one log at home after birth. Each record type's message is
+// in gen/auth/records.proto (auth_rec_*). The signing key isn't a record: it stays in signer_key.
+
+enum auth_record : uint8_t {
+    auth_record_user,
+    auth_record_account,
+    auth_record_device,
+    auth_record_oauth_client,
+    auth_record_managed_origin,
+    auth_record_cli_grant,
+    auth_record_azure_grant,
+    auth_record_break_glass_grant,
+    auth_record_agent_device_request,
+};
+#define AUTH_RECORD_COUNT 9U
+
+// A record type's name on the log ("auth.user"), and its message's descriptor.
+str auth_record_type(enum auth_record r);
+const struct lang_desc *auth_record_desc(enum auth_record r);
+
+struct auth_store;
+
+// Starts the member on dir (made when missing), from what its files hold, and declares every
+// record type. Fails on a folder or file it can't use, or a type the house refuses.
+STATUS enum status auth_store_open(struct allocator *a, str dir, struct auth_store **out, struct error *err);
+// Stops the member: what a change was told done is on disk already.
+void auth_store_close(struct auth_store *s);
+// One record, into msg (its type's auth_rec_* message, cleared first; lang_clear frees what it holds
+// after): *found false and *version 0 when there is none.
+STATUS enum status auth_store_get(struct auth_store *s, enum auth_record r, str key, void *msg, uint64_t *version,
+                                  bool *found, struct error *err);
+// Every record of a type with a key after `after` ("" for all), in key order: each(ctx, key,
+// version, msg) until it returns false. msg and key last only through the call.
+STATUS enum status auth_store_each(struct auth_store *s, enum auth_record r, str after,
+                                   bool (*each)(void *ctx, str key, uint64_t version, const void *msg), void *ctx,
+                                   struct error *err);
+
+// One record in a change: put msg at key, or remove it (msg nullptr). version is the one read: the
+// record's, or 0 for none.
+struct auth_store_put {
+    enum auth_record record;
+    str key;
+    uint64_t version;
+    const void *msg;
+};
+
+// A change, done whole or not at all, waited for until decided: *result HOUSE_DONE, HOUSE_STALE
+// (a record changed since it was read: read again and try again) or HOUSE_REFUSED, with why saying
+// which record or rule for the last two. Fails when the store has stopped.
+STATUS enum status auth_store_change(struct auth_store *s, const struct auth_store_put *puts, uint32_t count,
+                                     enum house_result *result, struct buf *why, struct error *err);
 STATUS enum status auth_server_start(struct auth_server *s, struct error *err);
 // Where it listens ("http://127.0.0.1:<port>"), appended.
 void auth_server_url(const struct auth_server *s, struct buf *out);

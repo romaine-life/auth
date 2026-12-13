@@ -160,16 +160,30 @@ the world and in the cloud. Its config is JSON:
 
 ```json
 {"issuer": "https://auth.romaine.life", "bind": "0.0.0.0", "port": 8081,
- "signer_key": "/data/signer.pem", "log": ""}
+ "signer_key": "/data/signer.pem", "store": "/data/store", "log": ""}
 ```
 
 `issuer` is its tokens' `iss` and the base of its discovery document; `bind` is `""` for loopback or
 `"0.0.0.0"` behind a gateway; `signer_key` is the RS256 key's PEM file, made the first time when it
-isn't there; `log` is a logline file, or `""` for standard output (a pod's log). So far it answers
+isn't there; `store` is the folder of its records (below); `log` is a logline file, or `""` for standard output (a pod's log). So far it answers
 `/health`, `/ready`, `/metrics` (Prometheus: answers by status class),
 `/.well-known/openid-configuration`, and its keys at `/.well-known/jwks.json` and `/api/auth/jwks`
 (the TypeScript service's two paths). Each request is one logline `request` line with its method,
 path (never the query, which can carry a code), status and time. It stops on SIGINT or SIGTERM.
+
+### Its records
+
+auth keeps its records in the house's records layer (ix/house), not in a database of its own: in
+the cloud one member over the `store` folder on a volume (`house_host`), and at home, after birth,
+the house's one log. `src/store.c` opens it and declares the record types, each a message in
+`gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
+`auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
+`auth.azure-grant`, `auth.break-glass-grant` and `auth.agent-device-request`, keyed by the
+TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
+record was read at; a stale one is refused, and the caller reads again.
+
+The signing key isn't a record: it stays in `signer_key`, which no other app reads. Providers'
+tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
 
 ## Stack
 

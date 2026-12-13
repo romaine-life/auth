@@ -23,6 +23,7 @@ enum : size_t { SERVER_CLASSES = 5 };
 struct auth_server {
     struct auth_server_config config;
     struct auth_signer *signer;
+    struct auth_store *store;
     struct serve_server http;
     bool serving;
     struct logline_logger log; // the config's log file, when it names one
@@ -42,6 +43,8 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = "port isn't 0 to 65535";
     } else if (out->signer_key.len == 0) {
         why = "signer_key names no file";
+    } else if (out->store.len == 0) {
+        why = "store names no folder";
     }
     if (why != nullptr) {
         error_set(err, "the config's %s", why);
@@ -100,7 +103,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     *s = (struct auth_server){.config = *config};
     *config = (struct auth_server_config){};
     logline_logger_open(&s->log, buf_str(&s->config.log));
-    if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), &s->signer, err) != status_ok) {
+    if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), &s->signer, err) != status_ok ||
+        auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
     }
@@ -116,6 +120,7 @@ void auth_server_free(struct auth_server *s) {
         serve_stop(&s->http);
     }
     logline_close(&s->log);
+    auth_store_close(s->store);
     auth_signer_free(s->signer);
     decl_drop(&auth_server_config_decl, &s->config);
     ALLOC_DROP(alloc_heap(), s, 1);
