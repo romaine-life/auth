@@ -24,6 +24,12 @@ enum : size_t { SERVER_KEY_BITS = 2048 };
 // The answers counted for /metrics, by status class (1xx..5xx).
 enum : size_t { SERVER_CLASSES = 5 };
 
+// The headers an answer may carry beyond serve's own.
+enum : size_t { SERVER_HEADERS = 24 };
+
+// How often expired sessions are swept.
+enum : uint64_t { SERVER_SWEEP_MS = 60 * 60 * 1000 };
+
 struct auth_server {
     struct auth_server_config config;
     struct auth_signer *signer;
@@ -32,6 +38,7 @@ struct auth_server {
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
     struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
+    struct auth_sessions *sessions; // a browser's sign-in (session.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
@@ -61,6 +68,13 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = "store names no folder";
     } else if (out->forgejo_actions.some) {
         why = auth_forgejo_config_problem(&out->forgejo_actions.value);
+    } else if (auth_sessions_domain_problem(buf_str(&out->cookie_domain)) != nullptr) {
+        why = "cookie_domain isn't lowercase labels";
+    }
+    for (size_t i = 0; why == nullptr && i < out->trusted_origins.len; i++) {
+        if (auth_sessions_origin_problem(buf_str(&out->trusted_origins.items[i])) != nullptr) {
+            why = "trusted_origins holds one that isn't scheme://host[:port], http or https, with a lowercase host";
+        }
     }
     for (size_t i = 0; why == nullptr && i < out->previous_keys.len; i++) {
         const struct auth_public_jwk *k = &out->previous_keys.items[i];
@@ -243,6 +257,13 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
         s->client = netclient_client_new(&(struct netclient_options){
             .dial_ms = 5'000, .headers_ms = 5'000, .idle_ms = 5'000, .give_up_ms = 10'000});
     }
+    s->sessions = auth_sessions_new(&(struct auth_sessions_options){.store = s->store,
+                                                                    .signer = s->signer,
+                                                                    .trusted = s->config.trusted_origins.items,
+                                                                    .trusted_count = s->config.trusted_origins.len,
+                                                                    .cookie_domain = buf_str(&s->config.cookie_domain),
+                                                                    .log = server_log_for,
+                                                                    .log_ctx = s});
     s->forgejo = auth_forgejo_new(&(struct auth_forgejo_options){
         .config = s->config.forgejo_actions.some ? &s->config.forgejo_actions.value : nullptr,
         .ssh_ca = s->ssh_ca,
@@ -259,6 +280,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_trust_set_clock(s->users, now, ctx);
     auth_devices_set_clock(s->devices, now, ctx);
     auth_forgejo_set_clock(s->forgejo, now, ctx);
+    auth_sessions_set_clock(s->sessions, now, ctx);
 }
 
 void auth_server_free(struct auth_server *s) {
@@ -269,6 +291,7 @@ void auth_server_free(struct auth_server *s) {
         serve_stop(&s->http);
     }
     auth_forgejo_free(s->forgejo);
+    auth_sessions_free(s->sessions);
     if (s->client != nullptr) {
         netclient_client_free(s->client);
     }
@@ -311,12 +334,38 @@ static void server_metrics(struct auth_server *s, struct buf *out) {
     }
 }
 
+static void server_route(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out);
+
 void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     out->status = 200;
     out->content_type = STR("application/json");
     out->allow = STR("GET, HEAD");
     out->www_authenticate = (str){};
     buf_clear(&out->body);
+    buf_clear(&out->fields);
+    server_route(s, req, out);
+    // Every /api/auth/* answer carries CORS's headers, as TypeScript's cors() on /api/auth/* gave.
+    if (str_starts_with(req->path, STR("/api/auth/"))) {
+        auth_sessions_cors(s->sessions, req, out);
+    }
+}
+
+void auth_answer_field(struct auth_server_answer *out, str name, str value) {
+    for (size_t i = 0; i < value.len; i++) {
+        if (value.ptr[i] == '\r' || value.ptr[i] == '\n' || value.ptr[i] == '\0') {
+            fault("auth: a %.*s header's value holds a CR, LF or NUL", (int)name.len, name.ptr);
+        }
+    }
+    if (out->fields.a == nullptr) {
+        buf_init(&out->fields, alloc_heap());
+    }
+    buf_put(&out->fields, name);
+    buf_put(&out->fields, STR(": "));
+    buf_put(&out->fields, value);
+    buf_put_byte(&out->fields, '\n');
+}
+
+static void server_route(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     static const str text = STR("text/plain; charset=utf-8");
     str method = req->method;
     str path = req->path;
@@ -335,7 +384,37 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
             device_route = i;
         }
     }
-    if (str_eq(path, STR("/api/auth/exchange/ssh-cert/forgejo"))) {
+    // A browser's session: get-session and token by GET, the sign-outs by POST.
+    static const struct {
+        const char *path;
+        enum auth_session_route route;
+        bool post;
+    } session_routes[] = {{"/api/auth/get-session", auth_session_get, false},
+                          {"/api/auth/token", auth_session_token, false},
+                          {"/api/auth/sign-out", auth_session_sign_out, true},
+                          {"/sign-out", auth_session_sign_out_form, true}};
+    size_t session_route = sizeof session_routes / sizeof session_routes[0];
+    for (size_t i = 0; i < sizeof session_routes / sizeof session_routes[0]; i++) {
+        if (str_eq(path, str_from(session_routes[i].path))) {
+            session_route = i;
+        }
+    }
+    if (str_eq(method, STR("OPTIONS")) && str_starts_with(path, STR("/api/auth/"))) {
+        // A preflight, answered for any /api/auth/* path as cors() answered it; its headers are
+        // auth_sessions_cors's.
+        out->status = 204;
+        out->content_type = STR("");
+        return;
+    }
+    if (session_route < sizeof session_routes / sizeof session_routes[0]) {
+        bool post = session_routes[session_route].post;
+        out->allow = post ? STR("POST") : STR("GET, HEAD");
+        if (post ? str_eq(method, STR("POST")) : get) {
+            auth_sessions_answer(s->sessions, session_routes[session_route].route, req, out);
+            return;
+        }
+        get = false;
+    } else if (str_eq(path, STR("/api/auth/exchange/ssh-cert/forgejo"))) {
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
             auth_forgejo_answer(s->forgejo, req, out);
@@ -386,8 +465,12 @@ static void server_handle(void *ctx, struct serve_request *req) {
     int64_t started = platform_unix_ms();
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
-    struct auth_server_request r = {.method = req->method, .path = req->path, .body = req->body};
+    struct auth_server_request r = {.method = req->method, .path = req->path, .query = req->query, .body = req->body};
     (void)serve_header(req, STR("Authorization"), &r.authorization);
+    (void)serve_header(req, STR("Cookie"), &r.cookie);
+    (void)serve_header(req, STR("Origin"), &r.origin);
+    (void)serve_header(req, STR("Referer"), &r.referer);
+    (void)serve_header(req, STR("Content-Type"), &r.content_type);
     auth_server_answer(s, &r, &a);
     // Counted and logged before it is sent, so whoever has the answer finds both already there;
     // ms is the time the answer took to make.
@@ -408,7 +491,7 @@ static void server_handle(void *ctx, struct serve_request *req) {
     server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0]);
     buf_drop(&ms);
     buf_drop(&status);
-    struct serve_field headers[2];
+    struct serve_field headers[SERVER_HEADERS];
     size_t header_count = 0;
     if (a.status == 405) {
         headers[header_count++] = (struct serve_field){STR("Allow"), a.allow};
@@ -416,10 +499,30 @@ static void server_handle(void *ctx, struct serve_request *req) {
     if (a.www_authenticate.len > 0) {
         headers[header_count++] = (struct serve_field){STR("WWW-Authenticate"), a.www_authenticate};
     }
+    // The answer's own, each "Name: value\n" (auth_answer_field).
+    str rest = buf_str(&a.fields);
+    while (rest.len > 0) {
+        size_t nl = str_find(rest, STR("\n"));
+        str line = str_slice(rest, 0, nl);
+        rest = nl < rest.len ? str_slice(rest, nl + 1, rest.len) : (str){};
+        size_t colon = str_find(line, STR(": "));
+        if (header_count == SERVER_HEADERS) {
+            fault("auth: an answer of more than %zu headers", (size_t)SERVER_HEADERS);
+        }
+        headers[header_count++] =
+            (struct serve_field){str_slice(line, 0, colon), str_slice(line, colon + 2, line.len)};
+    }
     bool head = str_eq(req->method, STR("HEAD"));
     serve_reply(req, a.status, a.content_type, head ? STR("") : buf_str(&a.body), header_count > 0 ? headers : nullptr,
                 header_count);
-    buf_drop(&a.body);
+    auth_server_answer_drop(&a);
+}
+
+void auth_server_answer_drop(struct auth_server_answer *a) {
+    if (a->fields.a != nullptr) {
+        buf_drop(&a->fields);
+    }
+    buf_drop(&a->body);
 }
 
 STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
@@ -451,6 +554,24 @@ void auth_server_url(const struct auth_server *s, struct buf *out) {
     serve_url(&s->http, out);
 }
 
+// Deletes the expired sessions, saying how many when there were any; a store that fails is logged and
+// tried again at the next sweep.
+static void server_sweep(struct auth_server *s) {
+    uint32_t removed = 0;
+    struct error err;
+    if (auth_sessions_sweep(s->sessions, &removed, &err) != status_ok) {
+        const struct logline_field fields[] = {{STR("error"), str_from(err.text)}};
+        server_log(s, logline_level_error, STR("session sweep failed"), fields, 1);
+    } else if (removed > 0) {
+        struct buf n;
+        buf_init(&n, alloc_heap());
+        buf_format(&n, "%u", removed);
+        const struct logline_field fields[] = {{STR("removed"), buf_str(&n)}};
+        server_log(s, logline_level_info, STR("expired sessions removed"), fields, 1);
+        buf_drop(&n);
+    }
+}
+
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
     if (count != 2 || !str_eq(args[0], STR("--config"))) {
         error_set(err, "serve --config FILE");
@@ -473,8 +594,11 @@ STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *e
         st = auth_server_start(s, err);
     }
     if (st == status_ok) {
-        // Until SIGINT or SIGTERM (a pod's stop), then the open requests are finished.
-        (void)netclient_cancel_wait(auth_cancel());
+        // Until SIGINT or SIGTERM (a pod's stop), then the open requests are finished; meanwhile
+        // expired sessions are swept, now and hourly.
+        do {
+            server_sweep(s);
+        } while (netclient_cancel_sleep(auth_cancel(), SERVER_SWEEP_MS) == netclient_ended_not);
         server_log(s, logline_level_info, STR("stopping"), nullptr, 0);
     }
     auth_server_free(s);

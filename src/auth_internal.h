@@ -509,8 +509,15 @@ DECL_RECORD(auth_forgejo_config, AUTH_FORGEJO_CONFIG);
     X(string, log, "log")                                                                                              \
     X(string, tailscale_audience, "tailscale_audience")                                                                \
     X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
-    X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")
+    X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")                                           \
+    X(list(string), trusted_origins, "trusted_origins")                                                                \
+    X(string, cookie_domain, "cookie_domain")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
+// trusted_origins: the origins ("https://homepage.romaine.life", "http://localhost:5173") a browser
+// page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
+// origin and the store's managed origins are trusted beside them. cookie_domain: the domain a
+// session's cookie is set on ("romaine.life", for every app under it), or "" for the issuer's host
+// alone.
 
 // json read into out (owning nothing yet), and checked. On failure out owns nothing.
 STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err);
@@ -541,8 +548,9 @@ enum auth_record : uint8_t {
     auth_record_azure_grant,
     auth_record_break_glass_grant,
     auth_record_agent_device_request,
+    auth_record_session,
 };
-#define AUTH_RECORD_COUNT 9U
+#define AUTH_RECORD_COUNT 10U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);
@@ -591,14 +599,28 @@ struct auth_server_answer {
     struct buf body;
     str allow;
     str www_authenticate; // the WWW-Authenticate header (RFC 6750), "" for none
+    // More headers, each "Name: value\n" (Set-Cookie, Location, CORS), added with auth_answer_field;
+    // made on first use, dropped by whoever drops body.
+    struct buf fields;
 };
 
-// A request, as far as an answer reads it: path is the target before any '?'; authorization is
-// the Authorization header's value ("" for none).
+// Adds a header to an answer. A value holding a CR, LF or NUL faults: every value here is the
+// server's own or one checked before.
+void auth_answer_field(struct auth_server_answer *out, str name, str value);
+// Drops what an answer holds: its body, and its headers when it has any.
+void auth_server_answer_drop(struct auth_server_answer *a);
+
+// A request, as far as an answer reads it: path is the target before any '?', and query what is
+// after it (undecoded); each header's value is "" when it wasn't sent.
 struct auth_server_request {
     str method;
     str path;
+    str query;
     str authorization;
+    str cookie;
+    str origin;
+    str referer;
+    str content_type;
     str body;
 };
 
@@ -700,6 +722,53 @@ void auth_devices_free(struct auth_devices *d);
 void auth_devices_set_clock(struct auth_devices *d, auth_clock_fn *now, void *ctx);
 void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, const struct auth_server_request *req,
                          struct auth_server_answer *out);
+
+// --- A browser's sign-in (session.c, ORD-1174 piece 5) --------------------------------------------
+//
+// The session cookie every app under cookie_domain shares, kept as auth.session records keyed by the
+// token's SHA-256, and the routes the apps call with it.
+
+// Why origin can't be a trusted origin (scheme://host[:port], http or https, a lowercase host), in
+// words after "the config's trusted_origins holds one that", or nullptr when it can.
+const char *auth_sessions_origin_problem(str origin);
+// Why domain can't be the cookie's (lowercase labels), or nullptr when it can ("" is the issuer's
+// host alone).
+const char *auth_sessions_domain_problem(str domain);
+
+struct auth_sessions_options {
+    struct auth_store *store;
+    const struct auth_signer *signer; // its issuer: the cookie's Secure, a token's iss and aud
+    const struct buf *trusted;        // the config's trusted_origins
+    size_t trusted_count;
+    str cookie_domain;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_session_route : uint8_t {
+    auth_session_get,           // GET /api/auth/get-session
+    auth_session_token,         // GET /api/auth/token
+    auth_session_sign_out,      // POST /api/auth/sign-out
+    auth_session_sign_out_form, // POST /sign-out
+};
+
+struct auth_sessions;
+// Over o's store and signer, which outlive it; o's strings are copied.
+struct auth_sessions *auth_sessions_new(const struct auth_sessions_options *o);
+void auth_sessions_free(struct auth_sessions *s);
+void auth_sessions_set_clock(struct auth_sessions *s, auth_clock_fn *now, void *ctx);
+// A new session for user (an account that isn't a service's), its cookie set on out.
+STATUS enum status auth_sessions_start(struct auth_sessions *s, str user, struct auth_server_answer *out,
+                                       struct error *err);
+// Whether a browser page at origin may sign in from, take a token from and sign out from here.
+bool auth_sessions_origin_trusted(struct auth_sessions *s, str origin);
+// The CORS headers of an /api/auth/* answer to req, its preflight's (OPTIONS) included: the
+// request's Origin echoed, with credentials, only when it is trusted; Vary: Origin always.
+void auth_sessions_cors(struct auth_sessions *s, const struct auth_server_request *req, struct auth_server_answer *out);
+void auth_sessions_answer(struct auth_sessions *s, enum auth_session_route route, const struct auth_server_request *req,
+                          struct auth_server_answer *out);
+// Deletes every expired session, *removed saying how many.
+STATUS enum status auth_sessions_sweep(struct auth_sessions *s, uint32_t *removed, struct error *err);
 
 // serve --config FILE: serves until SIGINT or SIGTERM.
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);
