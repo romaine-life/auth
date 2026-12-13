@@ -589,6 +589,24 @@ STATUS enum status auth_cmd_make_key(const str *args, size_t count, struct error
 // checked, a forged one refused, the JWKS and a config. Prints "self-test: ok".
 STATUS enum status auth_cmd_self_test(struct error *err);
 
+// import (import.c): the TypeScript service's Postgres, as pg_dump's plain format writes it, into
+// an empty store, once (ORD-1174, cutover). What it carries and drops is in import.c's head.
+#define AUTH_IMPORT_TABLES 16U
+struct auth_import_counts {
+    uint32_t carried[AUTH_RECORD_COUNT];
+    uint32_t previous_keys;
+    // Rows left behind, by the import's table (sessions, tokens, consents...).
+    uint32_t dropped[AUTH_IMPORT_TABLES];
+};
+// dump into store, which must hold no records; previous_keys gets the TypeScript service's public
+// keys as the config's previous_keys array. Stops at the first row it can't carry, saying which;
+// what it put before then stays, so a failed import is run again into a new store.
+STATUS enum status auth_import(struct auth_store *store, str dump, struct buf *previous_keys,
+                               struct auth_import_counts *counts, struct error *err);
+// One line: each record type's count, the keys, and each dropped table's rows.
+void auth_import_summary(const struct auth_import_counts *c, struct buf *out);
+STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *err);
+
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
 
 // in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for

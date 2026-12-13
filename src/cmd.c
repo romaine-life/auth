@@ -448,6 +448,9 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     if (str_eq(name, STR("serve"))) {
         return auth_cmd_serve(&args[1], count - 1, err);
     }
+    if (str_eq(name, STR("import"))) {
+        return auth_cmd_import(&args[1], count - 1, err);
+    }
     if (str_eq(name, STR("make-key"))) {
         return auth_cmd_make_key(&args[1], count - 1, err);
     }
