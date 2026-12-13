@@ -359,6 +359,27 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     CHECK_STR_EQ(buf_str(&body), STR("ok"));
     netclient_response_free(r);
 
+    // A bearer that isn't a token: 401, and RFC 6750's challenge on the wire.
+    struct buf grants_url;
+    buf_init(&grants_url, alloc_heap());
+    auth_server_url(s, &grants_url);
+    buf_put(&grants_url, STR("/api/admin/machines/grants"));
+    const struct netclient_header bearer[] = {{STR("Authorization"), STR("Bearer x")},
+                                              {STR("Content-Type"), STR("application/json")}};
+    const struct netclient_request post = {.method = STR("POST"),
+                                           .url = buf_str(&grants_url),
+                                           .headers = bearer,
+                                           .header_count = 2,
+                                           .has_body = true,
+                                           .body = STR("{}")};
+    CHECK_EQ(netclient_send(client, &post, &r, &e), status_ok);
+    CHECK_EQ(netclient_response_status(r), (uint16_t)401);
+    str challenge = {};
+    CHECK(netclient_response_header(r, STR("WWW-Authenticate"), &challenge));
+    CHECK_STR_EQ(challenge, STR("Bearer error=\"invalid_token\""));
+    netclient_response_free(r);
+    buf_drop(&grants_url);
+
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
     answer(s, "GET", "/metrics", &a);

@@ -671,6 +671,10 @@ static void util_json_write(struct buf *out, yyjson_val *v) {
     }
 }
 
+void auth_json_write_value(struct buf *out, yyjson_val *v) {
+    util_json_write(out, v);
+}
+
 bool auth_json_canonical(str text, struct buf *out) {
     yyjson_read_err e;
     yyjson_doc *doc =
