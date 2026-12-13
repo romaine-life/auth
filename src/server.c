@@ -425,9 +425,17 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     auth_trust_signer(s->users, s->signer, buf_str(&s->config.issuer));
     // TypeScript checked these with jose's jwtVerify and no clockTolerance (enroll, machine grants).
     auth_trust_set_jose_time(s->users, 0);
+    s->sessions = auth_sessions_new(&(struct auth_sessions_options){.store = s->store,
+                                                                    .signer = s->signer,
+                                                                    .trusted = s->config.trusted_origins.items,
+                                                                    .trusted_count = s->config.trusted_origins.len,
+                                                                    .cookie_domain = buf_str(&s->config.cookie_domain),
+                                                                    .log = server_log_for,
+                                                                    .log_ctx = s});
     s->devices = auth_devices_new(&(struct auth_devices_options){.store = s->store,
                                                                  .signer = s->signer,
                                                                  .users = s->users,
+                                                                 .sessions = s->sessions,
                                                                  .ssh_ca = s->ssh_ca,
                                                                  .tailscale_audience =
                                                                      buf_str(&s->config.tailscale_audience),
@@ -441,13 +449,6 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
         s->client = netclient_client_new(&(struct netclient_options){
             .dial_ms = 5'000, .headers_ms = 5'000, .idle_ms = 5'000, .give_up_ms = 10'000});
     }
-    s->sessions = auth_sessions_new(&(struct auth_sessions_options){.store = s->store,
-                                                                    .signer = s->signer,
-                                                                    .trusted = s->config.trusted_origins.items,
-                                                                    .trusted_count = s->config.trusted_origins.len,
-                                                                    .cookie_domain = buf_str(&s->config.cookie_domain),
-                                                                    .log = server_log_for,
-                                                                    .log_ctx = s});
     s->pc = auth_pc_new(&(struct auth_pc_options){.store = s->store,
                                                   .sessions = s->sessions,
                                                   .issuer = buf_str(&s->config.issuer),
@@ -709,6 +710,10 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         {"/api/agent-devices/requests", auth_device_agent_status, false, true},
         {"/api/approvals/decide", auth_device_decide, true, false},
         {"/api/approvals/give", auth_device_give, true, false},
+        // The approval pages: GET, and POST from their forms.
+        {"/azure-access", auth_device_azure_page, false, true},
+        {"/break-glass", auth_device_break_glass_page, false, true},
+        {"/agent-device", auth_device_agent_page, false, true},
     };
     size_t approval_route = sizeof approval_routes / sizeof approval_routes[0];
     for (size_t i = 0; i < sizeof approval_routes / sizeof approval_routes[0]; i++) {
@@ -881,10 +886,13 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         }
         get = false;
     } else if (approval_route < sizeof approval_routes / sizeof approval_routes[0]) {
+        enum auth_device_route route = approval_routes[approval_route].route;
+        bool page = route == auth_device_azure_page || route == auth_device_break_glass_page ||
+                    route == auth_device_agent_page;
         bool post = approval_routes[approval_route].post;
-        out->allow = post ? STR("POST") : STR("GET, HEAD");
-        if (post ? str_eq(method, STR("POST")) : get) {
-            auth_devices_answer(s->devices, approval_routes[approval_route].route, req, out);
+        out->allow = page ? STR("GET, HEAD, POST") : post ? STR("POST") : STR("GET, HEAD");
+        if (page ? get || str_eq(method, STR("POST")) : post ? str_eq(method, STR("POST")) : get) {
+            auth_devices_answer(s->devices, route, req, out);
             return;
         }
         get = false;

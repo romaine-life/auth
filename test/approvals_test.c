@@ -64,6 +64,7 @@ struct world {
     struct auth_store *store;
     struct auth_signer *signer;
     struct auth_trust *users;
+    struct auth_sessions *sessions;
     struct auth_devices *devices;
     struct key approver; // dev_approver, nelsonpc's, u1's
     struct key stranger; // dev_stranger, upstairspc's, u1's, on no approver list
@@ -123,9 +124,13 @@ static void world_open(struct world *w, const char *name) {
     auth_trust_set_clock(w->users, test_clock, nullptr);
     auth_trust_signer(w->users, w->signer, issuer);
     auth_trust_set_jose_time(w->users, 0);
+    w->sessions = auth_sessions_new(&(struct auth_sessions_options){
+        .store = w->store, .signer = w->signer, .cookie_domain = STR("example")});
+    auth_sessions_set_clock(w->sessions, test_clock, nullptr);
     w->devices = auth_devices_new(&(struct auth_devices_options){.store = w->store,
                                                                  .signer = w->signer,
                                                                  .users = w->users,
+                                                                 .sessions = w->sessions,
                                                                  .approvers = approvers,
                                                                  .approver_count = 1,
                                                                  .log = quiet});
@@ -143,6 +148,7 @@ static void world_close(struct world *w) {
     key_drop(&w->stranger);
     key_drop(&w->approver);
     auth_devices_free(w->devices);
+    auth_sessions_free(w->sessions);
     auth_trust_free(w->users);
     auth_signer_free(w->signer);
     auth_store_close(w->store);
@@ -573,5 +579,93 @@ TEST(an_approved_agent_device_request_makes_the_agents_device) {
     buf_drop(&id);
     buf_drop(&body);
     key_drop(&agent);
+    world_close(&w);
+}
+
+// An approval page's answer to method on path, with cookie and a form body.
+static void page(struct world *w, enum auth_device_route route, const char *method, str path, str cookie,
+                 str authorization, const char *form, struct auth_server_answer *a) {
+    auth_server_answer_drop(a);
+    *a = (struct auth_server_answer){};
+    buf_init(&a->body, alloc_heap());
+    struct auth_server_request req = {.method = str_from(method),
+                                      .path = path,
+                                      .cookie = cookie,
+                                      .authorization = authorization,
+                                      .content_type = STR("application/x-www-form-urlencoded"),
+                                      .body = str_from(form)};
+    auth_devices_answer(w->devices, route, &req, a);
+}
+
+static bool says(const struct auth_server_answer *a, uint16_t status, const char *text) {
+    bool ok = a->status == status && str_find(buf_str(&a->body), str_from(text)) < a->body.len;
+    if (!ok) {
+        (void)fprintf(stderr, "wanted %u with %s, got %u %.*s\n", status, text, a->status, (int)a->body.len,
+                      a->body.ptr);
+    }
+    return ok;
+}
+
+TEST(an_admin_decides_a_request_on_its_page_and_the_agent_page_takes_no_token) {
+    struct world w;
+    world_open(&w, "pages");
+    struct reply r;
+    struct buf id, path, cookie, bearer, where;
+    file(&w, auth_device_azure_request, "nelsonpc", STR("{\"reason\":\"rotate <keys>\",\"minutes\":30}"), &r, &id);
+    buf_drop(&r.body);
+    buf_init(&path, alloc_heap());
+    buf_format(&path, "/azure-access/%.*s", (int)id.len, id.ptr);
+    buf_init(&where, alloc_heap());
+    buf_put(&where, STR("Location: /pc-sign-in?callbackURL="));
+    auth_query_escape(&where, buf_str(&path));
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+
+    page(&w, auth_device_azure_page, "GET", buf_str(&path), STR(""), STR(""), "", &a);
+    CHECK(a.status == 302 && str_find(buf_str(&a.fields), buf_str(&where)) < a.fields.len);
+    page(&w, auth_device_azure_page, "POST", buf_str(&path), STR(""), STR(""), "decision=approve", &a);
+    CHECK(says(&a, 401, "forbidden"));
+
+    buf_init(&cookie, alloc_heap());
+    struct auth_server_answer started = {};
+    buf_init(&started.body, alloc_heap());
+    struct error err;
+    (void)auth_sessions_start(w.sessions, STR("u1"), &started, &err);
+    str set = buf_str(&started.fields);
+    set = str_slice(set, str_find(set, STR("Set-Cookie: ")) + 12, SIZE_MAX);
+    buf_put(&cookie, str_slice(set, 0, str_find(set, STR(";"))));
+    auth_server_answer_drop(&started);
+
+    page(&w, auth_device_azure_page, "GET", buf_str(&path), buf_str(&cookie), STR(""), "", &a);
+    CHECK(says(&a, 200, "nelsonpc is asking for Azure access for 30 minutes."));
+    CHECK(says(&a, 200, "rotate &lt;keys&gt;") && says(&a, 200, "value=\"approve\""));
+    page(&w, auth_device_azure_page, "POST", buf_str(&path), buf_str(&cookie), STR(""), "decision=maybe", &a);
+    CHECK(says(&a, 400, "invalid decision"));
+    page(&w, auth_device_azure_page, "POST", buf_str(&path), buf_str(&cookie), STR(""), "decision=approve", &a);
+    CHECK(says(&a, 200, "Approved by ada@example.com: nelsonpc has Azure access until "));
+    CHECK(says(&a, 200, "value=\"revoke\""));
+    page(&w, auth_device_azure_page, "POST", buf_str(&path), buf_str(&cookie), STR(""), "decision=deny", &a);
+    CHECK(says(&a, 409, "Nothing changed: Approved by ada@example.com"));
+    page(&w, auth_device_azure_page, "POST", buf_str(&path), buf_str(&cookie), STR(""), "decision=revoke", &a);
+    CHECK(says(&a, 200, "Revoked by ada@example.com: no new Azure sign-ins."));
+    page(&w, auth_device_azure_page, "GET", STR("/azure-access/aza_nothing"), buf_str(&cookie), STR(""), "", &a);
+    CHECK(says(&a, 404, "No Azure access request has that link."));
+
+    // A token that isn't an admin's is refused; the agent device page looks at no token at all.
+    machine_bearer(&w, "nelsonpc", &bearer);
+    page(&w, auth_device_azure_page, "GET", buf_str(&path), STR(""), buf_str(&bearer), "", &a);
+    CHECK(says(&a, 403, "forbidden"));
+    page(&w, auth_device_agent_page, "POST", STR("/agent-device/adr_x"), STR(""), buf_str(&bearer),
+         "decision=approve", &a);
+    CHECK(says(&a, 401, "forbidden"));
+    page(&w, auth_device_agent_page, "GET", STR("/agent-device/adr_x"), buf_str(&cookie), STR(""), "", &a);
+    CHECK(says(&a, 404, "No agent device request has that link."));
+
+    auth_server_answer_drop(&a);
+    buf_drop(&bearer);
+    buf_drop(&cookie);
+    buf_drop(&where);
+    buf_drop(&path);
+    buf_drop(&id);
     world_close(&w);
 }

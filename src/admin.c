@@ -87,7 +87,7 @@ uint16_t auth_admin_gate(struct auth_store *store, struct auth_sessions *session
             buf_put(email, u.email);
         }
         lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
-    } else if (str_starts_with(req->authorization, STR("Bearer "))) {
+    } else if (users != nullptr && str_starts_with(req->authorization, STR("Bearer "))) {
         struct auth_token t;
         auth_token_init(&t, alloc_heap());
         str bearer = auth_trim_space(str_slice(req->authorization, 7, req->authorization.len - 7));

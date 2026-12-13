@@ -19,6 +19,7 @@
 #include <authclient.h>
 #include <netclient.h>
 #include <psa/crypto.h>
+#include <serve.h>
 #include <yyjson.h>
 
 #include "auth/records.h"
@@ -1414,6 +1415,492 @@ STATUS static enum status approval_give(struct auth_device_call *c) {
     return st;
 }
 
+
+// ---- The approval pages (piece 8d; server.ts's /azure-access/:id, /break-glass/:id and
+// /agent-device/:id): an administrator reviews a request in the browser and decides it there.
+
+// The page's admin, by session (or, but for the agent device page, by an admin's token), into
+// email: true when there is one; otherwise answered as server.ts did: a GET is sent to sign in and
+// back, a POST refused 401, anyone else's 403.
+static bool approval_page_gate(struct auth_device_call *c, bool session_only, struct buf *email, enum status *st) {
+    struct buf user, back;
+    buf_init(&user, alloc_heap());
+    buf_init(&back, alloc_heap());
+    uint16_t gate = auth_admin_gate(c->d->store, c->d->sessions, session_only ? nullptr : c->d->users, c->req, c->out,
+                                    &user, email, &c->err);
+    bool post = str_eq(c->req->method, STR("POST"));
+    if (gate == 500) {
+        *st = auth_device_internal(c);
+    } else if (gate == 302 && !post) {
+        // pcSignInPath: PC sign-in first, then back to this same page.
+        buf_put(&back, STR("/pc-sign-in?callbackURL="));
+        auth_query_escape(&back, c->req->path);
+        c->out->status = 302;
+        c->out->content_type = STR("");
+        buf_clear(&c->out->body);
+        auth_answer_field(c->out, STR("Location"), buf_str(&back));
+    } else if (gate != 0) {
+        c->out->status = gate == 302 ? 401 : 403;
+        c->out->content_type = STR("text/plain; charset=utf-8");
+        buf_clear(&c->out->body);
+        buf_put(&c->out->body, STR("forbidden"));
+    }
+    buf_drop(&back);
+    buf_drop(&user);
+    return gate == 0;
+}
+
+static void approval_page_text(struct auth_device_call *c, uint16_t status, str text) {
+    c->out->status = status;
+    c->out->content_type = STR("text/plain; charset=utf-8");
+    buf_clear(&c->out->body);
+    buf_put(&c->out->body, text);
+}
+
+// A time as "HH:MM UTC".
+static void approval_hhmm(struct buf *out, int64_t ms) {
+    int64_t year = 0;
+    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    auth_civil(ms / 1000, &year, &month, &day, &hour, &minute, &second);
+    buf_format(out, "%02d:%02d UTC", hour, minute);
+}
+
+static void approval_row(struct buf *grid, const char *label, str value) {
+    buf_format(grid, "\n              <label>%s</label>\n              <input readonly value=\"", label);
+    auth_pages_escape(grid, value);
+    buf_put(grid, STR("\" />"));
+}
+
+static void approval_button(struct buf *actions, const char *decision, str label, str meta) {
+    buf_format(actions, "\n            <button class=\"signin-btn\" type=\"submit\" name=\"decision\" value=\"%s\">\n"
+                        "              <span class=\"signin-label\">", decision);
+    auth_pages_escape(actions, label);
+    buf_put(actions, STR("</span>\n              <span class=\"signin-meta\">"));
+    auth_pages_escape(actions, meta);
+    buf_put(actions, STR("</span>\n            </button>"));
+}
+
+static void approval_form_open(struct buf *actions, const char *base, str id) {
+    buf_format(actions, "<form class=\"signin-stack\" method=\"POST\" action=\"/%s/", base);
+    auth_pages_escape(actions, id);
+    buf_put(actions, STR("\">"));
+}
+
+// What a break-glass grant lets its session do (breakGlassAccess): a scoped one only its scope, and
+// the cluster token only when that scope is "cluster".
+static void approval_bg_access(const struct auth_rec_access_grant *g, struct buf *out) {
+    if (g->scope.len == 0) {
+        buf_put(out, STR("past owner-guard for every service, and cluster-admin on the home cluster"));
+    } else if (str_eq(g->scope, STR("cluster"))) {
+        buf_put(out, STR("kubectl and helm on the home cluster past owner-guard, as cluster-admin"));
+    } else {
+        buf_put(out, g->scope);
+        buf_put(out, STR(" past owner-guard, and nothing else"));
+    }
+}
+
+// What an Azure or break-glass page says of its grant (azureAccessMessage, breakGlassMessage).
+static void approval_grant_message(const struct auth_rec_access_grant *g, bool bg, str status, struct buf *out) {
+    struct buf until;
+    buf_init(&until, alloc_heap());
+    if (g->grant_expires_ms != 0) {
+        approval_hhmm(&until, g->grant_expires_ms);
+    }
+    str device = g->device_name, by = g->decided_by_email, scope = g->scope;
+    int minutes = (int)g->minutes;
+    if (str_eq(status, STR("pending")) && !bg) {
+        if (g->session.len > 0) {
+            buf_format(out, "A Claude session on %.*s is asking for Azure access for %d minutes, and to run az "
+                            "and kubectl itself while it lasts.",(int)device.len, device.ptr, minutes);
+        } else {
+            buf_format(out, "%.*s is asking for Azure access for %d minutes.", (int)device.len, device.ptr, minutes);
+        }
+    } else if (str_eq(status, STR("pending"))) {
+        if (scope.len == 0) {
+            buf_format(out, "A Claude session on %.*s is asking for full break-glass, cluster-admin on the home "
+                            "cluster included, for %d minutes.",(int)device.len, device.ptr, minutes);
+        } else {
+            buf_format(out, "A Claude session on %.*s is asking for %.*s for %d minutes.", (int)device.len, device.ptr,
+                       (int)scope.len, scope.ptr, minutes);
+        }
+    } else if (str_eq(status, STR("approved")) && !bg) {
+        buf_format(out, "Approved by %.*s: %.*s has Azure access until %.*s.", (int)by.len, by.ptr, (int)device.len,
+                   device.ptr, (int)until.len, (const char *)until.ptr);
+    } else if (str_eq(status, STR("approved"))) {
+        buf_format(out, "Approved by %.*s: the session on %.*s has ", (int)by.len, by.ptr, (int)device.len, device.ptr);
+        approval_bg_access(g, out);
+        buf_format(out, ", until %.*s.", (int)until.len, (const char *)until.ptr);
+    } else if (str_eq(status, STR("denied"))) {
+        buf_format(out, "Denied by %.*s.", (int)by.len, by.ptr);
+    } else if (str_eq(status, STR("revoked")) && !bg) {
+        buf_format(out, "Revoked by %.*s: no new Azure sign-ins. One already made lasts until its token ends, within "
+                        "the hour.", (int)by.len, by.ptr);
+    } else if (str_eq(status, STR("revoked")) && (scope.len == 0 || str_eq(scope, STR("cluster")))) {
+        buf_format(out, "Revoked by %.*s: owner-guard is back and no new cluster tokens are signed. One already signed "
+                        "lasts until it ends, within 10 minutes.", (int)by.len, by.ptr);
+    } else if (str_eq(status, STR("revoked"))) {
+        buf_format(out, "Revoked by %.*s: owner-guard refuses %.*s again.", (int)by.len, by.ptr, (int)scope.len,
+                   scope.ptr);
+    } else if (g->grant_expires_ms != 0) {
+        buf_format(out, "This grant ended at %.*s.", (int)until.len, (const char *)until.ptr);
+    } else {
+        buf_put(out, STR("This request expired without a decision."));
+    }
+    buf_drop(&until);
+}
+
+// The Azure or break-glass page: the grant g (nullptr: none has that link), with words before the
+// message ("Nothing changed: ") or the message alone.
+static void approval_grant_page(struct auth_device_call *c, uint16_t status, bool bg, str id,
+                                const struct auth_rec_access_grant *g, const char *lead) {
+    struct buf message, grid, actions, access, minutes, heading;
+    struct buf *bufs[] = {&message, &grid, &actions, &access, &minutes, &heading};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    str now_status = g != nullptr ? approval_status(g, c->now) : STR("");
+    if (g == nullptr) {
+        buf_put(&message, bg ? STR("No break-glass request has that link.")
+                              : STR("No Azure access request has that link."));
+    } else {
+        buf_put(&message, str_from(lead));
+        approval_grant_message(g, bg, now_status, &message);
+        buf_format(&minutes, "%d minutes", (int)g->minutes);
+        if (bg) {
+            approval_bg_access(g, &access);
+        } else {
+            buf_put(&access, STR("the azure-access identity: Contributor, Key Vault secrets, Cosmos data and AKS"));
+            if (g->session.len > 0) {
+                buf_put(&access, STR("; az and kubectl past owner-guard for this session"));
+            }
+        }
+        buf_put(&grid, STR("<div class=\"admin-card\">\n            <div class=\"admin-grid\">"));
+        if (bg) {
+            approval_row(&grid, "Scope", g->scope.len > 0 ? g->scope : STR("full break-glass"));
+        }
+        approval_row(&grid, "Machine", g->device_name);
+        if (bg || g->session.len > 0) {
+            approval_row(&grid, "Session", g->session);
+        }
+        buf_put(&grid, STR("\n              <label>Reason</label>\n              <textarea readonly rows=\"4\">"));
+        auth_pages_escape(&grid, g->reason);
+        buf_put(&grid, STR("</textarea>"));
+        approval_row(&grid, "Duration", buf_str(&minutes));
+        approval_row(&grid, "Status", now_status);
+        approval_row(&grid, "Access", buf_str(&access));
+        buf_put(&grid, STR("\n            </div>\n          </div>"));
+        buf_clear(&minutes);
+        buf_format(&minutes, "%d min", (int)g->minutes);
+        if (str_eq(now_status, STR("pending"))) {
+            approval_form_open(&actions, bg ? "break-glass" : "azure-access", id);
+            if (!bg) {
+                buf_put(&heading, STR("Approve Azure access"));
+            } else if (g->scope.len > 0) {
+                buf_put(&heading, STR("Approve "));
+                buf_put(&heading, g->scope);
+            } else {
+                buf_put(&heading, STR("Approve break-glass"));
+            }
+            approval_button(&actions, "approve", buf_str(&heading), buf_str(&minutes));
+            approval_button(&actions, "deny", STR("Deny request"), STR("cancel"));
+            buf_put(&actions, STR("\n          </form>"));
+        } else if (str_eq(now_status, STR("approved"))) {
+            approval_form_open(&actions, bg ? "break-glass" : "azure-access", id);
+            approval_button(&actions, "revoke", STR("Revoke now"),
+                            bg ? STR("ends the grant") : STR("ends new sign-ins"));
+            buf_put(&actions, STR("\n          </form>"));
+        }
+    }
+    bool scoped = bg && g != nullptr && g->scope.len > 0;
+    auth_pages_decision(c->out, status,
+                        &(struct auth_page_decision){
+                            .title = bg ? STR("Break-glass - auth.romaine.life")
+                                        : STR("Azure access - auth.romaine.life"),
+                            .heading = !bg ? STR("Azure access") : scoped ? g->scope : STR("Break-glass"),
+                            .subtitle = !bg      ? STR("A home machine's request")
+                                        : scoped ? STR("A Claude session's scoped request")
+                                                 : STR("A Claude session's request"),
+                            .message = buf_str(&message),
+                            .grid = buf_str(&grid),
+                            .actions = buf_str(&actions),
+                        });
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+}
+
+// Revokes an approved grant still approved (revoke on the page); *g is the grant as it was read.
+STATUS static enum status approval_revoke(struct auth_device_call *c, enum auth_record r, str id, str email,
+                                          struct auth_rec_access_grant *g, bool *changed) {
+    *changed = false;
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
+        lang_clear(alloc_heap(), &auth_rec_access_grant_desc, g);
+        *g = (struct auth_rec_access_grant){};
+        uint64_t version = 0;
+        bool found = false;
+        if (auth_store_get(c->d->store, r, id, g, &version, &found, &c->err) != status_ok) {
+            return auth_device_internal(c);
+        }
+        if (!found || !str_eq(g->status, STR("approved"))) {
+            return status_ok;
+        }
+        struct auth_rec_access_grant next = *g;
+        next.status = STR("revoked");
+        next.revoked_ms = c->now * 1000;
+        next.decided_by_email = email;
+        bool stale = false;
+        enum status st = status_ok;
+        approval_put_one(c, r, id, version, &next, &st, &stale);
+        if (st != status_ok) {
+            return st;
+        }
+        if (!stale) {
+            *changed = true;
+            return status_ok;
+        }
+    }
+    error_set(&c->err, "the request's record kept changing");
+    return auth_device_internal(c);
+}
+
+// GET and POST /azure-access/<id> and /break-glass/<id>.
+STATUS static enum status approval_grant_page_route(struct auth_device_call *c, enum auth_record r) {
+    bool bg = r == auth_record_break_glass_grant;
+    struct buf email, decision;
+    buf_init(&email, alloc_heap());
+    buf_init(&decision, alloc_heap());
+    enum status st = status_ok;
+    str id = approval_path_id(c);
+    bool post = str_eq(c->req->method, STR("POST"));
+    struct auth_rec_access_grant g = {};
+    struct auth_rec_access_grant latest = {};
+    bool found = false;
+    uint64_t version = 0;
+    if (!approval_page_gate(c, false, &email, &st)) {
+        // answered
+    } else if (post && (!serve_query_get(c->req->body, STR("decision"), &decision) ||
+                        (!str_eq(buf_str(&decision), STR("approve")) && !str_eq(buf_str(&decision), STR("deny")) &&
+                         !str_eq(buf_str(&decision), STR("revoke"))))) {
+        approval_page_text(c, 400, STR("invalid decision"));
+    } else if (approval_id_ok(id, bg ? "bg_" : "aza_") &&
+               auth_store_get(c->d->store, r, id, &g, &version, &found, &c->err) != status_ok) {
+        st = auth_device_internal(c);
+    } else if (!found) {
+        approval_grant_page(c, 404, bg, id, nullptr, "");
+    } else if (!post) {
+        approval_grant_page(c, 200, bg, id, &g, "");
+    } else {
+        str d = buf_str(&decision);
+        bool changed = false;
+        struct approval_outcome o = {};
+        if (str_eq(d, STR("revoke"))) {
+            if (str_eq(approval_status(&g, c->now), STR("approved"))) {
+                st = approval_revoke(c, r, id, buf_str(&email), &latest, &changed);
+            }
+        } else {
+            st = approval_decide_grant(c, r, id, str_eq(d, STR("approve")), buf_str(&email), &latest, &o);
+            changed = o.changed;
+        }
+        if (st == status_ok && changed) {
+            approval_notify(c->d);
+            const struct logline_field fields[] = {
+                {STR("id"), id},
+                {STR("decision"), d},
+                {STR("device"), g.device_name},
+                {STR("administrator"), buf_str(&email)},
+                {STR("session"), g.session},
+                {STR("scope"), g.scope.len > 0 ? g.scope : STR("full")},
+            };
+            const char *msg = !bg                         ? "azure access decided"
+                              : str_eq(d, STR("approve")) ? "[break-glass] approved"
+                              : str_eq(d, STR("deny"))    ? "[break-glass] denied"
+                                                          : "[break-glass] revoked";
+            approval_log(c, logline_level_info, msg, fields, bg ? 6 : 4);
+        }
+        // The record as it is now, or the one first read when it has gone.
+        bool there = false;
+        lang_clear(alloc_heap(), &auth_rec_access_grant_desc, &latest);
+        latest = (struct auth_rec_access_grant){};
+        if (st == status_ok && auth_store_get(c->d->store, r, id, &latest, &version, &there, &c->err) != status_ok) {
+            st = auth_device_internal(c);
+        }
+        if (st == status_ok) {
+            approval_grant_page(c, changed ? 200 : 409, bg, id, there ? &latest : &g,
+                                changed ? "" : "Nothing changed: ");
+        }
+    }
+    lang_clear(alloc_heap(), &auth_rec_access_grant_desc, &latest);
+    lang_clear(alloc_heap(), &auth_rec_access_grant_desc, &g);
+    buf_drop(&decision);
+    buf_drop(&email);
+    return st;
+}
+
+// The JWK thumbprint (RFC 7638) of an agent's EC key, as the page shows it: SHA-256 of its
+// required members in order, base64url. "" when the key doesn't parse.
+static void approval_thumbprint(str jwk, struct buf *out) {
+    yyjson_alc alc;
+    auth_yyjson_alc(&alc);
+    yyjson_doc *doc = yyjson_read_opts((char *)jwk.ptr, jwk.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    struct auth_json j;
+    auth_json_begin(&j, &json);
+    static const char *const members[] = {"crv", "kty", "x", "y"};
+    for (size_t i = 0; i < sizeof members / sizeof members[0]; i++) {
+        auth_json_str(&j, members[i], auth_device_json_str(yyjson_obj_get(root, members[i])));
+    }
+    auth_json_end(&j);
+    uint8_t digest[32];
+    size_t len = 0;
+    if (yyjson_is_obj(root) && psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest,
+                                                sizeof digest, &len) == PSA_SUCCESS) {
+        auth_base64(out, digest, len, true);
+    }
+    buf_drop(&json);
+    yyjson_doc_free(doc);
+}
+
+// What the agent device page says of its request (agentDeviceMessage).
+static void approval_agent_message(const struct auth_rec_agent_device_request *q, str status, struct buf *out) {
+    str pc = q->pc_device, name = q->agent_name, by = q->decided_by_email;
+    if (str_eq(status, STR("pending"))) {
+        buf_format(out, "%.*s is asking to enroll %.*s: the Claude agents' own account on %.*s (ROMAINE\\claude), "
+                        "with a key of its own. Approving replaces any earlier %.*s.",
+                   (int)pc.len, pc.ptr, (int)name.len, name.ptr, (int)pc.len, pc.ptr, (int)name.len, name.ptr);
+    } else if (str_eq(status, STR("approved"))) {
+        buf_format(out, "Approved by %.*s: %.*s is enrolled. It signs in as itself, and its SSH certificates log "
+                        "in only "
+                        "as " AUTH_AGENT_SSH_LOGIN ", where a grant names one.", (int)by.len, by.ptr, (int)name.len,
+                   name.ptr);
+    } else if (str_eq(status, STR("denied"))) {
+        buf_format(out, "Denied by %.*s.", (int)by.len, by.ptr);
+    } else {
+        buf_put(out, STR("This request expired without a decision."));
+    }
+}
+
+static void approval_agent_page(struct auth_device_call *c, uint16_t status, str id,
+                                const struct auth_rec_agent_device_request *q, str lead, bool lead_only) {
+    struct buf message, grid, actions, thumbprint, label;
+    struct buf *bufs[] = {&message, &grid, &actions, &thumbprint, &label};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    if (q == nullptr) {
+        buf_put(&message, STR("No agent device request has that link."));
+    } else {
+        str now_status = approval_agent_status(q, c->now);
+        buf_put(&message, lead);
+        if (!lead_only) {
+            approval_agent_message(q, now_status, &message);
+        }
+        approval_thumbprint(q->public_key_jwk, &thumbprint);
+        buf_put(&grid, STR("<div class=\"admin-card\">\n            <div class=\"admin-grid\">"));
+        approval_row(&grid, "PC", q->pc_device);
+        approval_row(&grid, "Device", q->agent_name);
+        approval_row(&grid, "Key", buf_str(&thumbprint));
+        approval_row(&grid, "Status", now_status);
+        approval_row(&grid, "Access",
+                     STR("a machine token, and SSH as " AUTH_AGENT_SSH_LOGIN " where a grant names one; no Azure, "
+                         "break-glass, Tailscale or PC sign-in"));
+        buf_put(&grid, STR("\n            </div>\n          </div>"));
+        if (str_eq(now_status, STR("pending"))) {
+            approval_form_open(&actions, "agent-device", id);
+            buf_put(&label, STR("Approve "));
+            buf_put(&label, q->agent_name);
+            approval_button(&actions, "approve", buf_str(&label), STR("enroll"));
+            approval_button(&actions, "deny", STR("Deny request"), STR("cancel"));
+            buf_put(&actions, STR("\n          </form>"));
+        }
+    }
+    auth_pages_decision(c->out, status,
+                        &(struct auth_page_decision){.title = STR("Agent device - auth.romaine.life"),
+                                                     .heading = STR("Agent device"),
+                                                     .subtitle = STR("A home PC's request"),
+                                                     .message = buf_str(&message),
+                                                     .grid = buf_str(&grid),
+                                                     .actions = buf_str(&actions)});
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+}
+
+// GET and POST /agent-device/<id>: by a browser's session only.
+STATUS static enum status approval_agent_page_route(struct auth_device_call *c) {
+    struct buf email, decision, device_id;
+    buf_init(&email, alloc_heap());
+    buf_init(&decision, alloc_heap());
+    buf_init(&device_id, alloc_heap());
+    enum status st = status_ok;
+    str id = approval_path_id(c);
+    bool post = str_eq(c->req->method, STR("POST"));
+    struct auth_rec_agent_device_request q = {};
+    struct auth_rec_agent_device_request latest = {};
+    bool found = false;
+    uint64_t version = 0;
+    if (!approval_page_gate(c, true, &email, &st)) {
+        // answered
+    } else if (post && (!serve_query_get(c->req->body, STR("decision"), &decision) ||
+                        (!str_eq(buf_str(&decision), STR("approve")) && !str_eq(buf_str(&decision), STR("deny"))))) {
+        approval_page_text(c, 400, STR("invalid decision"));
+    } else if (approval_id_ok(id, "adr_") &&
+               auth_store_get(c->d->store, auth_record_agent_device_request, id, &q, &version, &found, &c->err) !=
+                   status_ok) {
+        st = auth_device_internal(c);
+    } else if (!found) {
+        approval_agent_page(c, 404, id, nullptr, STR(""), false);
+    } else if (!post) {
+        approval_agent_page(c, 200, id, &q, STR(""), false);
+    } else {
+        bool approve = str_eq(buf_str(&decision), STR("approve"));
+        struct approval_outcome o = {};
+        st = approval_decide_agent(c, id, approve, buf_str(&email), &latest, &device_id, &o);
+        if (st != status_ok && c->status == 403) {
+            // A DeviceError: the sponsor can't have devices. Said on the page, not as JSON.
+            struct buf lead;
+            buf_init(&lead, alloc_heap());
+            buf_format(&lead, "Not approved: %s.", c->err.text);
+            approval_agent_page(c, 403, id, &q, buf_str(&lead), true);
+            buf_drop(&lead);
+            c->status = 0;
+            st = status_ok;
+        } else if (st == status_ok) {
+            if (o.changed) {
+                approval_notify(c->d);
+                struct buf thumbprint;
+                buf_init(&thumbprint, alloc_heap());
+                approval_thumbprint(q.public_key_jwk, &thumbprint);
+                const struct logline_field fields[] = {
+                    {STR("id"), id},          {STR("pc"), q.pc_device},
+                    {STR("name"), q.agent_name}, {STR("device_id"), buf_str(&device_id)},
+                    {STR("key"), buf_str(&thumbprint)}, {STR("administrator"), buf_str(&email)},
+                };
+                approval_log(c, logline_level_info, approve ? "agent device approved" : "agent device denied", fields,
+                             sizeof fields / sizeof fields[0]);
+                buf_drop(&thumbprint);
+            }
+            bool there = false;
+            lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, &latest);
+            latest = (struct auth_rec_agent_device_request){};
+            if (auth_store_get(c->d->store, auth_record_agent_device_request, id, &latest, &version, &there,
+                               &c->err) != status_ok) {
+                st = auth_device_internal(c);
+            } else {
+                approval_agent_page(c, o.changed ? 200 : 409, id, there ? &latest : &q,
+                                    o.changed ? STR("") : STR("Nothing changed: "), false);
+            }
+        }
+    }
+    lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, &latest);
+    lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, &q);
+    buf_drop(&device_id);
+    buf_drop(&decision);
+    buf_drop(&email);
+    return st;
+}
+
 STATUS enum status auth_device_approval(struct auth_device_call *c, enum auth_device_route route) {
     switch (route) {
     case auth_device_azure_request:
@@ -1434,6 +1921,12 @@ STATUS enum status auth_device_approval(struct auth_device_call *c, enum auth_de
         return approval_decide(c);
     case auth_device_give:
         return approval_give(c);
+    case auth_device_azure_page:
+        return approval_grant_page_route(c, auth_record_azure_grant);
+    case auth_device_break_glass_page:
+        return approval_grant_page_route(c, auth_record_break_glass_grant);
+    case auth_device_agent_page:
+        return approval_agent_page_route(c);
     case auth_device_enroll:
     case auth_device_token:
     case auth_device_grants:
