@@ -472,7 +472,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                              .give_up_ms = 15'000,
                                                              .no_retry = true,
                                                              .redirects = netclient_redirects_never});
-    s->pages = auth_pages_new(&(struct auth_pages_options){.sessions = s->sessions,
+    s->pages = auth_pages_new(&(struct auth_pages_options){.store = s->store,
+                                                           .sessions = s->sessions,
                                                            .issuer = buf_str(&s->config.issuer),
                                                            .pc = s->config.pc_sign_in.some,
                                                            .log = server_log_for,

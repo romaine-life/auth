@@ -829,11 +829,12 @@ STATUS enum status auth_sessions_user(struct auth_sessions *s, const struct auth
                                       struct auth_server_answer *out, struct buf *user, struct buf *role, bool *found,
                                       struct error *err);
 // req's live session as auth_sessions_user finds it (renewed, or its dead cookie cleared, on out):
-// its user by id and its record's key, appended to the caller's bufs, and when it began.
+// its user by id and its record's key, appended to the caller's bufs, and when it began and ends.
 struct auth_signed_in {
     struct buf user;
     struct buf session;
     int64_t created_ms;
+    int64_t expires_ms;
 };
 STATUS enum status auth_sessions_signed_in(struct auth_sessions *s, const struct auth_server_request *req,
                                            struct auth_server_answer *out, struct auth_signed_in *in, bool *found,
@@ -1148,8 +1149,9 @@ str auth_signer_public_der(const struct auth_signer *s);
 #define AUTH_PC_PAUSED_COOKIE "pc-sign-in-paused"
 
 struct auth_pages_options {
+    struct auth_store *store;
     struct auth_sessions *sessions;
-    str issuer; // PC sign-in's host is pc.<its host>
+    str issuer; // the claims' iss; PC sign-in's host is pc.<its host>
     bool pc;    // whether PC sign-in's port is served
     auth_devices_log_fn *log;
     void *log_ctx;

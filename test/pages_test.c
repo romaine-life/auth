@@ -1,5 +1,6 @@
 // The pages (src/pages.c, ORD-1174 piece 8), in-process: the sign-in chooser carries a callbackURL
-// on, and a signed-in browser goes straight to it; PC sign-in is tried unless paused or not served.
+// on, and a signed-in browser goes straight to it or sees its dashboard; PC sign-in is tried unless
+// paused or not served.
 #include <ammon_test.h>
 
 #include "../src/auth_internal.h"
@@ -40,7 +41,8 @@ static void world_open(struct world *w, const char *name, bool pc) {
                                                                     .trusted = &w->trusted,
                                                                     .trusted_count = 1,
                                                                     .cookie_domain = STR("romaine.life")});
-    w->pages = auth_pages_new(&(struct auth_pages_options){.sessions = w->sessions, .issuer = issuer, .pc = pc});
+    w->pages = auth_pages_new(
+        &(struct auth_pages_options){.store = w->store, .sessions = w->sessions, .issuer = issuer, .pc = pc});
 }
 
 static void world_close(struct world *w) {
@@ -58,15 +60,24 @@ static bool has(str s, str part) {
     return str_find(s, part) < s.len;
 }
 
-static void sign_in(struct world *w, struct buf *cookie) {
-    struct auth_rec_user u = {.email = STR("ada@romaine.life"), .name = STR("Ada"), .role = STR("user")};
-    struct auth_store_put p = {.record = auth_record_user, .key = STR("u-ada"), .msg = &u};
+static void put(struct world *w, enum auth_record r, const char *key, const void *msg) {
+    struct auth_store_put p = {.record = r, .key = str_from(key), .msg = msg};
     enum house_result result;
     struct buf why;
     buf_init(&why, alloc_heap());
     struct error err;
     (void)auth_store_change(w->store, &p, 1, &result, &why, &err);
     buf_drop(&why);
+}
+
+static void sign_in(struct world *w, struct buf *cookie) {
+    struct auth_rec_user u = {.email = STR("ada@romaine.life"),
+                              .name = STR("Ada Lovelace"),
+                              .role = STR("admin"),
+                              .apps = STR("{\"homepage\":{\"theme\":\"dark\"},\"glimmung\":{}}"),
+                              .created_ms = 1741952538000};
+    put(w, auth_record_user, "u-ada", &u);
+    struct error err;
     struct auth_server_answer a = {.status = 200};
     buf_init(&a.body, alloc_heap());
     (void)auth_sessions_start(w->sessions, STR("u-ada"), &a, &err);
@@ -165,6 +176,40 @@ TEST(pc_sign_in_falls_back_to_microsoft_with_the_same_callback) {
     CHECK(a.status == 200 && !has(buf_str(&a.body), STR("id=\"pc-sign-in\"")));
 
     buf_drop(&fallback);
+    auth_server_answer_drop(&a);
+    world_close(&w);
+}
+
+TEST(a_signed_in_person_sees_their_accounts_sessions_apps_and_claims) {
+    struct world w;
+    world_open(&w, "dashboard", false);
+    struct auth_rec_account mine = {.user = STR("u-ada"), .provider = STR("microsoft"), .created_ms = 1741952538000};
+    struct auth_rec_account theirs = {.user = STR("u-bob"), .provider = STR("google"), .created_ms = 1741952538000};
+    put(&w, auth_record_account, "a-1", &mine);
+    put(&w, auth_record_account, "a-2", &theirs);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    struct buf cookie;
+    buf_init(&cookie, alloc_heap());
+    sign_in(&w, &cookie);
+
+    get(&w, auth_page_landing, "", buf_str(&cookie), &a);
+    str body = buf_str(&a.body);
+    CHECK(a.status == 200 && has(body, STR("<title>Ada Lovelace — Voight-Kampff</title>")));
+    CHECK(has(body, STR("ada@romaine.life · u-ada")) && has(body, STR("EXP·ADA-UAD")));
+    CHECK(has(body, STR("14·03·2025")));
+    CHECK(has(body, STR("Blade Runner")) && has(body, STR("href=\"/admin\">Tyrell Console")));
+    CHECK(has(body, STR("1 linked")) && has(body, STR("enrolled 2025-03-14 · provider · microsoft")));
+    CHECK(!has(body, STR("· google")));
+    CHECK(has(body, STR("1 active")) && has(body, STR("UTC  ·  this session")));
+    CHECK(has(body, STR("2 of 7 subdomains")) && has(body, STR("<span>1 prefs</span>")));
+    CHECK(has(body, STR("<span class=\"k\">\"role\"</span><span class=\"p\">:</span> "
+                        "<span class=\"s\">\"admin\"</span>")));
+    CHECK(has(body, STR("data-claims=\"{\n  &quot;iss&quot;: &quot;https://auth.romaine.life&quot;,")));
+    CHECK(has(body, STR("&quot;glimmung&quot;: {}")) && !has(body, STR("{{")));
+    CHECK(has(body, STR("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.")));
+
+    buf_drop(&cookie);
     auth_server_answer_drop(&a);
     world_close(&w);
 }
