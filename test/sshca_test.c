@@ -64,7 +64,8 @@ TEST(a_certificate_is_the_requests_signed_by_the_ca) {
                                          .key_id = STR("device:u1/nelsonpc/dev_x"),
                                          .principal = STR("device:u1/nelsonpc@nas/nelson"),
                                          .valid_after = 1797000000 - 30,
-                                         .valid_before = 1797000600};
+                                         .valid_before = 1797000600,
+                                         .permit_pty = true};
     struct buf cert;
     buf_init(&cert, alloc_heap());
     CHECK_EQ(auth_sshca_sign(ca, &r, &cert, &err), status_ok);
@@ -143,4 +144,60 @@ TEST(the_signature_is_rfc_8032s_ed25519_with_sha_512) {
     CHECK(memcmp(sig, openssl_sig, sizeof sig) == 0);
     CHECK_EQ(crypto_ed25519_check(openssl_sig, rfc8410_public, (const uint8_t *)msg, strlen(msg)), 0);
     crypto_wipe(secret, sizeof secret);
+}
+
+// A release job's certificate: the one command it may run, as a critical option, and no extension
+// (no pty). A command that isn't one line with something on it is refused.
+TEST(a_release_certificate_carries_its_force_command_and_no_pty) {
+    struct auth_sshca *ca = nullptr;
+    struct error err;
+    CHECK_EQ(auth_sshca_read(str_from(rfc8410_pem), &ca, &err), status_ok);
+    struct ssh_world_key user;
+    CHECK_EQ(ssh_world_key_generate(&user, &err), status_ok);
+    struct auth_sshca_request r = {.user_key = user.public_key,
+                                   .key_id = STR("forgejo:ix/at-home:42"),
+                                   .principal = STR("forgejo-release:nas-wake"),
+                                   .valid_after = 1797000000 - 30,
+                                   .valid_before = 1797000600,
+                                   .force_command = STR("sudo /usr/syno/sbin/synonet --wake E8:FF:1E:D8:9B:FB eth0")};
+    struct buf cert;
+    buf_init(&cert, alloc_heap());
+    CHECK_EQ(auth_sshca_sign(ca, &r, &cert, &err), status_ok);
+    struct buf wire;
+    buf_init(&wire, alloc_heap());
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(ssh_world_cert_read(buf_str(&cert), &user, &wire, &why), status_ok);
+    struct buf der;
+    buf_init(&der, alloc_heap());
+    CHECK(auth_base64_decode(str_slice(buf_str(&cert), strlen("ssh-ed25519-cert-v01@openssh.com "), SIZE_MAX), false,
+                             &der));
+    str d = buf_str(&der);
+    // string("force-command") string(string(command)): the name, then the command's own string
+    // inside the option's data (4 + 4 bytes of lengths).
+    size_t at = str_find(d, STR("force-command"));
+    CHECK(at < d.len);
+    CHECK(str_eq(str_slice(d, at + strlen("force-command") + 8, r.force_command.len), r.force_command));
+    CHECK(str_find(d, STR("permit-pty")) == d.len);
+    size_t signed_len = der.len - 87;
+    CHECK_EQ(crypto_ed25519_check((const uint8_t *)&der.ptr[der.len - 64], rfc8410_public, (const uint8_t *)der.ptr,
+                                  signed_len),
+             0);
+
+    static const char *const bad[] = {"   ", "one\ntwo", "one\rtwo"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        r.force_command = str_from(bad[i]);
+        buf_clear(&cert);
+        CHECK_EQ(auth_sshca_sign(ca, &r, &cert, &err), status_failed);
+    }
+    static const char nul[] = {'o', 'n', 'e', '\0', 't', 'w', 'o'};
+    r.force_command = (str){nul, sizeof nul};
+    CHECK_EQ(auth_sshca_sign(ca, &r, &cert, &err), status_failed);
+
+    buf_drop(&der);
+    buf_drop(&why);
+    buf_drop(&wire);
+    buf_drop(&cert);
+    ssh_world_key_wipe(&user);
+    auth_sshca_free(ca);
 }
