@@ -10,6 +10,11 @@
 #   lookups, not compiles. The program is the job's [debug] build, never sanitized.
 # A component named in a uses file and missing from the list stops the build.
 #
+# The source of truth is pipeline-templates suites/c/uses.mjs (resolveUses, placeUses) and test.mjs,
+# which this copies: when they change how a job resolves, pulls or builds, this changes with them,
+# or the image's keys stop being the job's and Ammon's guard refuses the build. ORD-1184 asks for a
+# release to publish its batch's own build, which would end this copy.
+#
 # Usage: build.sh <the world's release/components> <its release/outside.pin> <folder for the uses>
 #                 [argument for the build]...
 # Run in auth's source folder; Ammon's home and the store are set up before it.
