@@ -150,15 +150,18 @@ enum status auth_tailscaled_state(str socket, struct netclient_cancel *cancel, s
 }
 
 // The prefs `tailscale up` sends: the node's own, restated as the CLI restated them from its
-// flags, wanting to run and not logged out; their Persist ("Config") is the daemon's to keep.
-STATUS static enum status up_prefs(str prefs, struct buf *out, struct error *err) {
-    static const str drop[] = {STR("Config"), STR("WantRunning"), STR("LoggedOut")};
+// flags, advertising tag alone (`--advertise-tags`, the world's tag, ORD-1179), wanting to run and
+// not logged out; their Persist ("Config") is the daemon's to keep.
+STATUS static enum status up_prefs(str prefs, str tag, struct buf *out, struct error *err) {
+    static const str drop[] = {STR("Config"), STR("AdvertiseTags"), STR("WantRunning"), STR("LoggedOut")};
     size_t members = 0;
     if (auth_json_object_open(prefs, drop, sizeof drop / sizeof drop[0], out, &members, err) != status_ok) {
         return status_failed;
     }
     buf_put(out, members > 0 ? STR(",") : STR(""));
-    buf_put(out, STR("\"WantRunning\":true,\"LoggedOut\":false}"));
+    buf_put(out, STR("\"AdvertiseTags\":"));
+    auth_json_strings(out, &tag, 1);
+    buf_put(out, STR(",\"WantRunning\":true,\"LoggedOut\":false}"));
     return status_ok;
 }
 
@@ -249,7 +252,7 @@ STATUS static enum status up_wait(struct netclient_client *c, struct netclient_c
     return st;
 }
 
-enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, bool force,
+enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, str tag, bool force,
                                bool have_node_key, struct error *err) {
     struct netclient_client *c = localapi_client(socket);
     struct buf body, options;
@@ -259,7 +262,7 @@ enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str 
     // Watched before Start, or its notices could be missed (up.go).
     struct netclient_cancel *within = netclient_cancel_child_with_timeout(cancel, UP_WITHIN_MS);
     struct netclient_response *bus = nullptr;
-    enum status st = up_prefs(prefs, &body, &why);
+    enum status st = up_prefs(prefs, tag, &body, &why);
     if (st == status_ok) {
         st = localapi_send(c, STR("GET"), "/watch-ipn-bus?mask=" WATCH_MASK, nullptr, within, &bus, &why);
     }

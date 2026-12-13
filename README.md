@@ -678,6 +678,13 @@ local-socket door). The key travels in that request alone, never a process list 
 left alone unless `--force`. Tailscale's trust credential decides which subjects and tags it
 accepts.
 
+The tag a machine joins with is the world's setting, not whatever tailscaled's prefs were left
+with (ORD-1179): the world runs romaine-auth through `auth_run_with` with `tailnet_tag` (`tag:pc`
+for the home PCs). The key carries that tag and the restated prefs advertise it alone. A fresh
+node, which advertises none, takes it; a node already advertising other tags is refused with both
+named and left as it is; and with no tag in its settings (`auth_run`, this repo's own program),
+join refuses.
+
 ## Signing git in to source (ORD-1173)
 
 `romaine-auth git-credential get|store|erase` is git's credential helper for source, the

@@ -238,7 +238,8 @@ static const struct decl_arg tailnet_args[] = {
 };
 static const struct decl_command tailnet_command = AUTH_COMMAND("tailnet", tailnet_args);
 
-STATUS static enum status cmd_tailnet(const str *args, size_t count, struct error *err) {
+STATUS static enum status cmd_tailnet(const struct auth_settings *settings, const str *args, size_t count,
+                                      struct error *err) {
     if (count < 2 || !str_eq(args[1], STR("join"))) {
         error_set(err, "tailnet join [--force]");
         return status_failed;
@@ -250,7 +251,7 @@ STATUS static enum status cmd_tailnet(const str *args, size_t count, struct erro
     }
     struct buf message;
     buf_init(&message, alloc_heap());
-    enum status st = auth_join_tailnet(f.force, &message, err);
+    enum status st = auth_join_tailnet(settings->tailnet_tag, f.force, &message, err);
     if (st == status_ok) {
         auth_println(buf_str(&message));
     }
@@ -369,7 +370,8 @@ STATUS static enum status cmd_bao(const str *args, size_t count, struct error *e
     return st;
 }
 
-STATUS static enum status cmd_run(const str *args, size_t count, struct error *err) {
+STATUS static enum status cmd_run(const struct auth_settings *settings, const str *args, size_t count,
+                                  struct error *err) {
     if (count == 0) {
         error_set(err, USAGE);
         return status_failed;
@@ -405,7 +407,7 @@ STATUS static enum status cmd_run(const str *args, size_t count, struct error *e
         return cmd_token(&args[1], count - 1, err);
     }
     if (str_eq(name, STR("tailnet"))) {
-        return cmd_tailnet(args, count, err);
+        return cmd_tailnet(settings, args, count, err);
     }
     if (str_eq(name, STR("azure"))) {
         return auth_cmd_azure(&args[1], count - 1, err);
@@ -445,8 +447,12 @@ STATUS static enum status cmd_run(const str *args, size_t count, struct error *e
 }
 
 int auth_run(const str *args, size_t count) {
+    return auth_run_with(&(struct auth_settings){0}, args, count);
+}
+
+int auth_run_with(const struct auth_settings *settings, const str *args, size_t count) {
     struct error err;
-    if (cmd_run(args, count, &err) == status_ok) {
+    if (cmd_run(settings, args, count, &err) == status_ok) {
         return 0;
     }
     auth_eprintf("romaine-auth: %s\n", err.text);

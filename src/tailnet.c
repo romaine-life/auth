@@ -82,14 +82,27 @@ STATUS static enum status tailnet_call(str path, str bearer, str content_type, s
     return st;
 }
 
+enum status auth_tailnet_tags(str tag, const str *have, size_t count, struct error *err) {
+    if (tag.len == 0) {
+        error_set(err, "romaine-auth's settings give no tailnet tag; the world's romaine-auth joins with one");
+        return status_failed;
+    }
+    if (count == 0 || (count == 1 && str_eq(have[0], tag))) {
+        return status_ok;
+    }
+    struct buf joined;
+    buf_init(&joined, alloc_heap());
+    auth_join(&joined, have, count, STR(","));
+    error_set(err, "the node advertises %.*s, but the world's settings join it as %.*s; it is left as it is",
+              (int)joined.len, joined.ptr, (int)tag.len, tag.ptr);
+    buf_drop(&joined);
+    return status_failed;
+}
+
 // Go's TailnetAuthKey: the federation token traded at Tailscale for a one-use, pre-approved,
 // non-ephemeral auth key carrying tags, valid five minutes, appended to key.
 STATUS static enum status tailnet_auth_key(const struct auth_ts_token *t, const str *tags, size_t count, struct buf *key,
                                     struct error *err) {
-    if (count == 0) {
-        error_set(err, "the machine advertises no tags; a key-joined node must carry one");
-        return status_failed;
-    }
     str audience = buf_str(&t->audience);
     str client_id = str_starts_with(audience, STR(TAILSCALE_AUDIENCE))
                         ? str_slice(audience, STR(TAILSCALE_AUDIENCE).len, audience.len - STR(TAILSCALE_AUDIENCE).len)
@@ -150,7 +163,7 @@ STATUS static enum status tailnet_auth_key(const struct auth_ts_token *t, const 
     return st;
 }
 
-enum status auth_join_tailnet(bool force, struct buf *message, struct error *err) {
+enum status auth_join_tailnet(str tag, bool force, struct buf *message, struct error *err) {
     str socket = auth_os_windows() ? STR(AUTH_TAILSCALED_PIPE) : STR(AUTH_TAILSCALED_SOCKET);
     struct auth_ts_answer s = {0};
     struct buf prefs;
@@ -166,6 +179,22 @@ enum status auth_join_tailnet(bool force, struct buf *message, struct error *err
         decl_drop(&auth_ts_answer_decl, &s);
         return status_ok;
     }
+    // The node's tags against the world's one, before auth or Tailscale is asked anything.
+    {
+        struct decl_strs have = {0};
+        if (s.advertise_tags.some) {
+            for (size_t i = 0; i < s.advertise_tags.value.len; i++) {
+                *DECL_PUSH(have, alloc_heap()) = buf_str(&s.advertise_tags.value.items[i]);
+            }
+        }
+        enum status ok = auth_tailnet_tags(tag, have.items, have.len, err);
+        decl_strs_drop(&have);
+        if (ok != status_ok) {
+            buf_drop(&prefs);
+            decl_drop(&auth_ts_answer_decl, &s);
+            return status_failed;
+        }
+    }
     // Go's GetTailscaleToken.
     struct authclient_fields fields = {0};
     authclient_fields_set(&fields, STR("audience"), STR("tailscale"));
@@ -176,37 +205,26 @@ enum status auth_join_tailnet(bool force, struct buf *message, struct error *err
         error_set(err, "auth returned an incomplete Tailscale token");
         st = status_failed;
     }
-    // The tags as strs over the answer's strings.
-    struct decl_strs tags = {0};
-    if (s.advertise_tags.some) {
-        for (size_t i = 0; i < s.advertise_tags.value.len; i++) {
-            *DECL_PUSH(tags, alloc_heap()) = buf_str(&s.advertise_tags.value.items[i]);
-        }
-    }
+    // The key carries the world's tag, and the node is restated to advertise it.
     struct buf key;
     buf_init(&key, alloc_heap());
     if (st == status_ok) {
-        st = tailnet_auth_key(&t, tags.items, tags.len, &key, err);
+        st = tailnet_auth_key(&t, &tag, 1, &key, err);
     }
     // The key goes in the LocalAPI's request, never in a process list or a file.
     if (st == status_ok) {
-        st = auth_tailscaled_up(socket, auth_cancel(), buf_str(&prefs), buf_str(&key), force,
+        st = auth_tailscaled_up(socket, auth_cancel(), buf_str(&prefs), buf_str(&key), tag, force,
                                 s.have_node_key, err);
     }
     if (st == status_ok) {
-        struct buf joined;
-        buf_init(&joined, alloc_heap());
-        auth_join(&joined, tags.items, tags.len, STR(","));
-        buf_format(message, "joined the tailnet as %.*s with %.*s", (int)t.subject.len, t.subject.ptr,
-                   (int)joined.len, joined.ptr);
-        buf_drop(&joined);
+        buf_format(message, "joined the tailnet as %.*s with %.*s", (int)t.subject.len, t.subject.ptr, (int)tag.len,
+                   tag.ptr);
     }
     if (key.len > 0) {
         memset(key.ptr, 0, key.len);
     }
     buf_drop(&key);
     buf_drop(&prefs);
-    decl_strs_drop(&tags);
     decl_drop(&auth_ts_token_decl, &t);
     decl_drop(&auth_ts_answer_decl, &s);
     return st;
