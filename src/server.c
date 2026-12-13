@@ -46,6 +46,7 @@ struct auth_server {
     struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
     struct auth_user_login *user_login; // the CLI's personal sign-in (user_login.c)
     struct auth_cli_device *cli;        // the CLI's bot-token device flow (cli_device.c)
+    struct auth_pages *pages;           // the pages (pages.c)
     struct auth_admin *admin;           // an admin's actions (admin.c)
     struct auth_oidc *oidc;             // the OIDC provider (oidc.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
@@ -471,6 +472,11 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                              .give_up_ms = 15'000,
                                                              .no_retry = true,
                                                              .redirects = netclient_redirects_never});
+    s->pages = auth_pages_new(&(struct auth_pages_options){.sessions = s->sessions,
+                                                           .issuer = buf_str(&s->config.issuer),
+                                                           .pc = s->config.pc_sign_in.some,
+                                                           .log = server_log_for,
+                                                           .log_ctx = s});
     s->admin = auth_admin_new(&(struct auth_admin_options){.store = s->store,
                                                            .sessions = s->sessions,
                                                            .signer = s->signer,
@@ -530,6 +536,7 @@ void auth_server_free(struct auth_server *s) {
     auth_pc_free(s->pc);
     auth_user_login_free(s->user_login);
     auth_cli_device_free(s->cli);
+    auth_pages_free(s->pages);
     auth_admin_free(s->admin);
     auth_oidc_free(s->oidc);
     auth_forgejo_free(s->forgejo);
@@ -804,6 +811,13 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             return;
         }
         get = false;
+    } else if (str_eq(path, STR("/")) || str_eq(path, STR("/pc-sign-in"))) {
+        // The pages (pages.c): the sign-in chooser, and the page that tries PC sign-in first.
+        out->allow = STR("GET, HEAD");
+        if (get) {
+            auth_pages_answer(s->pages, str_eq(path, STR("/")) ? auth_page_landing : auth_page_pc_sign_in, req, out);
+            return;
+        }
     } else if (server_admin_route(path, &admin_route, &admin_id)) {
         // An admin's actions (admin.c); the /admin page is piece 8's.
         out->allow = STR("POST");
