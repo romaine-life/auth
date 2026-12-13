@@ -1,8 +1,9 @@
 // auth's server (ORD-1174, piece 2 of the plan): `romaine-auth serve --config FILE`. One program
 // at both of auth's places: at home in the world, and in the cloud as the same component built
-// alone. This first part answers what needs no records: the probes, the metrics, and the issuer's
-// discovery document and keys (the token library's signer). Each answered request is one logline
-// `request` line: on standard output (a pod's log) or in the file the config names.
+// alone. It answers the probes, the metrics, and the issuer's discovery document and keys (the
+// token library's signer), and a home machine's enroll and tokens (device.c). Each answered
+// request is one logline `request` line: on standard output (a pod's log) or in the file the
+// config names.
 #include <stdatomic.h>
 #include <string.h>
 
@@ -25,6 +26,8 @@ struct auth_server {
     struct auth_server_config config;
     struct auth_signer *signer;
     struct auth_store *store;
+    struct auth_trust *users;     // its own tokens: what a signed-in person presents
+    struct auth_devices *devices; // the device routes (device.c)
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
@@ -45,6 +48,10 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = "port isn't 0 to 65535";
     } else if (out->signer_key.len == 0) {
         why = "signer_key names no file";
+    } else if (out->tailscale_audience.len > 0 &&
+               (!str_starts_with(buf_str(&out->tailscale_audience), STR("api.tailscale.com/")) ||
+                str_find(buf_str(&out->tailscale_audience), STR("*")) < out->tailscale_audience.len)) {
+        why = "tailscale_audience isn't one exact api.tailscale.com/ audience";
     } else if (out->store.len == 0) {
         why = "store names no folder";
     }
@@ -137,6 +144,9 @@ STATUS static enum status server_jwks(struct auth_server *s, struct error *err) 
     return status_ok;
 }
 
+static void server_log_for(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
+                           size_t count);
+
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
     *out = nullptr;
     struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
@@ -151,8 +161,25 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
         auth_server_free(s);
         return status_failed;
     }
+    // A person's token is one this server signed for itself: aud is the issuer, as every
+    // auth.romaine.life token's is.
+    s->users = auth_trust_new(nullptr, nullptr);
+    auth_trust_signer(s->users, s->signer, buf_str(&s->config.issuer));
+    s->devices = auth_devices_new(&(struct auth_devices_options){.store = s->store,
+                                                                 .signer = s->signer,
+                                                                 .users = s->users,
+                                                                 .tailscale_audience =
+                                                                     buf_str(&s->config.tailscale_audience),
+                                                                 .log = server_log_for,
+                                                                 .log_ctx = s});
     *out = s;
     return status_ok;
+}
+
+void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx) {
+    auth_signer_set_clock(s->signer, now, ctx);
+    auth_trust_set_clock(s->users, now, ctx);
+    auth_devices_set_clock(s->devices, now, ctx);
 }
 
 void auth_server_free(struct auth_server *s) {
@@ -162,6 +189,8 @@ void auth_server_free(struct auth_server *s) {
     if (s->serving) {
         serve_stop(&s->http);
     }
+    auth_devices_free(s->devices);
+    auth_trust_free(s->users);
     logline_close(&s->log);
     auth_store_close(s->store);
     auth_signer_free(s->signer);
@@ -184,6 +213,11 @@ static void server_log(struct auth_server *s, enum logline_level level, str msg,
     buf_drop(&line);
 }
 
+static void server_log_for(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
+                           size_t count) {
+    server_log(ctx, level, msg, fields, count);
+}
+
 static void server_metrics(struct auth_server *s, struct buf *out) {
     buf_put(out, STR("# HELP auth_http_responses_total Requests answered, by status class.\n"
                      "# TYPE auth_http_responses_total counter\n"));
@@ -193,14 +227,27 @@ static void server_metrics(struct auth_server *s, struct buf *out) {
     }
 }
 
-void auth_server_answer(struct auth_server *s, str method, str path, struct auth_server_answer *out) {
+void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     out->status = 200;
     out->content_type = STR("application/json");
+    out->allow = STR("GET, HEAD");
     buf_clear(&out->body);
     static const str text = STR("text/plain; charset=utf-8");
+    str method = req->method;
+    str path = req->path;
     bool get = str_eq(method, STR("GET")) || str_eq(method, STR("HEAD"));
     bool known = true;
-    if (str_eq(path, STR("/health")) || str_eq(path, STR("/ready"))) {
+    bool device_route = str_eq(path, STR("/api/auth/device/enroll")) || str_eq(path, STR("/api/auth/device/token"));
+    if (device_route) {
+        out->allow = STR("POST");
+        if (str_eq(method, STR("POST"))) {
+            auth_devices_answer(s->devices,
+                                str_eq(path, STR("/api/auth/device/enroll")) ? auth_device_enroll : auth_device_token,
+                                req, out);
+            return;
+        }
+        get = false;
+    } else if (str_eq(path, STR("/health")) || str_eq(path, STR("/ready"))) {
         out->content_type = text;
         buf_put(&out->body, STR("ok"));
     } else if (str_eq(path, STR("/metrics"))) {
@@ -226,7 +273,9 @@ static void server_handle(void *ctx, struct serve_request *req) {
     int64_t started = platform_unix_ms();
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
-    auth_server_answer(s, req->method, req->path, &a);
+    struct auth_server_request r = {.method = req->method, .path = req->path, .body = req->body};
+    (void)serve_header(req, STR("Authorization"), &r.authorization);
+    auth_server_answer(s, &r, &a);
     // Counted and logged before it is sent, so whoever has the answer finds both already there;
     // ms is the time the answer took to make.
     size_t class = a.status / 100;
@@ -246,7 +295,7 @@ static void server_handle(void *ctx, struct serve_request *req) {
     server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0]);
     buf_drop(&ms);
     buf_drop(&status);
-    static const struct serve_field allow = {STR("Allow"), STR("GET, HEAD")};
+    const struct serve_field allow = {STR("Allow"), a.allow};
     bool head = str_eq(req->method, STR("HEAD"));
     serve_reply(req, a.status, a.content_type, head ? STR("") : buf_str(&a.body), a.status == 405 ? &allow : nullptr,
                 a.status == 405 ? 1 : 0);

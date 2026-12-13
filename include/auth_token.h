@@ -137,5 +137,11 @@ void auth_signer_discovery(const struct auth_signer *s, struct buf *out);
 // those names is refused.
 STATUS enum status auth_signer_sign(const struct auth_signer *s, str sub, str aud, int64_t ttl_s,
                                     const struct auth_pair *claims, size_t count, struct buf *out, struct error *err);
+// auth_signer_sign, with json_claims after claims: each a name and a JSON value (an object, an
+// array, a number...) written as it is, refused when it isn't JSON. *exp is the exp it stamped.
+STATUS enum status auth_signer_sign_json(const struct auth_signer *s, str sub, str aud, int64_t ttl_s,
+                                         const struct auth_pair *claims, size_t count,
+                                         const struct auth_pair *json_claims, size_t json_count, struct buf *out,
+                                         int64_t *exp, struct error *err);
 
 #endif
