@@ -571,6 +571,20 @@ void auth_server_answer(struct auth_server *s, str method, str path, struct auth
 // serve --config FILE: serves until SIGINT or SIGTERM.
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);
 
+// --- make-key (keyvault.c, ORD-1174) --------------------------------------------------------------
+
+// Where make-key signs in and writes: Entra ID's authority (https://login.microsoftonline.com), the
+// tenant and the workload identity's client id, the file holding the pod's projected token, and
+// the vault's URL (https://NAME.vault.azure.net) and the secret's name.
+struct auth_make_key_options {
+    str authority, tenant, client, token_file;
+    str vault, secret;
+};
+// A new signing key, written to the vault as a PEM secret unless the secret is already there; the
+// key's kid appended to kid. Nothing of the key leaves this call but in the vault's request.
+STATUS enum status auth_make_key(const struct auth_make_key_options *o, struct buf *kid, struct error *err);
+STATUS enum status auth_cmd_make_key(const str *args, size_t count, struct error *err);
+
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
 
 // in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for
