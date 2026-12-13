@@ -8,6 +8,7 @@
 // piece 7c's second part.
 #include <serve.h>
 #include <string.h>
+#include <yyjson.h>
 
 #include "auth/records.h"
 #include "auth_internal.h"
@@ -18,6 +19,8 @@ struct auth_admin {
     struct auth_sessions *sessions;
     struct auth_signer *signer;
     struct auth_trust *users;
+    auth_tank_post_fn *tank;
+    void *tank_ctx;
     auth_clock_fn *now;
     void *now_ctx;
     auth_devices_log_fn *log;
@@ -35,6 +38,8 @@ struct auth_admin *auth_admin_new(const struct auth_admin_options *o) {
                              .sessions = o->sessions,
                              .signer = o->signer,
                              .users = o->users,
+                             .tank = o->tank,
+                             .tank_ctx = o->tank_ctx,
                              .now = admin_system_now,
                              .log = o->log,
                              .log_ctx = o->log_ctx};
@@ -108,7 +113,7 @@ uint16_t auth_admin_gate(struct auth_store *store, struct auth_sessions *session
 }
 
 STATUS enum status auth_admin_token(const struct auth_signer *signer, str id, const struct auth_rec_user *u,
-                                    bool service, struct buf *token, int64_t *exp, struct error *err) {
+                                    bool service, str purpose, struct buf *token, int64_t *exp, struct error *err) {
     struct buf apps;
     buf_init(&apps, alloc_heap());
     if (service) {
@@ -117,12 +122,12 @@ STATUS enum status auth_admin_token(const struct auth_signer *signer, str id, co
         auth_user_apps(u->apps, &apps);
     }
     const struct auth_pair bot[] = {
-        {STR("email"), u->email}, {STR("name"), u->name}, {STR("role"), STR("admin")}, {STR("purpose"), STR("bot")}};
+        {STR("email"), u->email}, {STR("name"), u->name}, {STR("role"), STR("admin")}, {STR("purpose"), purpose}};
     const struct auth_pair svc[] = {{STR("email"), u->email},
                                     {STR("name"), u->name},
                                     {STR("role"), STR("service")},
                                     {STR("actor_email"), u->email},
-                                    {STR("purpose"), STR("bot")}};
+                                    {STR("purpose"), purpose}};
     const struct auth_pair json_claims[] = {{STR("apps"), buf_str(&apps)}};
     enum status st = auth_signer_sign_json(signer, id, auth_signer_issuer(signer), AUTH_ADMIN_TOKEN_TTL_S,
                                            service ? svc : bot, service ? sizeof svc / sizeof svc[0]
@@ -169,9 +174,13 @@ static void admin_form(str body, const char *name, struct buf *out) {
     (void)serve_query_get(body, str_from(name), out);
 }
 
-// ---- POST /admin/bot-tokens and /admin/service-tokens
+// ---- POST /admin/bot-tokens and /admin/service-tokens, and (when grant) Tank's grant
 
-static void admin_token(struct auth_admin *a, bool service, const struct auth_server_request *req,
+static void admin_tank_grant(struct auth_admin *a, str admin, const struct auth_rec_user *u,
+                             const struct auth_server_request *req, struct auth_server_answer *out);
+
+// The JSON routes: requireAdmin, then the admin's record, then the route.
+static void admin_token(struct auth_admin *a, bool service, bool grant, const struct auth_server_request *req,
                         struct auth_server_answer *out) {
     struct buf user, email, token;
     buf_init(&user, alloc_heap());
@@ -182,7 +191,9 @@ static void admin_token(struct auth_admin *a, bool service, const struct auth_se
     uint64_t version = 0;
     bool found = false;
     int64_t exp = 0;
-    const char *what = service ? "service token mint failed" : "bot token mint failed";
+    const char *what = grant     ? "test-slot model approval failed"
+                       : service ? "service token mint failed"
+                                 : "bot token mint failed";
     uint16_t gate = auth_admin_gate(a->store, a->sessions, a->users, req, out, &user, &email, &err);
     if (gate == 500) {
         admin_log(a, logline_level_error, what, "error", str_from(err.text), nullptr, STR(""));
@@ -190,12 +201,16 @@ static void admin_token(struct auth_admin *a, bool service, const struct auth_se
     } else if (gate != 0) {
         admin_json_error(out, gate == 302 ? 401 : 403, STR("admin only"));
     } else if (auth_store_get(a->store, auth_record_user, buf_str(&user), &u, &version, &found, &err) != status_ok ||
-               (found && auth_admin_token(a->signer, buf_str(&user), &u, service, &token, &exp, &err) != status_ok)) {
+               (found && !grant &&
+                auth_admin_token(a->signer, buf_str(&user), &u, service, STR("bot"), &token, &exp, &err) !=
+                    status_ok)) {
         admin_log(a, logline_level_error, what, "error", str_from(err.text), nullptr, STR(""));
         admin_json_error(out, 500, STR("failed to mint token"));
     } else if (!found) {
         // An admin token whose person is gone.
         admin_json_error(out, 403, STR("admin only"));
+    } else if (grant) {
+        admin_tank_grant(a, buf_str(&user), &u, req, out);
     } else {
         admin_log(a, logline_level_info, service ? "service token minted" : "bot token minted", "email", u.email,
                   "source", STR("admin-console"));
@@ -407,10 +422,260 @@ static void admin_revoke(struct auth_admin *a, str id, struct auth_server_answer
     buf_drop(&why);
 }
 
+// ---- POST /admin/test-slot-model-approvals/grants (test-slot-model-approval.ts)
+
+enum : int64_t {
+    ADMIN_TANK_TTL_S = 3600,     // a grant's length when the request names none
+    ADMIN_TANK_TTL_MAX_S = 86400,
+};
+enum : size_t { ADMIN_TANK_REASON_MAX = 500 };
+
+// Whether s is 1 (or min) to max characters, each a letter, digit or one of others.
+static bool admin_chars(str s, size_t min, size_t max, const char *others) {
+    if (s.len < min || s.len > max) {
+        return false;
+    }
+    for (size_t i = 0; i < s.len; i++) {
+        char ch = s.ptr[i];
+        bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+        if (!alnum && (ch == 0 || strchr(others, ch) == nullptr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// tank-operator-slot-N, N from 1 without a leading 0.
+static bool admin_slot_scope(str s) {
+    const str prefix = STR("tank-operator-slot-");
+    if (!str_starts_with(s, prefix) || s.len == prefix.len || s.ptr[prefix.len] == '0') {
+        return false;
+    }
+    for (size_t i = prefix.len; i < s.len; i++) {
+        if (s.ptr[i] < '0' || s.ptr[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// stringField: the first of the names that holds a string, trimmed; "" for none.
+static str admin_field(yyjson_val *root, const char *name, const char *alias) {
+    yyjson_val *v = yyjson_obj_get(root, name);
+    if (!yyjson_is_str(v) && alias != nullptr) {
+        v = yyjson_obj_get(root, alias);
+    }
+    return yyjson_is_str(v) ? auth_trim_space((str){yyjson_get_str(v), yyjson_get_len(v)}) : (str){};
+}
+
+// parseTTLSeconds: absent, null or "" is an hour; an integer, or a string of digits, as it is; -1
+// for anything else.
+static int64_t admin_ttl(yyjson_val *root) {
+    yyjson_val *v = yyjson_obj_get(root, "ttl_seconds");
+    if (v == nullptr) {
+        v = yyjson_obj_get(root, "ttlSeconds");
+    }
+    if (v == nullptr || yyjson_is_null(v) || (yyjson_is_str(v) && yyjson_get_len(v) == 0)) {
+        return ADMIN_TANK_TTL_S;
+    }
+    if (yyjson_is_int(v)) {
+        return yyjson_get_sint(v);
+    }
+    if (yyjson_is_real(v)) {
+        double d = yyjson_get_real(v);
+        return d == (double)(int64_t)d ? (int64_t)d : -1;
+    }
+    if (!yyjson_is_str(v)) {
+        return -1;
+    }
+    str digits = auth_trim_space((str){yyjson_get_str(v), yyjson_get_len(v)});
+    int64_t n = 0;
+    for (size_t i = 0; i < digits.len; i++) {
+        if (digits.ptr[i] < '0' || digits.ptr[i] > '9') {
+            return -1;
+        }
+        if (n <= ADMIN_TANK_TTL_MAX_S) { // past it, it's too long whatever follows
+            n = n * 10 + (digits.ptr[i] - '0');
+        }
+    }
+    return digits.len == 0 ? -1 : n;
+}
+
+// A grant request (parseTestSlotModelApprovalGrantRequest).
+struct admin_grant {
+    str session_id, scope, mode, provider, model, effort, low_model, low_effort, reason, event;
+    int64_t ttl;
+};
+
+// The request in root, into g; why not, or nullptr.
+static const char *admin_grant_read(yyjson_val *root, struct admin_grant *g) {
+    if (!yyjson_is_obj(root)) {
+        return "request body must be an object";
+    }
+    g->session_id = admin_field(root, "session_id", "sessionId");
+    g->scope = admin_field(root, "session_scope", "sessionScope");
+    g->mode = admin_field(root, "mode", nullptr);
+    g->provider = admin_field(root, "provider", nullptr);
+    g->model = admin_field(root, "model", nullptr);
+    g->effort = admin_field(root, "effort", nullptr);
+    g->low_model = admin_field(root, "low_model", "lowModel");
+    g->low_effort = admin_field(root, "low_effort", "lowEffort");
+    g->event = admin_field(root, "request_event_id", "requestEventId");
+    g->reason = admin_field(root, "reason", nullptr);
+    g->reason = str_slice(g->reason, 0, auth_js_cut(g->reason, ADMIN_TANK_REASON_MAX));
+    g->ttl = admin_ttl(root);
+    if (!admin_chars(g->session_id, 1, 160, "._:-")) {
+        return "session_id is required";
+    }
+    if (!admin_slot_scope(g->scope)) {
+        return "session_scope must be a tank-operator-slot-N test slot";
+    }
+    if (!admin_chars(g->mode, 1, 80, "_:-")) {
+        return "mode is required";
+    }
+    if (!admin_chars(g->model, 1, 128, "._:-")) {
+        return "model is required";
+    }
+    if (!admin_chars(g->effort, 1, 32, "_:-")) {
+        return "effort is required";
+    }
+    if (!admin_chars(g->low_model, 1, 128, "._:-")) {
+        return "low_model is required";
+    }
+    if (!admin_chars(g->low_effort, 1, 32, "_:-")) {
+        return "low_effort is required";
+    }
+    if (str_eq(g->model, g->low_model) && str_eq(g->effort, g->low_effort)) {
+        return "requested model and effort already match the low-cost test-slot baseline";
+    }
+    if (!admin_chars(g->event, 0, 200, "._:-")) {
+        return "request_event_id is invalid";
+    }
+    if (g->ttl <= 0 || g->ttl > ADMIN_TANK_TTL_MAX_S) {
+        return "ttl_seconds must be between 1 and 86400";
+    }
+    return nullptr;
+}
+
+// The slot's tank-operator grant URL: http://tank-operator.<slot>.svc.cluster.local/api/internal/
+// sessions/<session_id, as encodeURIComponent writes it>/test-slot-model-approvals/grants.
+static void admin_grant_url(const struct admin_grant *g, struct buf *out) {
+    buf_put(out, STR("http://tank-operator."));
+    buf_put(out, g->scope);
+    buf_put(out, STR(".svc.cluster.local/api/internal/sessions/"));
+    for (size_t i = 0; i < g->session_id.len; i++) {
+        // Of a session id's characters only ':' is escaped.
+        if (g->session_id.ptr[i] == ':') {
+            buf_put(out, STR("%3A"));
+        } else {
+            buf_put_byte(out, (uint8_t)g->session_id.ptr[i]);
+        }
+    }
+    buf_put(out, STR("/test-slot-model-approvals/grants"));
+}
+
+// Tank's answer as the TypeScript service read it (responseBody): its JSON when it says it's JSON
+// (null when that doesn't parse), else its text as a JSON string; appended to out.
+static void admin_upstream(str content_type, str body, struct buf *out) {
+    if (str_find(content_type, STR("application/json")) < content_type.len) {
+        if (!auth_json_canonical(body, out)) {
+            buf_put(out, STR("null"));
+        }
+    } else {
+        struct buf lossy;
+        buf_init(&lossy, alloc_heap());
+        auth_lossy_utf8(body, &lossy);
+        auth_json_string(out, buf_str(&lossy));
+        buf_drop(&lossy);
+    }
+}
+
+static void admin_tank_grant(struct auth_admin *a, str admin, const struct auth_rec_user *u,
+                             const struct auth_server_request *req, struct auth_server_answer *out) {
+    yyjson_alc alc;
+    auth_yyjson_alc(&alc);
+    yyjson_doc *doc = yyjson_read_opts((char *)req->body.ptr, req->body.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    if (doc == nullptr) {
+        admin_json_error(out, 400, STR("invalid JSON body"));
+        return;
+    }
+    struct admin_grant g = {};
+    const char *bad = admin_grant_read(yyjson_doc_get_root(doc), &g);
+    if (bad != nullptr) {
+        admin_json_error(out, 400, str_from(bad));
+        yyjson_doc_free(doc);
+        return;
+    }
+    struct buf token, url, json, content_type, body, upstream;
+    struct buf *bufs[] = {&token, &url, &json, &content_type, &body, &upstream};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_init(bufs[i], alloc_heap());
+    }
+    struct error err;
+    int64_t exp = 0;
+    uint16_t status = 0;
+    // Its sub is the admin's id, or their email for a token that named none.
+    if (auth_admin_token(a->signer, admin.len > 0 ? admin : u->email, u, true, STR("tank_test_slot_model_approval"),
+                         &token, &exp, &err) != status_ok) {
+        admin_log(a, logline_level_error, "test-slot model approval token mint failed", "error", str_from(err.text),
+                  nullptr, STR(""));
+        admin_json_error(out, 500, STR("failed to mint service token"));
+    } else {
+        admin_grant_url(&g, &url);
+        struct auth_json j;
+        auth_json_begin(&j, &json);
+        auth_json_str(&j, "mode", g.mode);
+        auth_json_str(&j, "model", g.model);
+        auth_json_str(&j, "effort", g.effort);
+        auth_json_str(&j, "request_event_id", g.event);
+        auth_json_str(&j, "reason", g.reason);
+        auth_json_i64(&j, "ttl_seconds", g.ttl);
+        auth_json_end(&j);
+        if (a->tank == nullptr ||
+            a->tank(a->tank_ctx, buf_str(&url), buf_str(&token), buf_str(&json), &status, &content_type, &body,
+                    &err) != status_ok) {
+            admin_log(a, logline_level_error, "test-slot model approval tank grant failed", "error",
+                      a->tank == nullptr ? STR("no way to reach Tank") : str_from(err.text), nullptr, STR(""));
+            admin_json_error(out, 502, STR("tank grant failed"));
+        } else {
+            admin_upstream(buf_str(&content_type), buf_str(&body), &upstream);
+            out->status = status >= 200 && status < 300 ? 200 : 502;
+            out->content_type = STR("application/json");
+            buf_clear(&out->body);
+            struct auth_json o;
+            auth_json_begin(&o, &out->body);
+            if (out->status == 200) {
+                admin_log(a, logline_level_info, "test-slot model approved", "email", u->email, "session_id",
+                          g.session_id);
+                auth_json_str(&o, "status", STR("approved"));
+                auth_json_raw(&o, "tank", buf_str(&upstream));
+            } else {
+                struct buf code;
+                buf_init(&code, alloc_heap());
+                buf_format(&code, "%u", (unsigned)status);
+                admin_log(a, logline_level_error, "test-slot model approval tank grant failed", "session_id",
+                          g.session_id, "status", buf_str(&code));
+                buf_drop(&code);
+                auth_json_str(&o, "error", STR("tank grant failed"));
+                auth_json_i64(&o, "upstream_status", status);
+                auth_json_raw(&o, "upstream_body", buf_str(&upstream));
+            }
+            auth_json_end(&o);
+        }
+    }
+    if (token.cap > 0) {
+        memset(token.ptr, 0, token.cap);
+    }
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        buf_drop(bufs[i]);
+    }
+    yyjson_doc_free(doc);
+}
+
 void auth_admin_answer(struct auth_admin *a, enum auth_admin_route route, str id,
                        const struct auth_server_request *req, struct auth_server_answer *out) {
-    if (route == auth_admin_bot_tokens || route == auth_admin_service_tokens) {
-        admin_token(a, route == auth_admin_service_tokens, req, out);
+    if (route == auth_admin_bot_tokens || route == auth_admin_service_tokens || route == auth_admin_tank_grant) {
+        admin_token(a, route == auth_admin_service_tokens, route == auth_admin_tank_grant, req, out);
         return;
     }
     // The console's forms answer text: forbidden, as requireAdmin's failure there.
@@ -442,6 +707,7 @@ void auth_admin_answer(struct auth_admin *a, enum auth_admin_route route, str id
         return;
     case auth_admin_bot_tokens:
     case auth_admin_service_tokens:
+    case auth_admin_tank_grant:
         return;
     }
 }

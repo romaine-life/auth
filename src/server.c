@@ -50,6 +50,7 @@ struct auth_server {
     struct auth_oidc *oidc;             // the OIDC provider (oidc.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
+    struct netclient_client *tank;   // what server_tank_post asks a test slot's Tank with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
@@ -269,6 +270,51 @@ STATUS static enum status server_post(void *ctx, str url, str form, uint16_t *st
     return st;
 }
 
+// Tank's test-slot model grant (admin.c): a JSON POST with the admin's service token, never retried
+// and never redirected, so the token goes only to the slot's tank-operator.
+STATUS static enum status server_tank_post(void *ctx, str url, str bearer, str json, uint16_t *status,
+                                           struct buf *content_type, struct buf *body, struct error *err) {
+    struct auth_server *s = ctx;
+    struct buf authorization;
+    buf_init(&authorization, alloc_heap());
+    buf_put(&authorization, STR("Bearer "));
+    buf_put(&authorization, bearer);
+    const struct netclient_header headers[] = {{STR("Authorization"), buf_str(&authorization)},
+                                               {STR("Content-Type"), STR("application/json")}};
+    struct netclient_response *r = nullptr;
+    struct netclient_error nerr;
+    enum status st = netclient_send(s->tank,
+                                    &(struct netclient_request){.method = STR("POST"),
+                                                                .url = url,
+                                                                .headers = headers,
+                                                                .header_count = sizeof headers / sizeof headers[0],
+                                                                .has_body = true,
+                                                                .body = json,
+                                                                .replay = netclient_replay_never},
+                                    &r, &nerr);
+    if (authorization.cap > 0) {
+        memset(authorization.ptr, 0, authorization.cap);
+    }
+    buf_drop(&authorization);
+    if (st != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s: %.*s", (int)url.len, url.ptr, (int)why.len, why.ptr);
+        return status_failed;
+    }
+    *status = netclient_response_status(r);
+    str type = {};
+    if (netclient_response_header(r, STR("Content-Type"), &type)) {
+        buf_put(content_type, type);
+    }
+    if (netclient_response_read_all(r, body, &nerr) != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s: %.*s", (int)url.len, url.ptr, (int)why.len, why.ptr);
+        st = status_failed;
+    }
+    netclient_response_free(r);
+    return st;
+}
+
 // The providers the config names, their secrets read from their files, trusted in s->providers and
 // signed in with through s->signin.
 STATUS static enum status server_signin(struct auth_server *s, struct error *err) {
@@ -419,10 +465,18 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                   .issuer = buf_str(&s->config.issuer),
                                                                   .log = server_log_for,
                                                                   .log_ctx = s});
+    s->tank = netclient_client_new(&(struct netclient_options){.dial_ms = 5'000,
+                                                             .headers_ms = 10'000,
+                                                             .idle_ms = 5'000,
+                                                             .give_up_ms = 15'000,
+                                                             .no_retry = true,
+                                                             .redirects = netclient_redirects_never});
     s->admin = auth_admin_new(&(struct auth_admin_options){.store = s->store,
                                                            .sessions = s->sessions,
                                                            .signer = s->signer,
                                                            .users = s->users,
+                                                           .tank = server_tank_post,
+                                                           .tank_ctx = s,
                                                            .log = server_log_for,
                                                            .log_ctx = s});
     s->oidc = auth_oidc_new(&(struct auth_oidc_options){.store = s->store,
@@ -484,6 +538,9 @@ void auth_server_free(struct auth_server *s) {
     auth_sessions_free(s->sessions);
     if (s->client != nullptr) {
         netclient_client_free(s->client);
+    }
+    if (s->tank != nullptr) {
+        netclient_client_free(s->tank);
     }
     if (s->poster != nullptr) {
         netclient_client_free(s->poster);
@@ -551,6 +608,10 @@ void auth_server_answer_pc(struct auth_server *s, const struct auth_server_reque
 // it isn't one. An id is one path segment, not empty.
 static bool server_admin_route(str path, enum auth_admin_route *route, str *id) {
     *id = (str){};
+    if (str_eq(path, STR("/admin/test-slot-model-approvals/grants"))) {
+        *route = auth_admin_tank_grant;
+        return true;
+    }
     if (str_eq(path, STR("/admin/bot-tokens")) || str_eq(path, STR("/admin/service-tokens")) ||
         str_eq(path, STR("/admin/users"))) {
         *route = str_eq(path, STR("/admin/bot-tokens"))       ? auth_admin_bot_tokens

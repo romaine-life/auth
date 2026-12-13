@@ -25,6 +25,29 @@ struct world {
     struct buf trusted;
 };
 
+// A slot's Tank: what it was sent, and what it answers.
+static struct {
+    struct buf url, bearer, json;
+    uint16_t status;
+    const char *content_type, *body;
+} tank;
+
+static enum status tank_post(void *ctx, str url, str bearer, str json, uint16_t *status, struct buf *content_type,
+                             struct buf *body, struct error *err) {
+    (void)ctx;
+    (void)err;
+    buf_clear(&tank.url);
+    buf_put(&tank.url, url);
+    buf_clear(&tank.bearer);
+    buf_put(&tank.bearer, bearer);
+    buf_clear(&tank.json);
+    buf_put(&tank.json, json);
+    *status = tank.status;
+    buf_put(content_type, str_from(tank.content_type));
+    buf_put(body, str_from(tank.body));
+    return status_ok;
+}
+
 static void world_open(struct world *w, const char *name) {
     *w = (struct world){};
     test_now = 1797000000;
@@ -56,7 +79,8 @@ static void world_open(struct world *w, const char *name) {
                                                                     .cookie_domain = STR("romaine.life")});
     auth_sessions_set_clock(w->sessions, test_clock, nullptr);
     w->admin = auth_admin_new(&(struct auth_admin_options){
-        .store = w->store, .sessions = w->sessions, .signer = w->signer, .users = w->users});
+        .store = w->store, .sessions = w->sessions, .signer = w->signer, .users = w->users, .tank = tank_post,
+        .tank_ctx = &tank});
     auth_admin_set_clock(w->admin, test_clock, nullptr);
 }
 
@@ -219,5 +243,65 @@ TEST(an_admin_enrolls_a_person_changes_an_account_and_revokes_a_device) {
     auth_server_answer_drop(&a);
     buf_drop(&plain);
     buf_drop(&admin);
+    world_close(&w);
+}
+
+TEST(an_admin_grants_a_test_slot_its_model_through_its_tank) {
+    struct world w;
+    world_open(&w, "tank");
+    buf_init(&tank.url, alloc_heap());
+    buf_init(&tank.bearer, alloc_heap());
+    buf_init(&tank.json, alloc_heap());
+    tank.status = 200;
+    tank.content_type = "application/json; charset=utf-8";
+    tank.body = "{\"active\":true}";
+    put_user(&w, "u-admin", "root@romaine.life", "admin");
+    struct buf admin;
+    sign_in(&w, "u-admin", &admin);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    const str request = STR("{\"session_id\":\"s:1\",\"session_scope\":\"tank-operator-slot-2\",\"mode\":\"chat\","
+                            "\"model\":\"opus\",\"effort\":\"high\",\"low_model\":\"haiku\",\"low_effort\":\"low\","
+                            "\"reason\":\" try it \",\"ttl_seconds\":\"600\"}");
+
+    call(&w, auth_admin_tank_grant, "", request, STR(""), &a);
+    CHECK(a.status == 401 && tank.url.len == 0);
+
+    call(&w, auth_admin_tank_grant, "", request, buf_str(&admin), &a);
+    CHECK(a.status == 200 && str_eq(buf_str(&a.body), STR("{\"status\":\"approved\",\"tank\":{\"active\":true}}")));
+    CHECK(str_eq(buf_str(&tank.url), STR("http://tank-operator.tank-operator-slot-2.svc.cluster.local/api/internal/"
+                                         "sessions/s%3A1/test-slot-model-approvals/grants")));
+    CHECK(str_eq(buf_str(&tank.json), STR("{\"mode\":\"chat\",\"model\":\"opus\",\"effort\":\"high\","
+                                          "\"request_event_id\":\"\",\"reason\":\"try it\",\"ttl_seconds\":600}")));
+    struct auth_token t;
+    auth_token_init(&t, alloc_heap());
+    struct error err;
+    str claim = {};
+    CHECK(auth_trust_check(w.users, buf_str(&tank.bearer), &t, &err) == status_ok);
+    CHECK(auth_token_claim(&t, STR("role"), &claim) && str_eq(claim, STR("service")));
+    CHECK(auth_token_claim(&t, STR("purpose"), &claim) && str_eq(claim, STR("tank_test_slot_model_approval")));
+    auth_token_drop(&t);
+
+    tank.status = 409;
+    tank.content_type = "text/plain";
+    tank.body = "already granted";
+    call(&w, auth_admin_tank_grant, "", request, buf_str(&admin), &a);
+    CHECK(a.status == 502 && str_eq(buf_str(&a.body), STR("{\"error\":\"tank grant failed\",\"upstream_status\":409,"
+                                                         "\"upstream_body\":\"already granted\"}")));
+
+    call(&w, auth_admin_tank_grant, "",
+         STR("{\"session_id\":\"s\",\"session_scope\":\"tank-operator-slot-2\",\"mode\":\"chat\",\"model\":\"haiku\","
+             "\"effort\":\"low\",\"low_model\":\"haiku\",\"low_effort\":\"low\"}"),
+         buf_str(&admin), &a);
+    CHECK(a.status == 400 && has(buf_str(&a.body), STR("already match the low-cost test-slot baseline")));
+    call(&w, auth_admin_tank_grant, "", STR("{\"session_id\":\"s\",\"session_scope\":\"default\"}"), buf_str(&admin),
+         &a);
+    CHECK(a.status == 400 && has(buf_str(&a.body), STR("tank-operator-slot-N")));
+
+    auth_server_answer_drop(&a);
+    buf_drop(&admin);
+    buf_drop(&tank.json);
+    buf_drop(&tank.bearer);
+    buf_drop(&tank.url);
     world_close(&w);
 }
