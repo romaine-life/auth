@@ -9,3 +9,4 @@
 !src/*.c
 !src/*.h
 !test/*.c
+!image/build.sh
