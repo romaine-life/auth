@@ -54,6 +54,21 @@ TEST(the_config_is_read_and_checked) {
     CHECK_STR_EQ(buf_str(&why), STR("the config's signer_key names no file"));
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\"}", &why), status_failed);
     CHECK_STR_EQ(buf_str(&why), STR("the config's store names no folder"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"previous_keys\":[{\"kty\":\"EC\",\"kid\":\"a\",\"n\":\"b\",\"e\":\"c\"}]}",
+                         &why),
+             status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's previous_keys holds a key that isn't RSA"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"previous_keys\":[{\"kty\":\"RSA\",\"kid\":\"a\",\"e\":\"c\"}]}",
+                         &why),
+             status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("missing field `n`"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\","
+                         "\"previous_keys\":[{\"kty\":\"RSA\",\"kid\":\"a\",\"n\":\"\",\"e\":\"c\"}]}",
+                         &why),
+             status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's previous_keys holds a key without its kid, n or e"));
     // A misspelled key is refused rather than left at its default.
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"prot\":1}", &why),
              status_failed);
@@ -89,7 +104,9 @@ static struct auth_server *new_server(str key, str log) {
     struct buf d;
     buf_init(&d, alloc_heap());
     auth_json_string(&d, buf_str(&dir));
-    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"store\":%.*s,\"log\":%.*s}",
+    buf_format(&json,
+               "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"signer_key_generate\":true,\"store\":%.*s,"
+               "\"log\":%.*s}",
                (int)k.len, k.ptr, (int)d.len, d.ptr, (int)l.len, l.ptr);
     struct auth_server_config c;
     struct error err;
@@ -189,6 +206,124 @@ TEST(the_server_makes_its_key_once_and_answers_its_paths) {
     buf_drop(&jwks);
     buf_drop(&a.body);
     buf_drop(&log);
+    buf_drop(&key);
+}
+
+// A server over key with a store beside it and extra config fields ("" for none), or nullptr and why.
+static struct auth_server *server_with(str key, str extra, struct error *err) {
+    struct buf k;
+    buf_init(&k, alloc_heap());
+    auth_json_string(&k, key);
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    buf_put(&dir, key);
+    buf_put(&dir, STR(".store"));
+    struct buf d;
+    buf_init(&d, alloc_heap());
+    auth_json_string(&d, buf_str(&dir));
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"store\":%.*s,\"log\":\"\"%.*s}",
+               (int)k.len, k.ptr, (int)d.len, d.ptr, (int)extra.len, extra.ptr);
+    struct auth_server_config c;
+    struct auth_server *s = nullptr;
+    if (auth_server_config_read(buf_str(&json), &c, err) == status_ok) {
+        (void)auth_server_new(&c, &s, err);
+    }
+    buf_drop(&json);
+    buf_drop(&d);
+    buf_drop(&dir);
+    buf_drop(&k);
+    return s;
+}
+
+TEST(a_missing_key_is_made_only_when_the_config_says_to) {
+    struct buf key;
+    test_file("auth-server-nokey.pem", &key);
+    struct error err;
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+
+    // In the cloud the key is Key Vault's, mounted: missing, the server stops, and makes none.
+    struct auth_server *s = server_with(buf_str(&key), STR(""), &err);
+    CHECK(s == nullptr);
+    CHECK(str_find(str_from(err.text), STR("isn't there, and the config's signer_key_generate isn't set")) <
+          strlen(err.text));
+    CHECK(!platform_file_exists(buf_str(&key)));
+    s = server_with(buf_str(&key), STR(",\"signer_key_generate\":false"), &err);
+    CHECK(s == nullptr);
+    CHECK(!platform_file_exists(buf_str(&key)));
+
+    s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    CHECK(platform_file_exists(buf_str(&key)));
+    auth_server_free(s);
+    // Once there, it's read without the setting.
+    s = server_with(buf_str(&key), STR(""), &err);
+    CHECK(s != nullptr);
+    auth_server_free(s);
+
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&key);
+}
+
+TEST(previous_keys_are_published_after_the_signers_own) {
+    struct buf key;
+    test_file("auth-server-previous.pem", &key);
+    struct error err;
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    answer(s, "GET", "/.well-known/jwks.json", &a);
+    struct buf own;
+    buf_init(&own, alloc_heap());
+    buf_put(&own, str_slice(buf_str(&a.body), 0, a.body.len - 2)); // without its closing "]}"
+    auth_server_free(s);
+
+    s = server_with(
+        buf_str(&key),
+        STR(",\"previous_keys\":[{\"kty\":\"RSA\",\"kid\":\"old-1\",\"n\":\"AQAB-n\",\"e\":\"AQAB\",\"alg\":\"RS256\"}]"),
+        &err);
+    CHECK(s != nullptr);
+    answer(s, "GET", "/.well-known/jwks.json", &a);
+    struct buf want;
+    buf_init(&want, alloc_heap());
+    buf_put(&want, buf_str(&own));
+    buf_put(&want, STR(",{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"old-1\",\"n\":\"AQAB-n\",\"e\":\"AQAB\"}]}"));
+    CHECK_STR_EQ(buf_str(&a.body), buf_str(&want));
+    answer(s, "GET", "/api/auth/jwks", &a);
+    CHECK_STR_EQ(buf_str(&a.body), buf_str(&want));
+    auth_server_free(s);
+    // The signer's kid, from what it published.
+    str rest = buf_str(&own);
+    size_t at = str_find(rest, STR("\"kid\":\"")) + 7;
+    CHECK(at < rest.len);
+    rest = str_slice(rest, at, SIZE_MAX);
+    struct buf kid;
+    buf_init(&kid, alloc_heap());
+    buf_put(&kid, str_slice(rest, 0, str_find(rest, STR("\""))));
+
+    // The signer's own key named as a previous one is a config gone wrong: refused.
+    struct buf extra;
+    buf_init(&extra, alloc_heap());
+    buf_format(&extra, ",\"previous_keys\":[{\"kty\":\"RSA\",\"kid\":\"%.*s\",\"n\":\"x\",\"e\":\"AQAB\"}]", (int)kid.len,
+               kid.ptr);
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s == nullptr);
+    CHECK(str_find(str_from(err.text), STR("previous_keys holds the signer's own key")) < strlen(err.text));
+
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&extra);
+    buf_drop(&kid);
+    buf_drop(&want);
+    buf_drop(&own);
+    buf_drop(&a.body);
     buf_drop(&key);
 }
 

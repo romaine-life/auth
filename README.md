@@ -164,8 +164,12 @@ the world and in the cloud. Its config is JSON:
 ```
 
 `issuer` is its tokens' `iss` and the base of its discovery document; `bind` is `""` for loopback or
-`"0.0.0.0"` behind a gateway; `signer_key` is the RS256 key's PEM file, made the first time when it
-isn't there; `store` is the folder of its records (below); `log` is a logline file, or `""` for standard output (a pod's log). So far it answers
+`"0.0.0.0"` behind a gateway; `signer_key` is the RS256 key's PEM file. In the cloud that file is
+Key Vault's `auth-jwt-signing-key`, mounted read-only, and a missing one stops the server rather
+than make a new key, which would leave every app holding tokens it can no longer check;
+`signer_key_generate: true` makes one when it isn't there, for tests and a home dev setup only.
+`previous_keys` lists keys auth signed with before, as public JWKs (`kty`, `kid`, `n`, `e`),
+published after its own until the tokens they signed have expired; `store` is the folder of its records (below); `log` is a logline file, or `""` for standard output (a pod's log). So far it answers
 `/health`, `/ready`, `/metrics` (Prometheus: answers by status class),
 `/.well-known/openid-configuration`, and its keys at `/.well-known/jwks.json` and `/api/auth/jwks`
 (the TypeScript service's two paths). Each request is one logline `request` line with its method,

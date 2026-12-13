@@ -128,6 +128,8 @@ str auth_signer_issuer(const struct auth_signer *s);
 str auth_signer_kid(const struct auth_signer *s);
 // Its public key as a JWKS, appended to out.
 void auth_signer_jwks(const struct auth_signer *s, struct buf *out);
+// Its public key as one JWK (an object of the JWKS's keys), appended to out.
+void auth_signer_jwk(const struct auth_signer *s, struct buf *out);
 // Its OpenID discovery document, appended to out: the issuer, where its keys are, and RS256.
 void auth_signer_discovery(const struct auth_signer *s, struct buf *out);
 // A token for sub, addressed to aud, good for ttl_s seconds from now, appended to out. It carries

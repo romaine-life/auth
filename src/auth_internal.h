@@ -465,11 +465,22 @@ STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct 
 // document says its keys are), the address and port to listen at ("" for loopback, "0.0.0.0" behind
 // a gateway; port 0 for one the OS picks), the signer's PEM key file (made when it isn't there
 // yet), and a log file ("" for standard output, a pod's log).
+// A key auth signed with before, published beside its own until the tokens it signed have
+// expired: an RSA public key as a JWK, its kid as the JWKS named it.
+#define AUTH_PUBLIC_JWK(X)                                                                                             \
+    X(string, kty, "kty")                                                                                              \
+    X(string, kid, "kid")                                                                                              \
+    X(string, n, "n")                                                                                                  \
+    X(string, e, "e")
+DECL_RECORD(auth_public_jwk, AUTH_PUBLIC_JWK);
+
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, bind, "bind")                                                                                            \
     X(i64, port, "port")                                                                                               \
     X(string, signer_key, "signer_key")                                                                                \
+    X(bool, signer_key_generate, "signer_key_generate")                                                                \
+    X(list(record(auth_public_jwk)), previous_keys, "previous_keys")                                                   \
     X(string, store, "store")                                                                                          \
     X(string, log, "log")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
@@ -480,8 +491,9 @@ void auth_server_config_drop(struct auth_server_config *c);
 
 struct auth_server;
 
-// A server over config, which it takes (config owns nothing after). Its signer's key is read, or
-// made. Nothing listens until auth_server_start.
+// A server over config, which it takes (config owns nothing after). Its signer's key is read; a
+// missing one is made only when the config's signer_key_generate says to (tests, a home dev setup),
+// and otherwise stops it. Nothing listens until auth_server_start.
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err);
 // Stops it, when it was started, and gives back what it holds.
 void auth_server_free(struct auth_server *s);

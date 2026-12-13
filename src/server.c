@@ -11,10 +11,11 @@
 
 #include "auth_internal.h"
 
+DECL_DESCRIBE(auth_public_jwk, AUTH_PUBLIC_JWK);
 DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
 
-// A signer's key made when the config's file isn't there yet, so the issuer's key stays the same
-// across restarts.
+// A signer's key made when the config's file isn't there yet and it says to make one
+// (signer_key_generate), so the issuer's key stays the same across restarts.
 enum : size_t { SERVER_KEY_BITS = 2048 };
 
 // The answers counted for /metrics, by status class (1xx..5xx).
@@ -24,6 +25,7 @@ struct auth_server {
     struct auth_server_config config;
     struct auth_signer *signer;
     struct auth_store *store;
+    struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
     struct logline_logger log; // the config's log file, when it names one
@@ -46,6 +48,14 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
     } else if (out->store.len == 0) {
         why = "store names no folder";
     }
+    for (size_t i = 0; why == nullptr && i < out->previous_keys.len; i++) {
+        const struct auth_public_jwk *k = &out->previous_keys.items[i];
+        if (!str_eq(buf_str(&k->kty), STR("RSA"))) {
+            why = "previous_keys holds a key that isn't RSA";
+        } else if (k->kid.len == 0 || k->n.len == 0 || k->e.len == 0) {
+            why = "previous_keys holds a key without its kid, n or e";
+        }
+    }
     if (why != nullptr) {
         error_set(err, "the config's %s", why);
         decl_drop(&auth_server_config_decl, out);
@@ -58,14 +68,20 @@ void auth_server_config_drop(struct auth_server_config *c) {
     decl_drop(&auth_server_config_decl, c);
 }
 
-// The signer over the key at path, made there first when the file isn't there.
-STATUS static enum status server_signer(str issuer, str path, struct auth_signer **out, struct error *err) {
+// The signer over the key at path, made there first when the file isn't there and generate says
+// to. In the cloud the file is Key Vault's, mounted: missing, it's a mount gone wrong, and a new key
+// would leave every app holding tokens it can no longer check, so it stops the server instead.
+STATUS static enum status server_signer(str issuer, str path, bool generate, struct auth_signer **out,
+                                        struct error *err) {
     struct buf pem;
     buf_init(&pem, alloc_heap());
     *out = nullptr;
     enum status st = status_ok;
     if (platform_file_read(path, &pem, err) == status_ok) {
         st = auth_signer_load(issuer, buf_str(&pem), out, err);
+    } else if (!platform_file_exists(path) && !generate) {
+        error_set(err, "isn't there, and the config's signer_key_generate isn't set");
+        st = status_failed;
     } else if (!platform_file_exists(path)) {
         st = auth_signer_generate(issuer, SERVER_KEY_BITS, out, err);
         buf_clear(&pem);
@@ -97,13 +113,40 @@ STATUS static enum status server_signer(str issuer, str path, struct auth_signer
     return st;
 }
 
+// The keys the server publishes: its signer's, then each of the config's previous_keys, so a token
+// signed with one of those still checks until it expires. One with the signer's own kid is refused.
+STATUS static enum status server_jwks(struct auth_server *s, struct error *err) {
+    str kid = auth_signer_kid(s->signer);
+    buf_put(&s->jwks, STR("{\"keys\":["));
+    auth_signer_jwk(s->signer, &s->jwks);
+    for (size_t i = 0; i < s->config.previous_keys.len; i++) {
+        const struct auth_public_jwk *k = &s->config.previous_keys.items[i];
+        if (str_eq(buf_str(&k->kid), kid)) {
+            error_set(err, "the config's previous_keys holds the signer's own key (kid %.*s)", (int)kid.len, kid.ptr);
+            return status_failed;
+        }
+        buf_put(&s->jwks, STR(",{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":"));
+        auth_json_string(&s->jwks, buf_str(&k->kid));
+        buf_put(&s->jwks, STR(",\"n\":"));
+        auth_json_string(&s->jwks, buf_str(&k->n));
+        buf_put(&s->jwks, STR(",\"e\":"));
+        auth_json_string(&s->jwks, buf_str(&k->e));
+        buf_put(&s->jwks, STR("}"));
+    }
+    buf_put(&s->jwks, STR("]}"));
+    return status_ok;
+}
+
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
     *out = nullptr;
     struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
     *s = (struct auth_server){.config = *config};
     *config = (struct auth_server_config){};
     logline_logger_open(&s->log, buf_str(&s->config.log));
-    if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), &s->signer, err) != status_ok ||
+    buf_init(&s->jwks, alloc_heap());
+    if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), s->config.signer_key_generate,
+                      &s->signer, err) != status_ok ||
+        server_jwks(s, err) != status_ok ||
         auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
@@ -122,6 +165,7 @@ void auth_server_free(struct auth_server *s) {
     logline_close(&s->log);
     auth_store_close(s->store);
     auth_signer_free(s->signer);
+    buf_drop(&s->jwks);
     decl_drop(&auth_server_config_decl, &s->config);
     ALLOC_DROP(alloc_heap(), s, 1);
 }
@@ -165,7 +209,7 @@ void auth_server_answer(struct auth_server *s, str method, str path, struct auth
     } else if (str_eq(path, STR("/.well-known/openid-configuration"))) {
         auth_signer_discovery(s->signer, &out->body);
     } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
-        auth_signer_jwks(s->signer, &out->body);
+        buf_put(&out->body, buf_str(&s->jwks));
     } else {
         known = false;
     }
