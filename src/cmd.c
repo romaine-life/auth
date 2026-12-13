@@ -442,6 +442,9 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     if (str_eq(name, STR("git-credential"))) {
         return auth_cmd_git_credential(&args[1], count - 1, err);
     }
+    if (str_eq(name, STR("--self-test")) && count == 1) {
+        return auth_cmd_self_test(err);
+    }
     if (str_eq(name, STR("serve"))) {
         return auth_cmd_serve(&args[1], count - 1, err);
     }
