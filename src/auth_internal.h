@@ -16,6 +16,7 @@
 #include "auth_token.h"
 
 struct yyjson_alc;
+struct yyjson_val;
 
 // --- Output and errors (lib.rs) ----------------------------------------------------------------
 
@@ -100,6 +101,8 @@ void auth_json_strings(struct buf *out, const str *items, size_t count);
 STATUS enum status auth_json_read(const struct decl_type *type, str text, void *value, struct error *err);
 // A JSON value written back as Go writes a json.RawMessage; false where it isn't JSON.
 bool auth_json_canonical(str text, struct buf *out);
+// A parsed JSON value written as auth_json_canonical writes one, appended to out.
+void auth_json_write_value(struct buf *out, struct yyjson_val *v);
 // A JSON object's members, those named in drop left out, written as auth_json_canonical writes them
 // after a '{' left open for the caller's own members and its '}'; *members is how many were written.
 STATUS enum status auth_json_object_open(str text, const str *drop, size_t drop_count, struct buf *out,
@@ -587,6 +590,7 @@ struct auth_server_answer {
     str content_type;
     struct buf body;
     str allow;
+    str www_authenticate; // the WWW-Authenticate header (RFC 6750), "" for none
 };
 
 // A request, as far as an answer reads it: path is the target before any '?'; authorization is
@@ -686,6 +690,7 @@ struct auth_devices_options {
 enum auth_device_route : uint8_t {
     auth_device_enroll, // POST /api/auth/device/enroll
     auth_device_token,  // POST /api/auth/device/token
+    auth_device_grants, // POST /api/admin/machines/grants
 };
 
 struct auth_devices;

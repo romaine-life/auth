@@ -60,6 +60,7 @@ static void world_open(struct world *w, const char *name, str tailscale) {
     w->users = auth_trust_new(nullptr, nullptr);
     auth_trust_set_clock(w->users, test_clock, nullptr);
     auth_trust_signer(w->users, w->signer, issuer);
+    auth_trust_set_jose_time(w->users, 0); // as the server sets it
     // RFC 8410's example key, as the CA (sshca_test.c reads it for its known answer).
     static const char ca_pem[] = "-----BEGIN PRIVATE KEY-----\n"
                                  "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n"
@@ -203,6 +204,7 @@ static void assertion_make(const struct machine_key *k, str device, const struct
 struct reply {
     uint16_t status;
     struct buf body;
+    str www_authenticate;
 };
 
 static void call(struct world *w, enum auth_device_route route, str authorization, str body, struct reply *r) {
@@ -213,6 +215,7 @@ static void call(struct world *w, enum auth_device_route route, str authorizatio
     auth_devices_answer(w->devices, route, &req, &a);
     r->status = a.status;
     r->body = a.body;
+    r->www_authenticate = a.www_authenticate;
 }
 
 // A string member of a reply's JSON, copied into out (cleared first).
@@ -979,5 +982,313 @@ TEST(without_a_ca_a_certificate_is_the_servers_failure) {
     ssh_world_key_wipe(&user);
     buf_drop(&id);
     machine_key_drop(&k);
+    world_close(&w);
+}
+
+// ---- grants: POST /api/admin/machines/grants
+
+// A machine's account, subject, with apps.
+static void put_machine(struct world *w, const char *subject, const char *apps) {
+    struct auth_rec_user u = {.email = STR("0a1b@service.machine.romaine.life"),
+                              .name = STR("Machine: nas"),
+                              .role = STR("service"),
+                              .apps = str_from(apps)};
+    struct auth_store_put put = {.record = auth_record_user, .key = str_from(subject), .msg = &u};
+    enum house_result r;
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    struct error err;
+    (void)auth_store_change(w->store, &put, 1, &r, &why, &err);
+    buf_drop(&why);
+}
+
+// A token for u1 from the server's own signer, its claims each a name and a JSON value.
+static void json_token(struct world *w, const struct auth_pair *json, size_t count, struct buf *out) {
+    buf_init(out, alloc_heap());
+    buf_put(out, STR("Bearer "));
+    int64_t exp = 0;
+    struct error err;
+    (void)auth_signer_sign_json(w->signer, STR("u1"), issuer, 3600, nullptr, 0, json, count, out, &exp, &err);
+}
+
+// The grants route's answer to bearer and body.
+static void grants(struct world *w, str bearer, const char *body, struct reply *r) {
+    call(w, auth_device_grants, bearer, str_from(body), r);
+}
+
+// Whether r is the grants route's own refusal: status, { error: words } and no reason.
+static bool refused(const struct reply *r, uint16_t status, const char *words) {
+    struct buf got;
+    buf_init(&got, alloc_heap());
+    member(r, "error", &got);
+    bool same = r->status == status && str_eq(buf_str(&got), str_from(words));
+    member(r, "reason", &got);
+    // Only a 401 challenges the caller.
+    same = same && got.len == 0 && (status == 401 || r->www_authenticate.len == 0);
+    if (!same) {
+        (void)fprintf(stderr, "wanted %u %s, got %u %.*s\n", status, words, r->status, (int)r->body.len, r->body.ptr);
+    }
+    buf_drop(&got);
+    return same;
+}
+
+static const char sign_in[] = "recent personal administrator sign-in required";
+static const char catch_all[] = "machine grants request refused";
+static const char nas_subject[] = "device:u1/nas";
+
+// The machine's apps as the store keeps them, into out.
+static void stored_apps(struct world *w, const char *subject, struct buf *out) {
+    struct auth_rec_user u = {};
+    uint64_t version = 0;
+    bool found = false;
+    struct error err;
+    buf_clear(out);
+    if (auth_store_get(w->store, auth_record_user, str_from(subject), &u, &version, &found, &err) == status_ok &&
+        found) {
+        buf_put(out, u.apps);
+    }
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
+}
+
+TEST(an_administrator_sets_a_machines_grants) {
+    struct world w;
+    world_open(&w, "grants", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    put_machine(&w, nas_subject, "{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[]}");
+    struct buf bearer;
+    user_token(&w, "admin", nullptr, 0, &bearer);
+    struct reply r;
+    static const char body[] = "{\"subject\":\"device:u1/nas\",\"apps\":{\"fzt\":{\"owner_sub\":\"u1\"},"
+                               "\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"},{\"target\":\"nas.home\","
+                               "\"user\":\"Ada.Lovelace@romaine\"}]}}";
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK_EQ(r.status, 200U);
+    // The answer is { subject, apps }, apps as sent.
+    CHECK_STR_EQ(buf_str(&r.body), str_from(body));
+    buf_drop(&r.body);
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    stored_apps(&w, nas_subject, &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"},"
+                                     "{\"target\":\"nas.home\",\"user\":\"Ada.Lovelace@romaine\"}]}"));
+    // apps without ssh at all, which TypeScript took; and an empty body, TypeScript's {}.
+    grants(&w, buf_str(&bearer), "{\"subject\":\"device:u1/nas\",\"apps\":{}}", &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    stored_apps(&w, nas_subject, &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{}"));
+    grants(&w, buf_str(&bearer), " \n", &r);
+    CHECK(refused(&r, 404, "unknown machine account"));
+    buf_drop(&r.body);
+
+    buf_drop(&apps);
+    buf_drop(&bearer);
+    world_close(&w);
+}
+
+TEST(grants_take_only_a_recent_personal_administrators_sign_in) {
+    struct world w;
+    world_open(&w, "grantsbearer", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    put_machine(&w, nas_subject, "{}");
+    static const char body[] = "{\"subject\":\"device:u1/nas\",\"apps\":{}}";
+    struct reply r;
+
+    // No bearer: 401 with RFC 6750's challenge and no error code.
+    grants(&w, STR(""), body, &r);
+    CHECK(refused(&r, 401, sign_in));
+    CHECK_STR_EQ(r.www_authenticate, STR("Bearer"));
+    buf_drop(&r.body);
+    grants(&w, STR("Basic dTE6eA=="), body, &r);
+    CHECK(refused(&r, 401, sign_in));
+    CHECK_STR_EQ(r.www_authenticate, STR("Bearer"));
+    buf_drop(&r.body);
+    // A token that doesn't verify: 401 with RFC 6750's invalid_token (TypeScript's catch-all said 400).
+    grants(&w, STR("Bearer not.a.token"), body, &r);
+    CHECK(refused(&r, 401, catch_all));
+    CHECK_STR_EQ(r.www_authenticate, STR("Bearer error=\"invalid_token\""));
+    buf_drop(&r.body);
+    // TypeScript took the bearer as it came, so a second space before it isn't trimmed away.
+    struct buf bearer;
+    user_token(&w, "admin", nullptr, 0, &bearer);
+    struct buf spaced;
+    buf_init(&spaced, alloc_heap());
+    buf_put(&spaced, STR("Bearer  "));
+    buf_put(&spaced, str_slice(buf_str(&bearer), 7, SIZE_MAX));
+    grants(&w, buf_str(&spaced), body, &r);
+    CHECK(refused(&r, 401, catch_all));
+    CHECK_STR_EQ(r.www_authenticate, STR("Bearer error=\"invalid_token\""));
+    buf_drop(&r.body);
+    buf_drop(&spaced);
+
+    // Each token the role check and checkEnrollToken refuse, read as signed.
+    const struct {
+        struct auth_pair claims[2];
+        size_t count;
+    } tokens[] = {
+        {{{STR("role"), STR("\"user\"")}}, 1},
+        {{{STR("role"), STR("[\"admin\"]")}}, 1},
+        {{{STR("role"), STR("\"Admin\"")}}, 1},
+        {{{STR("email"), STR("\"ada@example.com\"")}}, 1},
+        {{{STR("role"), STR("\"admin\"")}, {STR("device"), STR("\"nelsonpc\"")}}, 2},
+        {{{STR("role"), STR("\"admin\"")}, {STR("purpose"), STR("\"bot\"")}}, 2},
+    };
+    for (size_t i = 0; i < sizeof tokens / sizeof tokens[0]; i++) {
+        struct buf t;
+        json_token(&w, tokens[i].claims, tokens[i].count, &t);
+        grants(&w, buf_str(&t), body, &r);
+        CHECK(refused(&r, 403, sign_in));
+        buf_drop(&r.body);
+        buf_drop(&t);
+    }
+    // A device claim that isn't a string is no device's, as TypeScript's typeof check had it.
+    const struct auth_pair numbered[] = {{STR("role"), STR("\"admin\"")}, {STR("device"), STR("7")}};
+    struct buf t;
+    json_token(&w, numbered, 2, &t);
+    grants(&w, buf_str(&t), body, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&t);
+
+    // The sign-in's age: ten minutes and no more.
+    test_now += 600;
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    test_now += 1;
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK(refused(&r, 403, sign_in));
+    buf_drop(&r.body);
+    test_now -= 601;
+    buf_drop(&bearer);
+
+    // Expired by jose's rule, with no clock tolerance: refused from exp on, as an invalid token.
+    user_token(&w, "admin", nullptr, 0, &bearer);
+    test_now += 3600;
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK(refused(&r, 401, catch_all));
+    CHECK_STR_EQ(r.www_authenticate, STR("Bearer error=\"invalid_token\""));
+    buf_drop(&r.body);
+    test_now -= 3600;
+    buf_drop(&bearer);
+
+    // The sponsor's own account: still an administrator, and approved.
+    user_token(&w, "admin", nullptr, 0, &bearer);
+    put_user(&w, "u1", "user", "{}");
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK(refused(&r, 403, "administrator required"));
+    buf_drop(&r.body);
+    put_user(&w, "u1", "service", "{}");
+    grants(&w, buf_str(&bearer), body, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "account_not_approved"));
+    buf_drop(&r.body);
+
+    buf_drop(&bearer);
+    world_close(&w);
+}
+
+// A refusal of the grants route: a body, its status, and its words (the route's own) or its
+// reason (machineSshPrincipal's, { error, reason }).
+struct grants_case {
+    const char *body;
+    uint16_t status;
+    const char *words;
+    const char *reason;
+};
+
+static const struct grants_case grants_refusals[] = {
+    {"[]", 400, "machine grants request refused", nullptr},
+    {"{", 400, "machine grants request refused", nullptr},
+    {"\"device:u1/nas\"", 400, "machine grants request refused", nullptr},
+    // A member named twice: JSON.parse kept the last, so it's refused rather than read otherwise.
+    {"{\"subject\":\"device:u1/nas\",\"subject\":\"u1\",\"apps\":{}}", 400, "machine grants request refused", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"target\":\"x\",\"user\":\"nelson\"}]}}",
+     400, "machine grants request refused", nullptr},
+    {"{\"subject\":\"u1\",\"apps\":{}}", 404, "unknown machine account", nullptr},
+    {"{\"subject\":\"device:u1/nelsonpc\",\"apps\":{}}", 404, "unknown machine account", nullptr},
+    {"{\"subject\":[\"device:u1/nas\"],\"apps\":{}}", 404, "unknown machine account", nullptr},
+    {"{\"apps\":{}}", 404, "unknown machine account", nullptr},
+    {"{\"subject\":\"device:u1/nas\"}", 400, "apps must be an object", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":[]}", 400, "apps must be an object", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":null}", 400, "apps must be an object", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":\"{}\"}", 400, "apps must be an object", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":null}}", 400, "invalid SSH grants", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":{}}}", 400, "invalid SSH grants", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[null]}}", 400, "invalid SSH grants", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[\"nas\"]}}", 400, "invalid SSH grants", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\"}]}}", 400, "invalid SSH grants", nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":7}]}}", 400, "invalid SSH grants",
+     nullptr},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"NAS\",\"user\":\"nelson\"}]}}", 400, nullptr,
+     "invalid_request"},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"-nelson\"}]}}", 400, nullptr,
+     "invalid_request"},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"nel son\"}]}}", 400, nullptr,
+     "invalid_request"},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"},"
+     "{\"target\":\"\",\"user\":\"nelson\"}]}}",
+     400, nullptr, "invalid_request"},
+    {"{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"romaine\\\\claude\"}]}}", 403,
+     nullptr, "access_denied"},
+    {"{\"subject\":\"device:u1/agent-nelsonpc\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"}]}}", 403,
+     nullptr, "access_denied"},
+};
+
+TEST(grants_go_only_to_a_machine_and_each_is_one_it_may_hold) {
+    struct world w;
+    world_open(&w, "grantsbody", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    put_machine(&w, nas_subject, "{\"ssh\":[]}");
+    put_machine(&w, "device:u1/agent-nelsonpc", "{\"ssh\":[]}");
+    struct buf bearer;
+    user_token(&w, "admin", nullptr, 0, &bearer);
+    struct reply r;
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    for (size_t i = 0; i < sizeof grants_refusals / sizeof grants_refusals[0]; i++) {
+        const struct grants_case *g = &grants_refusals[i];
+        grants(&w, buf_str(&bearer), g->body, &r);
+        if (g->words != nullptr) {
+            CHECK(refused(&r, g->status, g->words));
+        } else {
+            CHECK_EQ(r.status, g->status);
+            CHECK(says(&r, g->reason));
+        }
+        buf_drop(&r.body);
+        // Nothing refused was kept.
+        stored_apps(&w, nas_subject, &apps);
+        CHECK_STR_EQ(buf_str(&apps), STR("{\"ssh\":[]}"));
+    }
+    // Nesting: apps.a holding 31 arrays, one inside the next, is the deepest taken; 32 is refused.
+    for (size_t arrays = 31; arrays <= 32; arrays++) {
+        struct buf deep;
+        buf_init(&deep, alloc_heap());
+        buf_put(&deep, STR("{\"subject\":\"device:u1/nas\",\"apps\":{\"ssh\":[],\"a\":"));
+        for (size_t i = 0; i < arrays; i++) {
+            buf_put_byte(&deep, '[');
+        }
+        for (size_t i = 0; i < arrays; i++) {
+            buf_put_byte(&deep, ']');
+        }
+        buf_put(&deep, STR("}}"));
+        call(&w, auth_device_grants, buf_str(&bearer), buf_str(&deep), &r); // a buf has no NUL
+        if (arrays == 31) {
+            CHECK_EQ(r.status, 200U);
+        } else {
+            CHECK(refused(&r, 400, catch_all));
+        }
+        buf_drop(&r.body);
+        buf_drop(&deep);
+    }
+    // The agents' account is an agent device's alone.
+    grants(&w, buf_str(&bearer),
+           "{\"subject\":\"device:u1/agent-nelsonpc\",\"apps\":{\"ssh\":[{\"target\":\"nas\",\"user\":\"romaine\\\\claude\"}]}}",
+           &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+
+    buf_drop(&apps);
+    buf_drop(&bearer);
     world_close(&w);
 }

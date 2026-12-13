@@ -227,6 +227,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     // auth.romaine.life token's is.
     s->users = auth_trust_new(nullptr, nullptr);
     auth_trust_signer(s->users, s->signer, buf_str(&s->config.issuer));
+    // TypeScript checked these with jose's jwtVerify and no clockTolerance (enroll, machine grants).
+    auth_trust_set_jose_time(s->users, 0);
     s->devices = auth_devices_new(&(struct auth_devices_options){.store = s->store,
                                                                  .signer = s->signer,
                                                                  .users = s->users,
@@ -313,13 +315,26 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
     out->status = 200;
     out->content_type = STR("application/json");
     out->allow = STR("GET, HEAD");
+    out->www_authenticate = (str){};
     buf_clear(&out->body);
     static const str text = STR("text/plain; charset=utf-8");
     str method = req->method;
     str path = req->path;
     bool get = str_eq(method, STR("GET")) || str_eq(method, STR("HEAD"));
     bool known = true;
-    bool device_route = str_eq(path, STR("/api/auth/device/enroll")) || str_eq(path, STR("/api/auth/device/token"));
+    // The device routes, and the grants route that sets what a machine may log in as.
+    static const struct {
+        const char *path;
+        enum auth_device_route route;
+    } device_routes[] = {{"/api/auth/device/enroll", auth_device_enroll},
+                         {"/api/auth/device/token", auth_device_token},
+                         {"/api/admin/machines/grants", auth_device_grants}};
+    size_t device_route = sizeof device_routes / sizeof device_routes[0];
+    for (size_t i = 0; i < sizeof device_routes / sizeof device_routes[0]; i++) {
+        if (str_eq(path, str_from(device_routes[i].path))) {
+            device_route = i;
+        }
+    }
     if (str_eq(path, STR("/api/auth/exchange/ssh-cert/forgejo"))) {
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
@@ -327,12 +342,10 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
             return;
         }
         get = false;
-    } else if (device_route) {
+    } else if (device_route < sizeof device_routes / sizeof device_routes[0]) {
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
-            auth_devices_answer(s->devices,
-                                str_eq(path, STR("/api/auth/device/enroll")) ? auth_device_enroll : auth_device_token,
-                                req, out);
+            auth_devices_answer(s->devices, device_routes[device_route].route, req, out);
             return;
         }
         get = false;
@@ -395,10 +408,17 @@ static void server_handle(void *ctx, struct serve_request *req) {
     server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0]);
     buf_drop(&ms);
     buf_drop(&status);
-    const struct serve_field allow = {STR("Allow"), a.allow};
+    struct serve_field headers[2];
+    size_t header_count = 0;
+    if (a.status == 405) {
+        headers[header_count++] = (struct serve_field){STR("Allow"), a.allow};
+    }
+    if (a.www_authenticate.len > 0) {
+        headers[header_count++] = (struct serve_field){STR("WWW-Authenticate"), a.www_authenticate};
+    }
     bool head = str_eq(req->method, STR("HEAD"));
-    serve_reply(req, a.status, a.content_type, head ? STR("") : buf_str(&a.body), a.status == 405 ? &allow : nullptr,
-                a.status == 405 ? 1 : 0);
+    serve_reply(req, a.status, a.content_type, head ? STR("") : buf_str(&a.body), header_count > 0 ? headers : nullptr,
+                header_count);
     buf_drop(&a.body);
 }
 
