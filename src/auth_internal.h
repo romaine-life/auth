@@ -520,6 +520,7 @@ DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
     X(string, log, "log")                                                                                              \
     X(string, tailscale_audience, "tailscale_audience")                                                                \
     X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
+    X(string, trust, "trust")                                                                                          \
     X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")                                           \
     X(list(string), trusted_origins, "trusted_origins")                                                                \
     X(string, cookie_domain, "cookie_domain")                                                                          \
@@ -531,7 +532,7 @@ DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 // page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
 // origin and the store's managed origins are trusted beside them. cookie_domain: the domain a
 // session's cookie is set on ("romaine.life", for every app under it), or "" for the issuer's host
-// alone.
+// alone. trust: the trust file (auth_peers, below), or "" for trusting no other instance.
 
 // json read into out (owning nothing yet), and checked. On failure out owns nothing.
 STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err);
@@ -545,6 +546,28 @@ struct auth_server;
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err);
 // Stops it, when it was started, and gives back what it holds.
 void auth_server_free(struct auth_server *s);
+
+// --- The other instance (access.c, ORD-1174) -----------------------------------------------------
+//
+// auth runs twice, at home and in the cloud, each a full authority with its own key and issuer. The
+// config's trust file names the other's issuer and exactly what its tokens may vouch for here: an
+// access file (auth_token.h) whose grants' targets are under "vouches", with no public targets.
+//
+//   {"issuers": [{"iss": "https://ix.romaine.life/auth", "audience": "https://auth.romaine.life",
+//                 "keys": "https://ix.romaine.life/auth/api/auth/jwks"}],
+//    "grants": [{"name": "home-pcs", "iss": "https://ix.romaine.life/auth", "claims": {"purpose": "machine"},
+//                "vouches": ["azure-federation"], "access": "read"}]}
+struct auth_peers;
+
+// The trust file at path, its issuers' keys read through fetch.
+STATUS enum status auth_peers_load(str path, auth_fetch_fn *fetch, void *fetch_ctx, struct auth_peers **out,
+                                   struct error *err);
+void auth_peers_free(struct auth_peers *p);
+void auth_peers_set_clock(struct auth_peers *p, auth_clock_fn *now, void *ctx);
+// jwt, checked as one of the other instance's tokens, into out when a grant lets it vouch for target.
+// p may be nullptr (no trust file): then no token is.
+STATUS enum status auth_peers_vouch(struct auth_peers *p, str jwt, str target, struct auth_token *out,
+                                    struct error *err);
 
 // --- The store (store.c, ORD-1174) ---------------------------------------------------------------
 //

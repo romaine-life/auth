@@ -37,6 +37,7 @@ struct auth_server {
     struct auth_signer *signer;
     struct auth_store *store;
     struct auth_trust *users;     // its own tokens: what a signed-in person presents
+    struct auth_peers *peers;     // the other instance, by the trust file (nullptr: none)
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
     struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
@@ -415,7 +416,9 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                       &s->signer, err) != status_ok ||
         server_jwks(s, err) != status_ok ||
         auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok ||
-        server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok) {
+        server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok ||
+        (s->config.trust.len > 0 &&
+         auth_peers_load(buf_str(&s->config.trust), server_fetch, s, &s->peers, err) != status_ok)) {
         auth_server_free(s);
         return status_failed;
     }
@@ -512,6 +515,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
 void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx) {
     auth_signer_set_clock(s->signer, now, ctx);
     auth_trust_set_clock(s->users, now, ctx);
+    auth_peers_set_clock(s->peers, now, ctx);
     auth_devices_set_clock(s->devices, now, ctx);
     auth_forgejo_set_clock(s->forgejo, now, ctx);
     auth_sessions_set_clock(s->sessions, now, ctx);
@@ -557,6 +561,7 @@ void auth_server_free(struct auth_server *s) {
     }
     auth_devices_free(s->devices);
     auth_trust_free(s->users);
+    auth_peers_free(s->peers);
     auth_sshca_free(s->ssh_ca);
     logline_close(&s->log);
     auth_store_close(s->store);
