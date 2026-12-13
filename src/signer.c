@@ -223,14 +223,20 @@ str auth_signer_public_der(const struct auth_signer *s) {
     return buf_str(&s->public_der);
 }
 
-void auth_signer_jwks(const struct auth_signer *s, struct buf *out) {
-    buf_put(out, STR("{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":"));
+void auth_signer_jwk(const struct auth_signer *s, struct buf *out) {
+    buf_put(out, STR("{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":"));
     auth_json_string(out, buf_str(&s->kid));
     buf_put(out, STR(",\"n\":\""));
     auth_base64_put(out, buf_str(&s->n), true);
     buf_put(out, STR("\",\"e\":\""));
     auth_base64_put(out, buf_str(&s->e), true);
-    buf_put(out, STR("\"}]}"));
+    buf_put(out, STR("\"}"));
+}
+
+void auth_signer_jwks(const struct auth_signer *s, struct buf *out) {
+    buf_put(out, STR("{\"keys\":["));
+    auth_signer_jwk(s, out);
+    buf_put(out, STR("]}"));
 }
 
 void auth_signer_discovery(const struct auth_signer *s, struct buf *out) {
