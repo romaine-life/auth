@@ -5,6 +5,7 @@
 #include <psa/crypto.h>
 #include <string.h>
 #include <yyjson.h>
+#include <ssh_world.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"
@@ -32,6 +33,7 @@ struct world {
     struct auth_signer *signer;
     struct auth_trust *users;
     struct auth_devices *devices;
+    struct auth_sshca *ca;
 };
 
 static void world_open(struct world *w, const char *name, str tailscale) {
@@ -58,13 +60,26 @@ static void world_open(struct world *w, const char *name, str tailscale) {
     w->users = auth_trust_new(nullptr, nullptr);
     auth_trust_set_clock(w->users, test_clock, nullptr);
     auth_trust_signer(w->users, w->signer, issuer);
-    w->devices = auth_devices_new(&(struct auth_devices_options){
-        .store = w->store, .signer = w->signer, .users = w->users, .tailscale_audience = tailscale, .log = quiet});
+    // RFC 8410's example key, as the CA (sshca_test.c reads it for its known answer).
+    static const char ca_pem[] = "-----BEGIN PRIVATE KEY-----\n"
+                                 "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n"
+                                 "-----END PRIVATE KEY-----\n";
+    w->ca = nullptr;
+    if (auth_sshca_read(str_from(ca_pem), &w->ca, &err) != status_ok) {
+        (void)fprintf(stderr, "no CA: %s\n", err.text);
+    }
+    w->devices = auth_devices_new(&(struct auth_devices_options){.store = w->store,
+                                                                 .signer = w->signer,
+                                                                 .users = w->users,
+                                                                 .ssh_ca = w->ca,
+                                                                 .tailscale_audience = tailscale,
+                                                                 .log = quiet});
     auth_devices_set_clock(w->devices, test_clock, nullptr);
 }
 
 static void world_close(struct world *w) {
     auth_devices_free(w->devices);
+    auth_sshca_free(w->ca);
     auth_trust_free(w->users);
     auth_signer_free(w->signer);
     auth_store_close(w->store);
@@ -149,6 +164,7 @@ struct assertion {
     const char *aud; // nullptr: the token URL
     int64_t life;
     const char *jti;
+    const char *request_hash; // nullptr: none
 };
 
 static void assertion_make(const struct machine_key *k, str device, const struct assertion *a, struct buf *out) {
@@ -163,10 +179,12 @@ static void assertion_make(const struct machine_key *k, str device, const struct
     buf_init(&sub, alloc_heap());
     buf_put(&sub, a->sub != nullptr ? str_from(a->sub) : device);
     buf_format(&payload,
-               "{\"iss\":\"%.*s\",\"sub\":\"%.*s\",\"aud\":\"%s\",\"iat\":%lld,\"exp\":%lld,\"jti\":\"%s\"}",
+               "{\"iss\":\"%.*s\",\"sub\":\"%.*s\",\"aud\":\"%s\",\"iat\":%lld,\"exp\":%lld,\"jti\":\"%s\"%s%s%s}",
                (int)device.len, device.ptr, (int)sub.len, sub.ptr,
                a->aud != nullptr ? a->aud : "https://auth.example/api/auth/device/token", (long long)test_now,
-               (long long)(test_now + a->life), a->jti != nullptr ? a->jti : "j1");
+               (long long)(test_now + a->life), a->jti != nullptr ? a->jti : "j1",
+               a->request_hash != nullptr ? ",\"request_hash\":\"" : "",
+               a->request_hash != nullptr ? a->request_hash : "", a->request_hash != nullptr ? "\"" : "");
     buf_drop(&sub);
     buf_init(out, alloc_heap());
     auth_base64_put(out, buf_str(&header), true);
@@ -407,7 +425,7 @@ TEST(the_audience_is_checked_before_the_assertion_is_spent) {
     CHECK(says(&r, "audience_not_allowed"));
     buf_drop(&r.body);
     // Not served yet: refused before the assertion is checked, so the same one still works.
-    token(&w, &k, buf_str(&id), "ssh", &fresh, &r);
+    token(&w, &k, buf_str(&id), "azure", &fresh, &r);
     CHECK_EQ(r.status, 400U);
     CHECK(says(&r, "audience_not_allowed"));
     buf_drop(&r.body);
@@ -680,4 +698,286 @@ TEST(a_json_claim_must_be_json) {
     CHECK_EQ(out.len, 0U);
     buf_drop(&out);
     auth_signer_free(s);
+}
+
+// ---- SSH certificates
+
+// The request an SSH certificate is asked with: its fields, and the request_hash a machine's
+// client signs for them, made here from the JSON as Go writes it (keys sorted) by hand.
+struct ssh_ask {
+    const char *target;
+    const char *user;
+    const char *public_key;
+};
+
+static void ssh_hash(const struct ssh_ask *q, struct buf *out) {
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    buf_put(&json, STR("{\"audience\":\"ssh\",\"public_key\":"));
+    auth_json_string(&json, str_from(q->public_key));
+    buf_put(&json, STR(",\"target\":"));
+    auth_json_string(&json, str_from(q->target));
+    buf_put(&json, STR(",\"user\":"));
+    auth_json_string(&json, str_from(q->user));
+    buf_put_byte(&json, '}');
+    uint8_t digest[32];
+    size_t len = 0;
+    (void)psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len);
+    buf_init(out, alloc_heap());
+    for (size_t i = 0; i < len; i++) {
+        buf_format(out, "%02x", digest[i]);
+    }
+    buf_drop(&json);
+}
+
+// Asks for a certificate for q, with an assertion bound to signed_for (q itself when nullptr).
+static void ssh_token(struct world *w, const struct machine_key *k, str device, const char *jti,
+                      const struct ssh_ask *q, const struct ssh_ask *signed_for, struct reply *r) {
+    struct buf hash;
+    ssh_hash(signed_for != nullptr ? signed_for : q, &hash);
+    struct buf assertion;
+    assertion_make(k, device, &(struct assertion){.life = 60, .jti = jti, .request_hash = hash.ptr}, &assertion);
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    buf_format(&body, "{\"assertion\":\"%.*s\",\"audience\":\"ssh\",\"public_key\":", (int)assertion.len,
+               assertion.ptr);
+    auth_json_string(&body, str_from(q->public_key));
+    buf_put(&body, STR(",\"target\":"));
+    auth_json_string(&body, str_from(q->target));
+    buf_put(&body, STR(",\"user\":"));
+    auth_json_string(&body, str_from(q->user));
+    buf_put_byte(&body, '}');
+    call(w, auth_device_token, STR(""), buf_str(&body), r);
+    buf_drop(&body);
+    buf_drop(&assertion);
+    buf_drop(&hash);
+}
+
+// The device's ed25519 SSH key, and its public line without the newline.
+static void ssh_user_key(struct ssh_world_key *k, struct buf *line) {
+    struct error err;
+    (void)ssh_world_key_generate(k, &err);
+    buf_init(line, alloc_heap());
+    ssh_world_key_public_line(k, STR("nelsonpc"), line);
+    while (line->len > 0 && (line->ptr[line->len - 1] == '\n' || line->ptr[line->len - 1] == ' ')) {
+        line->len--;
+    }
+    buf_put_byte(line, '\0');
+    line->len--;
+}
+
+static const char nas_grant[] = "{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"}]}";
+
+TEST(a_granted_machine_gets_a_certificate_for_its_login) {
+    struct world w;
+    world_open(&w, "ssh", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id;
+    CHECK_EQ(enroll(&w, &k, "nelsonpc", &id), 200U);
+    put_user(&w, "device:u1/nelsonpc", "service", nas_grant);
+    struct ssh_world_key user;
+    struct buf pub;
+    ssh_user_key(&user, &pub);
+
+    struct reply r;
+    const struct ssh_ask q = {.target = "nas", .user = "nelson", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "s1", &q, nullptr, &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf v;
+    buf_init(&v, alloc_heap());
+    member(&r, "principal", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("device:u1/nelsonpc@nas/nelson"));
+    member(&r, "subject", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("device:u1/nelsonpc"));
+    member(&r, "expires_at", &v);
+    struct buf want;
+    buf_init(&want, alloc_heap());
+    buf_format(&want, "%lld", (long long)(test_now + 600));
+    CHECK_STR_EQ(buf_str(&v), buf_str(&want));
+    struct buf cert;
+    buf_init(&cert, alloc_heap());
+    member(&r, "certificate", &cert);
+    buf_drop(&r.body);
+    // A certificate for the device's SSH key, that ssh-world signs in with.
+    struct buf wire;
+    buf_init(&wire, alloc_heap());
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK_EQ(ssh_world_cert_read(buf_str(&cert), &user, &wire, &why), status_ok);
+    struct buf der;
+    buf_init(&der, alloc_heap());
+    CHECK(auth_base64_decode(str_slice(buf_str(&cert), str_find(buf_str(&cert), STR(" ")) + 1, SIZE_MAX), false, &der));
+    struct buf key_id;
+    buf_init(&key_id, alloc_heap());
+    buf_format(&key_id, "device:u1/nelsonpc/%.*s", (int)id.len, id.ptr);
+    CHECK(str_find(buf_str(&der), buf_str(&key_id)) < der.len);
+
+    // The same assertion's jti again is a replay, as any token's.
+    ssh_token(&w, &k, buf_str(&id), "s1", &q, nullptr, &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "assertion_replayed"));
+    buf_drop(&r.body);
+
+    buf_drop(&key_id);
+    buf_drop(&der);
+    buf_drop(&why);
+    buf_drop(&wire);
+    buf_drop(&cert);
+    buf_drop(&want);
+    buf_drop(&v);
+    buf_drop(&pub);
+    ssh_world_key_wipe(&user);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    world_close(&w);
+}
+
+TEST(a_certificate_is_only_for_the_request_signed_and_a_login_granted) {
+    struct world w;
+    world_open(&w, "sshrefused", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id;
+    CHECK_EQ(enroll(&w, &k, "nelsonpc", &id), 200U);
+    put_user(&w, "device:u1/nelsonpc", "service",
+             "{\"ssh\":[{\"target\":\"nas\",\"user\":\"nelson\"},{\"target\":\"nas\",\"user\":\"root\"}]}");
+    struct ssh_world_key user;
+    struct buf pub;
+    ssh_user_key(&user, &pub);
+    struct reply r;
+
+    // Signed for nelson, asked for root: both granted, but the assertion isn't for this request.
+    const struct ssh_ask nelson = {.target = "nas", .user = "nelson", .public_key = pub.ptr};
+    const struct ssh_ask root = {.target = "nas", .user = "root", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "r1", &root, &nelson, &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_assertion"));
+    buf_drop(&r.body);
+    // No request_hash at all.
+    struct buf assertion;
+    assertion_make(&k, buf_str(&id), &(struct assertion){.life = 60, .jti = "r2"}, &assertion);
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    buf_format(&body, "{\"assertion\":\"%.*s\",\"audience\":\"ssh\",\"target\":\"nas\",\"user\":\"nelson\"}",
+               (int)assertion.len, assertion.ptr);
+    call(&w, auth_device_token, STR(""), buf_str(&body), &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_assertion"));
+    buf_drop(&r.body);
+    // A field that isn't a string.
+    call(&w, auth_device_token, STR(""), STR("{\"assertion\":\"a.b.c\",\"audience\":\"ssh\",\"target\":7}"), &r);
+    CHECK_EQ(r.status, 400U);
+    CHECK(says(&r, "invalid_request"));
+    buf_drop(&r.body);
+
+    // A login with no grant, a host that isn't a host's name, and a key that isn't ed25519.
+    const struct ssh_ask ungranted = {.target = "treadmill", .user = "nelson", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "r3", &ungranted, nullptr, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "access_denied"));
+    buf_drop(&r.body);
+    const struct ssh_ask odd = {.target = "Nas!", .user = "nelson", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "r4", &odd, nullptr, &r);
+    CHECK_EQ(r.status, 400U);
+    CHECK(says(&r, "invalid_request"));
+    buf_drop(&r.body);
+    const struct ssh_ask rsa = {.target = "nas", .user = "nelson", .public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB"};
+    ssh_token(&w, &k, buf_str(&id), "r5", &rsa, nullptr, &r);
+    CHECK_EQ(r.status, 400U);
+    CHECK(says(&r, "invalid_request"));
+    buf_drop(&r.body);
+    // Only an agent's device logs in as the agents' account, granted or not.
+    put_user(&w, "device:u1/nelsonpc", "service", "{\"ssh\":[{\"target\":\"nas\",\"user\":\"romaine\\\\claude\"}]}");
+    const struct ssh_ask agents = {.target = "nas", .user = "romaine\\claude", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "r6", &agents, nullptr, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "access_denied"));
+    buf_drop(&r.body);
+
+    buf_drop(&body);
+    buf_drop(&assertion);
+    buf_drop(&pub);
+    ssh_world_key_wipe(&user);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    world_close(&w);
+}
+
+TEST(an_agents_device_logs_in_as_the_agents_account_alone) {
+    struct world w;
+    world_open(&w, "sshagent", STR(""));
+    put_user(&w, "u1", "admin", "{}");
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwk;
+    buf_init(&jwk, alloc_heap());
+    buf_format(&jwk, "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"%.*s\",\"y\":\"%.*s\"}", (int)k.x.len, k.x.ptr,
+               (int)k.y.len, k.y.ptr);
+    struct auth_rec_device agent = {.user = STR("u1"), .name = STR("agent-nelsonpc"), .public_key_jwk = buf_str(&jwk)};
+    struct auth_store_put put = {.record = auth_record_device, .key = STR("dev_agent"), .msg = &agent};
+    enum house_result result;
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    struct error err;
+    CHECK_EQ(auth_store_change(w.store, &put, 1, &result, &why, &err), status_ok);
+    put_user(&w, "device:u1/agent-nelsonpc", "service",
+             "{\"ssh\":[{\"target\":\"nas\",\"user\":\"romaine\\\\claude\"},{\"target\":\"nas\",\"user\":\"nelson\"}]}");
+    struct ssh_world_key user;
+    struct buf pub;
+    ssh_user_key(&user, &pub);
+    struct reply r;
+
+    const struct ssh_ask nelson = {.target = "nas", .user = "nelson", .public_key = pub.ptr};
+    ssh_token(&w, &k, STR("dev_agent"), "g1", &nelson, nullptr, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "access_denied"));
+    buf_drop(&r.body);
+    const struct ssh_ask agents = {.target = "nas", .user = "romaine\\claude", .public_key = pub.ptr};
+    ssh_token(&w, &k, STR("dev_agent"), "g2", &agents, nullptr, &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf v;
+    buf_init(&v, alloc_heap());
+    member(&r, "principal", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("device:u1/agent-nelsonpc@nas/romaine\\claude"));
+    buf_drop(&r.body);
+
+    buf_drop(&v);
+    buf_drop(&pub);
+    ssh_world_key_wipe(&user);
+    buf_drop(&why);
+    buf_drop(&jwk);
+    machine_key_drop(&k);
+    world_close(&w);
+}
+
+TEST(without_a_ca_a_certificate_is_the_servers_failure) {
+    struct world w;
+    world_open(&w, "sshnoca", STR(""));
+    auth_devices_free(w.devices);
+    w.devices = auth_devices_new(
+        &(struct auth_devices_options){.store = w.store, .signer = w.signer, .users = w.users, .log = quiet});
+    auth_devices_set_clock(w.devices, test_clock, nullptr);
+    put_user(&w, "u1", "admin", "{}");
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id;
+    CHECK_EQ(enroll(&w, &k, "nelsonpc", &id), 200U);
+    put_user(&w, "device:u1/nelsonpc", "service", nas_grant);
+    struct ssh_world_key user;
+    struct buf pub;
+    ssh_user_key(&user, &pub);
+    struct reply r;
+    const struct ssh_ask q = {.target = "nas", .user = "nelson", .public_key = pub.ptr};
+    ssh_token(&w, &k, buf_str(&id), "n1", &q, nullptr, &r);
+    CHECK_EQ(r.status, 500U);
+    CHECK(says(&r, "internal"));
+    buf_drop(&r.body);
+    buf_drop(&pub);
+    ssh_world_key_wipe(&user);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    world_close(&w);
 }

@@ -29,3 +29,5 @@ mbedtls
 ix/ssh-world
 # A raw JSON value written back as Go writes it, and tokens and key sets read.
 yyjson
+# The SSH CA's ed25519 signature over the certificates it issues (sshca.c), as ix/ssh-world signs.
+monocypher

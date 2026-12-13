@@ -380,3 +380,58 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     buf_drop(&log);
     buf_drop(&key);
 }
+
+TEST(the_ssh_ca_is_published_when_configured_and_a_missing_key_stops_the_server) {
+    struct buf key;
+    test_file("auth-server-sshca.pem", &key);
+    struct buf ca;
+    test_file("auth-server-sshca-ca.pem", &ca);
+    struct error err;
+    (void)platform_file_remove(buf_str(&ca), &err);
+    remove_store(buf_str(&key));
+
+    // Without the setting, there's no CA: 404, so a deploy missing it is loud.
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    answer(s, "GET", "/api/ssh/ca", &a);
+    CHECK_EQ(a.status, 404U);
+    answer(s, "POST", "/api/ssh/ca", &a);
+    CHECK_EQ(a.status, 405U);
+    auth_server_free(s);
+
+    // Named and missing: the server stops, and makes no CA.
+    struct buf extra;
+    buf_init(&extra, alloc_heap());
+    buf_put(&extra, STR(",\"ssh_ca_key\":"));
+    auth_json_string(&extra, buf_str(&ca));
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s == nullptr);
+    CHECK(str_find(str_from(err.text), STR("the SSH CA's key")) < strlen(err.text));
+    CHECK(!platform_file_exists(buf_str(&ca)));
+
+    // There: its public line, for a host's TrustedUserCAKeys (RFC 8410's example key's).
+    CHECK_EQ(platform_file_write(buf_str(&ca),
+                                 STR("-----BEGIN PRIVATE KEY-----\n"
+                                     "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n"
+                                     "-----END PRIVATE KEY-----\n"),
+                                 &err),
+             status_ok);
+    s = server_with(buf_str(&key), buf_str(&extra), &err);
+    CHECK(s != nullptr);
+    answer(s, "GET", "/api/ssh/ca", &a);
+    CHECK_EQ(a.status, 200U);
+    CHECK_STR_EQ(buf_str(&a.body),
+                 STR("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBm/RAlphM3+hUG6wWfcO5bIUIaqMLa2ywxcOK1wMWbh "
+                     "auth.romaine.life-ssh-ca\n"));
+    auth_server_free(s);
+
+    buf_drop(&a.body);
+    buf_drop(&extra);
+    (void)platform_file_remove(buf_str(&ca), &err);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&ca);
+    buf_drop(&key);
+}

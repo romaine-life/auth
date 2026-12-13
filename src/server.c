@@ -28,6 +28,7 @@ struct auth_server {
     struct auth_store *store;
     struct auth_trust *users;     // its own tokens: what a signed-in person presents
     struct auth_devices *devices; // the device routes (device.c)
+    struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
@@ -147,6 +148,35 @@ STATUS static enum status server_jwks(struct auth_server *s, struct error *err) 
 static void server_log_for(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                            size_t count);
 
+// The SSH CA from the file path names; none when path is empty. A named file that isn't there, or
+// isn't an ed25519 key, stops the server: the CA is never made here (a new one is a new trust
+// anchor on every host).
+STATUS static enum status server_ssh_ca(str path, struct auth_sshca **out, struct error *err) {
+    *out = nullptr;
+    if (path.len == 0) {
+        return status_ok;
+    }
+    struct buf pem;
+    buf_init(&pem, alloc_heap());
+    enum status st = platform_file_read(path, &pem, err);
+    if (st == status_ok) {
+        st = auth_sshca_read(buf_str(&pem), out, err);
+    }
+    if (st != status_ok) {
+        struct buf why;
+        buf_init(&why, alloc_heap());
+        buf_put(&why, str_from(err->text));
+        error_set(err, "the SSH CA's key %.*s: %.*s", (int)path.len, path.ptr, (int)why.len, why.ptr);
+        buf_drop(&why);
+    }
+    // The key's text doesn't outlive its use here.
+    if (pem.cap > 0) {
+        memset(pem.ptr, 0, pem.cap);
+    }
+    buf_drop(&pem);
+    return st;
+}
+
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
     *out = nullptr;
     struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
@@ -157,7 +187,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), s->config.signer_key_generate,
                       &s->signer, err) != status_ok ||
         server_jwks(s, err) != status_ok ||
-        auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok) {
+        auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok ||
+        server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
     }
@@ -168,6 +199,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     s->devices = auth_devices_new(&(struct auth_devices_options){.store = s->store,
                                                                  .signer = s->signer,
                                                                  .users = s->users,
+                                                                 .ssh_ca = s->ssh_ca,
                                                                  .tailscale_audience =
                                                                      buf_str(&s->config.tailscale_audience),
                                                                  .log = server_log_for,
@@ -191,6 +223,7 @@ void auth_server_free(struct auth_server *s) {
     }
     auth_devices_free(s->devices);
     auth_trust_free(s->users);
+    auth_sshca_free(s->ssh_ca);
     logline_close(&s->log);
     auth_store_close(s->store);
     auth_signer_free(s->signer);
@@ -257,6 +290,17 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
         auth_signer_discovery(s->signer, &out->body);
     } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
         buf_put(&out->body, buf_str(&s->jwks));
+    } else if (str_eq(path, STR("/api/ssh/ca"))) {
+        // What a host's TrustedUserCAKeys holds, for `curl …/api/ssh/ca >> trusted-ca.pub`; 404
+        // with no CA, so a deploy missing its key is loud rather than an empty trust anchor.
+        out->content_type = text;
+        if (s->ssh_ca == nullptr) {
+            out->status = 404;
+            buf_put(&out->body, STR("SSH CA not configured"));
+        } else {
+            auth_sshca_public_line(s->ssh_ca, &out->body);
+            buf_put_byte(&out->body, '\n');
+        }
     } else {
         known = false;
     }
