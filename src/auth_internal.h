@@ -727,9 +727,13 @@ void auth_forgejo_answer(struct auth_forgejo *f, const struct auth_server_reques
 struct auth_devices_options {
     struct auth_store *store;
     const struct auth_signer *signer; // its issuer is the token URL's origin, and the machine token's aud
-    struct auth_trust *users;         // the server's own tokens, for enroll's bearer
+    struct auth_trust *users;         // the server's own tokens, for enroll's bearer and a machine's
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
+    // The devices whose assertion may decide an approval request or give break-glass, each by id
+    // under its own name (auth_approver_devices for the live service); none when count is 0.
+    const struct auth_approver *approvers;
+    size_t approver_count;
     auth_devices_log_fn *log;
     void *log_ctx;
 };
@@ -738,7 +742,27 @@ enum auth_device_route : uint8_t {
     auth_device_enroll, // POST /api/auth/device/enroll
     auth_device_token,  // POST /api/auth/device/token
     auth_device_grants, // POST /api/admin/machines/grants
+    // The approvals (approvals.c, piece 7): a machine's requests and their status, held open with
+    // ?wait=N, the id after the path's last slash; its active grants; an approver device's decision
+    // and Nelson's give.
+    auth_device_azure_request,       // POST /api/azure-access/requests
+    auth_device_azure_status,        // GET /api/azure-access/requests/<id>
+    auth_device_break_glass_request, // POST /api/break-glass/requests
+    auth_device_break_glass_status,  // GET /api/break-glass/requests/<id>
+    auth_device_break_glass_active,  // GET /api/break-glass/active
+    auth_device_agent_request,       // POST /api/agent-devices/requests
+    auth_device_agent_status,        // GET /api/agent-devices/requests/<id>
+    auth_device_decide,              // POST /api/approvals/decide
+    auth_device_give,                // POST /api/approvals/give
 };
+
+struct auth_approver {
+    const char *id;
+    const char *name;
+};
+// The live service's approver devices (auth-service src/device-helpers.ts, APPROVER_DEVICES).
+extern const struct auth_approver auth_approver_devices[];
+extern const size_t auth_approver_device_count;
 
 struct auth_devices;
 // The devices' routes over o's store and signer, which outlive it; o's strings are copied.

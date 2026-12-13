@@ -29,6 +29,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "device_internal.h"
 
 enum : int64_t {
     DEVICE_ASSERTION_MAX_S = 5 * 60,   // exp - iat, at most
@@ -36,7 +37,7 @@ enum : int64_t {
     DEVICE_ENROLL_SIGN_IN_S = 10 * 60, // enroll needs a sign-in this recent
     DEVICE_JSON_DEPTH = 32,            // a grants body nests no deeper
 };
-enum : size_t { DEVICE_ID_BYTES = 16, DEVICE_TRIES = 3 };
+enum : size_t { DEVICE_ID_BYTES = 16 };
 
 // The audiences a device may ask for, and each token's life; served false is one refused until
 // its piece comes.
@@ -58,27 +59,6 @@ static const struct device_audience device_audiences[] = {
 // The audiences an agent's device (agent-*) may ask for.
 static const char *const device_agent_audiences[] = {"machine", "ssh", "source"};
 
-struct device_jti {
-    struct buf jti;
-    int64_t exp;
-};
-
-struct auth_devices {
-    struct auth_store *store;
-    const struct auth_signer *signer;
-    const struct auth_sshca *ssh_ca;
-    struct auth_trust *users; // the server's own tokens: enroll's bearer
-    struct buf token_url;
-    struct buf tailscale_audience;
-    auth_clock_fn *now;
-    void *now_ctx;
-    auth_devices_log_fn *log;
-    void *log_ctx;
-    struct platform_mutex lock; // over jtis
-    struct device_jti *jtis;
-    size_t len;
-    size_t cap;
-};
 
 static int64_t device_system_now(void *ctx) {
     (void)ctx;
@@ -99,7 +79,22 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
     buf_put(&d->token_url, STR("/api/auth/device/token"));
     buf_init(&d->tailscale_audience, alloc_heap());
     buf_put(&d->tailscale_audience, o->tailscale_audience);
+    buf_init(&d->decide_url, alloc_heap());
+    buf_put(&d->decide_url, auth_signer_issuer(o->signer));
+    buf_put(&d->decide_url, STR("/api/approvals/decide"));
+    buf_init(&d->give_url, alloc_heap());
+    buf_put(&d->give_url, auth_signer_issuer(o->signer));
+    buf_put(&d->give_url, STR("/api/approvals/give"));
+    buf_init(&d->approvers, alloc_heap());
+    for (size_t i = 0; i < o->approver_count; i++) {
+        buf_put(&d->approvers, str_from(o->approvers[i].id));
+        buf_put_byte(&d->approvers, '\0');
+        buf_put(&d->approvers, str_from(o->approvers[i].name));
+        buf_put_byte(&d->approvers, '\0');
+    }
     platform_mutex_init(&d->lock);
+    platform_mutex_init(&d->decided_lock);
+    platform_cond_init(&d->decided);
     return d;
 }
 
@@ -113,7 +108,12 @@ void auth_devices_free(struct auth_devices *d) {
     if (d->cap > 0) {
         ALLOC_DROP(alloc_heap(), d->jtis, d->cap);
     }
+    platform_cond_finish(&d->decided);
+    platform_mutex_finish(&d->decided_lock);
     platform_mutex_finish(&d->lock);
+    buf_drop(&d->approvers);
+    buf_drop(&d->give_url);
+    buf_drop(&d->decide_url);
     buf_drop(&d->tailscale_audience);
     buf_drop(&d->token_url);
     ALLOC_DROP(alloc_heap(), d, 1);
@@ -129,10 +129,10 @@ void auth_devices_set_clock(struct auth_devices *d, auth_clock_fn *now, void *ct
 // The record is this process's memory alone, so auth runs as exactly one replica: a second would
 // take an assertion the first has already spent. A restart forgets what was spent, so an assertion
 // could be used again after one, until it expires; what bounds that is the lifetime
-// device_check_assertion refuses past (exp - iat at most DEVICE_ASSERTION_MAX_S, iat no later than
+// auth_device_check_assertion refuses past (exp - iat at most DEVICE_ASSERTION_MAX_S, iat no later than
 // now + DEVICE_SKEW_S, exp no earlier than now - DEVICE_SKEW_S), so nothing it takes is good for
 // more than five and a half minutes after it's checked.
-static bool device_claim_jti(struct auth_devices *d, str jti, int64_t exp, int64_t now) {
+bool auth_device_claim_jti(struct auth_devices *d, str jti, int64_t exp, int64_t now) {
     platform_mutex_lock(&d->lock);
     size_t kept = 0;
     bool seen = false;
@@ -148,11 +148,11 @@ static bool device_claim_jti(struct auth_devices *d, str jti, int64_t exp, int64
     if (!seen) {
         if (d->len == d->cap) {
             size_t cap = d->cap == 0 ? 16 : d->cap * 2;
-            d->jtis = d->cap == 0 ? ALLOC(alloc_heap(), struct device_jti, cap)
+            d->jtis = d->cap == 0 ? ALLOC(alloc_heap(), struct auth_device_jti, cap)
                                   : ALLOC_RESIZE(alloc_heap(), d->jtis, d->cap, cap);
             d->cap = cap;
         }
-        struct device_jti *j = &d->jtis[d->len++];
+        struct auth_device_jti *j = &d->jtis[d->len++];
         buf_init(&j->jti, alloc_heap());
         buf_put(&j->jti, jti);
         j->exp = exp;
@@ -163,38 +163,20 @@ static bool device_claim_jti(struct auth_devices *d, str jti, int64_t exp, int64
 
 // ---- one call
 
-struct device_call {
-    struct auth_devices *d;
-    const struct auth_server_request *req;
-    struct auth_server_answer *out;
-    int64_t now;
-    // A refusal: its status and reason, the words in err; 500 is a failure of the server's own. A
-    // refusal without a reason is the grants route's own, answered { error } alone, with what lay
-    // behind it in detail, for the log.
-    uint16_t status;
-    const char *reason;
-    struct error err;
-    struct error detail;
-    // What the log says of the attempt.
-    const char *action;
-    struct buf audience;
-    struct buf device;
-    struct buf subject;
-};
 
-STATUS static enum status device_refuse(struct device_call *c, uint16_t status, const char *reason) {
+STATUS enum status auth_device_refuse(struct auth_device_call *c, uint16_t status, const char *reason) {
     c->status = status;
     c->reason = reason;
     return status_failed;
 }
 
 // A failure of the server's own (the store, the signer): its words go to the log, not the caller.
-STATUS static enum status device_internal(struct device_call *c) {
-    return device_refuse(c, 500, "internal");
+STATUS enum status auth_device_internal(struct auth_device_call *c) {
+    return auth_device_refuse(c, 500, "internal");
 }
 
-static void device_log(struct device_call *c, enum logline_level level, const char *msg, const char *extra_name,
-                       str extra) {
+void auth_device_log(struct auth_device_call *c, enum logline_level level, const char *msg, const char *extra_name,
+                str extra) {
     struct logline_field fields[6];
     size_t n = 0;
     fields[n++] = (struct logline_field){STR("action"), str_from(c->action)};
@@ -213,41 +195,43 @@ static void device_log(struct device_call *c, enum logline_level level, const ch
     c->d->log(c->d->log_ctx, level, str_from(msg), fields, n);
 }
 
-static void device_answer_refusal(struct device_call *c) {
+void auth_device_answer_refusal(struct auth_device_call *c) {
     c->out->status = c->status;
     c->out->content_type = STR("application/json");
     buf_clear(&c->out->body);
     struct auth_json j;
     auth_json_begin(&j, &c->out->body);
     if (c->status == 500) {
-        device_log(c, logline_level_error, "device request failed", "error", str_from(c->err.text));
+        auth_device_log(c, logline_level_error, c->failed != nullptr ? c->failed : "device request failed", "error",
+                   str_from(c->err.text));
         auth_json_str(&j, "error", STR("internal error"));
     } else if (c->reason == nullptr) {
-        device_log(c, logline_level_warn, "machine grants refused", "error",
+        auth_device_log(c, logline_level_warn, "machine grants refused", "error",
                    str_from(c->detail.text[0] != '\0' ? c->detail.text : c->err.text));
         auth_json_str(&j, "error", str_from(c->err.text));
         auth_json_end(&j);
         return;
     } else {
-        device_log(c, logline_level_warn, "device request refused", "reason", str_from(c->reason));
+        auth_device_log(c, logline_level_warn, c->refused != nullptr ? c->refused : "device request refused", "reason",
+                   str_from(c->reason));
         auth_json_str(&j, "error", str_from(c->err.text));
     }
     auth_json_str(&j, "reason", str_from(c->reason));
     auth_json_end(&j);
 }
 
-static str device_json_str(yyjson_val *v) {
+str auth_device_json_str(yyjson_val *v) {
     return yyjson_is_str(v) ? (str){yyjson_get_str(v), yyjson_get_len(v)} : (str){};
 }
 
 // The request's body as a JSON object, in *doc (freed by the caller).
-STATUS static enum status device_body(struct device_call *c, yyjson_doc **doc) {
+STATUS enum status auth_device_body(struct auth_device_call *c, yyjson_doc **doc) {
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
     *doc = yyjson_read_opts((char *)c->req->body.ptr, c->req->body.len, YYJSON_READ_NOFLAG, &alc, nullptr);
     if (!yyjson_is_obj(*doc != nullptr ? yyjson_doc_get_root(*doc) : nullptr)) {
         error_set(&c->err, "the body must be a JSON object");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     return status_ok;
 }
@@ -273,27 +257,23 @@ static bool device_claim_i64(const struct auth_token *t, const char *name, int64
 // ---- the records
 
 // A person's account that may have machines: there, and approved (admin or user).
-STATUS static enum status device_approved_user(struct device_call *c, str id, struct auth_rec_user *u) {
+STATUS enum status auth_device_approved_user(struct auth_device_call *c, str id, struct auth_rec_user *u) {
     uint64_t version = 0;
     bool found = false;
     if (auth_store_get(c->d->store, auth_record_user, id, u, &version, &found, &c->err) != status_ok) {
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     if (!found || (!str_eq(u->role, STR("admin")) && !str_eq(u->role, STR("user")))) {
         error_set(&c->err, "the account this device belongs to isn't approved");
-        return device_refuse(c, 403, "account_not_approved");
+        return auth_device_refuse(c, 403, "account_not_approved");
     }
     return status_ok;
 }
 
 // A machine's account: its subject, the one key across re-keying, and the email made of it.
-struct device_identity {
-    struct buf id;
-    struct buf email;
-    struct buf name;
-};
 
-STATUS static enum status device_identity_of(struct device_call *c, str owner, str name, struct device_identity *m) {
+STATUS enum status auth_device_identity_of(struct auth_device_call *c, str owner, str name,
+                                         struct auth_device_identity *m) {
     buf_init(&m->id, alloc_heap());
     buf_init(&m->email, alloc_heap());
     buf_init(&m->name, alloc_heap());
@@ -305,7 +285,7 @@ STATUS static enum status device_identity_of(struct device_call *c, str owner, s
         psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)m->id.ptr, m->id.len, digest, sizeof digest, &digest_len) !=
             PSA_SUCCESS) {
         error_set(&c->err, "the machine's email couldn't be hashed");
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     for (size_t i = 0; i < digest_len; i++) {
         buf_format(&m->email, "%02x", digest[i]);
@@ -314,15 +294,15 @@ STATUS static enum status device_identity_of(struct device_call *c, str owner, s
     return status_ok;
 }
 
-static void device_identity_drop(struct device_identity *m) {
+void auth_device_identity_drop(struct auth_device_identity *m) {
     buf_drop(&m->name);
     buf_drop(&m->email);
     buf_drop(&m->id);
 }
 
 // The machine account a new one is: role service, owned by owner, with no SSH grants.
-static void device_machine_record(const struct device_identity *m, str owner, int64_t now, struct buf *apps,
-                                  struct auth_rec_user *u) {
+void auth_device_machine_record(const struct auth_device_identity *m, str owner, int64_t now, struct buf *apps,
+                           struct auth_rec_user *u) {
     buf_put(apps, STR("{\"fzt\":{\"owner_sub\":"));
     auth_json_string(apps, owner);
     buf_put(apps, STR("},\"ssh\":[]}"));
@@ -336,8 +316,8 @@ static void device_machine_record(const struct device_identity *m, str owner, in
 }
 
 // A change, with *stale when a record changed since it was read (the caller reads again).
-STATUS static enum status device_change(struct device_call *c, const struct auth_store_put *puts, uint32_t count,
-                                        bool *stale) {
+STATUS enum status auth_device_change(struct auth_device_call *c, const struct auth_store_put *puts, uint32_t count,
+                                 bool *stale) {
     enum house_result result = HOUSE_DONE;
     struct buf why;
     buf_init(&why, alloc_heap());
@@ -348,7 +328,7 @@ STATUS static enum status device_change(struct device_call *c, const struct auth
         st = status_failed;
     }
     buf_drop(&why);
-    return st == status_ok ? status_ok : device_internal(c);
+    return st == status_ok ? status_ok : auth_device_internal(c);
 }
 
 // ---- enroll
@@ -408,14 +388,14 @@ static yyjson_doc *device_signed_claims(str jwt) {
 
 // The enroll token's refusal, as checkEnrollToken words it, or nullptr; claims as signed.
 static const char *device_enroll_token_refusal(yyjson_val *claims, int64_t now) {
-    str role = device_json_str(yyjson_obj_get(claims, "role"));
+    str role = auth_device_json_str(yyjson_obj_get(claims, "role"));
     if (!str_eq(role, STR("admin")) && !str_eq(role, STR("user"))) {
         return "a signed-in user's token is required";
     }
     if (yyjson_is_str(yyjson_obj_get(claims, "device"))) {
         return "a device's token can't register a device";
     }
-    if (str_eq(device_json_str(yyjson_obj_get(claims, "purpose")), STR("bot"))) {
+    if (str_eq(auth_device_json_str(yyjson_obj_get(claims, "purpose")), STR("bot"))) {
         return "a bot token can't register a device";
     }
     // typeof iat === "number" ? iat : 0, compared as JavaScript's numbers.
@@ -427,50 +407,53 @@ static const char *device_enroll_token_refusal(yyjson_val *claims, int64_t now) 
 }
 
 // The enroll body's key: an EC P-256 public key, written as the device record keeps it.
-STATUS static enum status device_enroll_key(struct device_call *c, yyjson_val *jwk, struct buf *out) {
+STATUS enum status auth_device_enroll_key(struct auth_device_call *c, yyjson_val *jwk, struct buf *out) {
     if (!yyjson_is_obj(jwk)) {
         error_set(&c->err, "public_key_jwk is required");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (yyjson_obj_get(jwk, "d") != nullptr) {
         error_set(&c->err, "public_key_jwk must not contain a private key");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     yyjson_val *x = yyjson_obj_get(jwk, "x");
     yyjson_val *y = yyjson_obj_get(jwk, "y");
-    if (!str_eq(device_json_str(yyjson_obj_get(jwk, "kty")), STR("EC")) ||
-        !str_eq(device_json_str(yyjson_obj_get(jwk, "crv")), STR("P-256")) || !yyjson_is_str(x) || !yyjson_is_str(y)) {
+    if (!str_eq(auth_device_json_str(yyjson_obj_get(jwk, "kty")), STR("EC")) ||
+        !str_eq(auth_device_json_str(yyjson_obj_get(jwk, "crv")), STR("P-256")) || !yyjson_is_str(x) ||
+        !yyjson_is_str(y)) {
         error_set(&c->err, "public_key_jwk must be an EC P-256 public key");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     struct auth_json j;
     auth_json_begin(&j, out);
     auth_json_str(&j, "kty", STR("EC"));
     auth_json_str(&j, "crv", STR("P-256"));
-    auth_json_str(&j, "x", device_json_str(x));
-    auth_json_str(&j, "y", device_json_str(y));
+    auth_json_str(&j, "x", auth_device_json_str(x));
+    auth_json_str(&j, "y", auth_device_json_str(y));
     auth_json_end(&j);
     return status_ok;
 }
 
-// The enroll's records, in one change: each live device of the person's with this name revoked,
-// the new one, and the machine's account when it has none yet.
-STATUS static enum status device_enroll_write(struct device_call *c, str owner, str name, str id, str jwk,
-                                              const struct device_identity *m) {
-    for (size_t attempt = 0; attempt < DEVICE_TRIES; attempt++) {
+// The enroll's records, in one change: each live device of the owner's with this name revoked,
+// the new one, the machine's account when it has none yet, and extra (when not nullptr).
+STATUS enum status auth_device_enroll_try(struct auth_device_call *c, str owner, str name, str id, str jwk,
+                                     const struct auth_device_identity *m, const struct auth_store_put *extra,
+                                     bool *stale) {
+    *stale = false;
+    {
         struct device_same_name same = {.user = owner, .name = name};
         buf_init(&same.keys, alloc_heap());
         if (auth_store_each(c->d->store, auth_record_device, STR(""), device_find_same_name, &same, &c->err) !=
             status_ok) {
             buf_drop(&same.keys);
-            return device_internal(c);
+            return auth_device_internal(c);
         }
         size_t live = 0;
         for (size_t i = 0; i < same.keys.len; i++) {
             live += same.keys.ptr[i] == '\0';
         }
         struct auth_rec_device *old = live > 0 ? ALLOC(alloc_heap(), struct auth_rec_device, live) : nullptr;
-        struct auth_store_put *puts = ALLOC(alloc_heap(), struct auth_store_put, live + 2);
+        struct auth_store_put *puts = ALLOC(alloc_heap(), struct auth_store_put, live + 3);
         uint32_t n = 0;
         enum status st = status_ok;
         str keys = buf_str(&same.keys);
@@ -488,7 +471,8 @@ STATUS static enum status device_enroll_write(struct device_call *c, str owner, 
                     .record = auth_record_device, .key = key, .version = version, .msg = &old[i]};
             }
         }
-        struct auth_rec_device fresh = {.user = owner, .name = name, .public_key_jwk = jwk, .created_ms = c->now * 1000};
+        struct auth_rec_device fresh = {
+            .user = owner, .name = name, .public_key_jwk = jwk, .created_ms = c->now * 1000};
         puts[n++] = (struct auth_store_put){.record = auth_record_device, .key = id, .msg = &fresh};
         struct auth_rec_user existing = {};
         uint64_t machine_version = 0;
@@ -500,15 +484,17 @@ STATUS static enum status device_enroll_write(struct device_call *c, str owner, 
         struct buf apps;
         buf_init(&apps, alloc_heap());
         struct auth_rec_user machine;
-        device_machine_record(m, owner, c->now, &apps, &machine);
+        auth_device_machine_record(m, owner, c->now, &apps, &machine);
         if (!machine_found) {
             puts[n++] = (struct auth_store_put){.record = auth_record_user, .key = buf_str(&m->id), .msg = &machine};
         }
-        bool stale = false;
+        if (extra != nullptr) {
+            puts[n++] = *extra;
+        }
         if (st != status_ok) {
-            st = device_internal(c);
+            st = auth_device_internal(c);
         } else {
-            st = device_change(c, puts, n, &stale);
+            st = auth_device_change(c, puts, n, stale);
         }
         buf_drop(&apps);
         lang_clear(alloc_heap(), &auth_rec_user_desc, &existing);
@@ -518,21 +504,30 @@ STATUS static enum status device_enroll_write(struct device_call *c, str owner, 
         if (live > 0) {
             ALLOC_DROP(alloc_heap(), old, live);
         }
-        ALLOC_DROP(alloc_heap(), puts, live + 2);
+        ALLOC_DROP(alloc_heap(), puts, live + 3);
         buf_drop(&same.keys);
+        return st;
+    }
+}
+
+STATUS static enum status device_enroll_write(struct auth_device_call *c, str owner, str name, str id, str jwk,
+                                              const struct auth_device_identity *m) {
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
+        bool stale = false;
+        enum status st = auth_device_enroll_try(c, owner, name, id, jwk, m, nullptr, &stale);
         if (st != status_ok || !stale) {
             return st;
         }
     }
     error_set(&c->err, "the device's records kept changing under the enroll");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
 
-STATUS static enum status device_enroll(struct device_call *c) {
+STATUS static enum status device_enroll(struct auth_device_call *c) {
     str header = c->req->authorization;
     if (!str_starts_with(header, STR("Bearer "))) {
         error_set(&c->err, "a signed-in user's bearer token is required");
-        return device_refuse(c, 401, "invalid_request");
+        return auth_device_refuse(c, 401, "invalid_request");
     }
     str bearer = str_slice(header, 7, SIZE_MAX);
     while (bearer.len > 0 && bearer.ptr[bearer.len - 1] == ' ') {
@@ -547,7 +542,7 @@ STATUS static enum status device_enroll(struct device_call *c) {
     enum status st = status_ok;
     if (auth_trust_check(c->d->users, bearer, &token, &why) != status_ok) {
         error_set(&c->err, "token rejected: %s", why.text);
-        st = device_refuse(c, 401, "invalid_request");
+        st = auth_device_refuse(c, 401, "invalid_request");
     }
     yyjson_doc *signed_claims = st == status_ok ? device_signed_claims(bearer) : nullptr;
     const char *refusal =
@@ -555,53 +550,53 @@ STATUS static enum status device_enroll(struct device_call *c) {
     yyjson_doc_free(signed_claims);
     if (refusal != nullptr) {
         error_set(&c->err, "%s", refusal);
-        st = device_refuse(c, 403, "invalid_request");
+        st = auth_device_refuse(c, 403, "invalid_request");
     }
     str sub = {};
     (void)auth_token_claim(&token, STR("sub"), &sub);
     yyjson_doc *doc = nullptr;
     if (st == status_ok) {
-        st = device_body(c, &doc);
+        st = auth_device_body(c, &doc);
     }
     yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
-    str name = device_json_str(yyjson_obj_get(body, "name"));
+    str name = auth_device_json_str(yyjson_obj_get(body, "name"));
     if (st == status_ok && (!yyjson_is_str(yyjson_obj_get(body, "name")) || !device_name_ok(name))) {
         error_set(&c->err, "name must be lowercase letters, digits and dashes");
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     }
     struct buf jwk;
     buf_init(&jwk, alloc_heap());
     if (st == status_ok) {
         buf_put(&c->device, name);
-        st = device_enroll_key(c, yyjson_obj_get(body, "public_key_jwk"), &jwk);
+        st = auth_device_enroll_key(c, yyjson_obj_get(body, "public_key_jwk"), &jwk);
     }
     if (st == status_ok && str_starts_with(name, STR("agent-"))) {
         error_set(&c->err,
                   "an agent device is enrolled only on an administrator's approval: romaine-auth agent-device request");
-        st = device_refuse(c, 403, "invalid_request");
+        st = auth_device_refuse(c, 403, "invalid_request");
     }
     struct auth_rec_user owner = {};
     if (st == status_ok) {
-        st = device_approved_user(c, sub, &owner);
+        st = auth_device_approved_user(c, sub, &owner);
     }
     struct buf id;
     buf_init(&id, alloc_heap());
     uint8_t random[DEVICE_ID_BYTES];
     if (st == status_ok && auth_random(random, sizeof random, &c->err) != status_ok) {
-        st = device_internal(c);
+        st = auth_device_internal(c);
     }
-    struct device_identity m = {};
+    struct auth_device_identity m = {};
     if (st == status_ok) {
         buf_put(&id, STR("dev_"));
         auth_base64_put(&id, (str){(const char *)random, sizeof random}, true);
-        st = device_identity_of(c, sub, name, &m);
+        st = auth_device_identity_of(c, sub, name, &m);
     }
     if (st == status_ok) {
         buf_put(&c->subject, buf_str(&m.id));
         st = device_enroll_write(c, sub, name, buf_str(&id), buf_str(&jwk), &m);
     }
     if (st == status_ok) {
-        device_log(c, logline_level_info, "device enrolled", "id", buf_str(&id));
+        auth_device_log(c, logline_level_info, "device enrolled", "id", buf_str(&id));
         struct auth_json j;
         auth_json_begin(&j, &c->out->body);
         auth_json_str(&j, "device_id", buf_str(&id));
@@ -611,7 +606,7 @@ STATUS static enum status device_enroll(struct device_call *c) {
         auth_json_end(&j);
     }
     if (m.id.a != nullptr) {
-        device_identity_drop(&m);
+        auth_device_identity_drop(&m);
     }
     buf_drop(&id);
     lang_clear(alloc_heap(), &auth_rec_user_desc, &owner);
@@ -639,7 +634,7 @@ static int64_t device_clock(void *ctx) {
 // The hash an assertion for an SSH certificate carries as request_hash: the SHA-256, in hex, of
 // the body's audience, public_key, session, target and user (those it has) as Go marshals a map,
 // written by the machine's client's own code (ix/auth-client), so the two can't come apart.
-STATUS static enum status device_request_hash(struct device_call *c, yyjson_val *body, struct buf *out) {
+STATUS static enum status device_request_hash(struct auth_device_call *c, yyjson_val *body, struct buf *out) {
     static const char *const keys[] = {"audience", "public_key", "session", "target", "user"};
     struct authclient_fields fields = {};
     enum status st = status_ok;
@@ -647,9 +642,9 @@ STATUS static enum status device_request_hash(struct device_call *c, yyjson_val 
         yyjson_val *v = yyjson_obj_get(body, keys[i]);
         if (v != nullptr && !yyjson_is_str(v)) {
             error_set(&c->err, "%s must be a string", keys[i]);
-            st = device_refuse(c, 400, "invalid_request");
+            st = auth_device_refuse(c, 400, "invalid_request");
         } else if (v != nullptr) {
-            authclient_fields_set(&fields, str_from(keys[i]), device_json_str(v));
+            authclient_fields_set(&fields, str_from(keys[i]), auth_device_json_str(v));
         }
     }
     struct buf json;
@@ -662,7 +657,7 @@ STATUS static enum status device_request_hash(struct device_call *c, yyjson_val 
             psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len) !=
             PSA_SUCCESS) {
             error_set(&c->err, "the request couldn't be hashed");
-            st = device_internal(c);
+            st = auth_device_internal(c);
         }
     }
     for (size_t i = 0; st == status_ok && i < len; i++) {
@@ -674,18 +669,18 @@ STATUS static enum status device_request_hash(struct device_call *c, yyjson_val 
 }
 
 // The device the assertion is from, checked: registered, not revoked, its key's signature, iss and
-// sub its id, aud this server's token URL, at most five minutes long, its request_hash the request's
-// when request_hash isn't empty, and its jti new.
-STATUS static enum status device_check_assertion(struct device_call *c, yyjson_val *assertion, str request_hash,
-                                                 struct auth_rec_device *dev, struct buf *dev_id) {
-    str a = device_json_str(assertion);
+// sub its id, aud the URL given (the token URL, or an approval route's), at most five minutes
+// long, its request_hash the request's when request_hash isn't empty, and its jti new.
+STATUS enum status auth_device_check_assertion(struct auth_device_call *c, yyjson_val *assertion, str audience,
+                                          str request_hash, struct auth_rec_device *dev, struct buf *dev_id) {
+    str a = auth_device_json_str(assertion);
     size_t dots = 0;
     for (size_t i = 0; i < a.len; i++) {
         dots += a.ptr[i] == '.';
     }
     if (!yyjson_is_str(assertion) || dots != 2) {
         error_set(&c->err, "assertion must be a signed JWT");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     struct buf header;
     buf_init(&header, alloc_heap());
@@ -700,15 +695,15 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     enum status st = status_ok;
     if (!yyjson_is_obj(h)) {
         error_set(&c->err, "assertion header is unreadable");
-        st = device_refuse(c, 401, "invalid_assertion");
-    } else if (!str_eq(device_json_str(yyjson_obj_get(h, "alg")), STR("ES256"))) {
+        st = auth_device_refuse(c, 401, "invalid_assertion");
+    } else if (!str_eq(auth_device_json_str(yyjson_obj_get(h, "alg")), STR("ES256"))) {
         error_set(&c->err, "assertion must be signed ES256");
-        st = device_refuse(c, 401, "invalid_assertion");
-    } else if (device_json_str(yyjson_obj_get(h, "kid")).len == 0) {
+        st = auth_device_refuse(c, 401, "invalid_assertion");
+    } else if (auth_device_json_str(yyjson_obj_get(h, "kid")).len == 0) {
         error_set(&c->err, "assertion header has no kid");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     } else {
-        buf_put(dev_id, device_json_str(yyjson_obj_get(h, "kid")));
+        buf_put(dev_id, auth_device_json_str(yyjson_obj_get(h, "kid")));
     }
     yyjson_doc_free(hdoc);
     if (st != status_ok) {
@@ -718,15 +713,15 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     bool found = false;
     if (auth_store_get(c->d->store, auth_record_device, buf_str(dev_id), dev, &version, &found, &c->err) !=
         status_ok) {
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     if (!found) {
         error_set(&c->err, "this device isn't registered");
-        return device_refuse(c, 401, "device_not_registered");
+        return auth_device_refuse(c, 401, "device_not_registered");
     }
     if (dev->revoked_ms != 0) {
         error_set(&c->err, "this device's registration was revoked");
-        return device_refuse(c, 401, "device_revoked");
+        return auth_device_refuse(c, 401, "device_revoked");
     }
     buf_put(&c->device, dev->name);
 
@@ -741,8 +736,8 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     auth_json_begin(&j, &jwks);
     auth_json_str(&j, "kty", STR("EC"));
     auth_json_str(&j, "crv", STR("P-256"));
-    auth_json_str(&j, "x", device_json_str(yyjson_obj_get(k, "x")));
-    auth_json_str(&j, "y", device_json_str(yyjson_obj_get(k, "y")));
+    auth_json_str(&j, "x", auth_device_json_str(yyjson_obj_get(k, "x")));
+    auth_json_str(&j, "y", auth_device_json_str(yyjson_obj_get(k, "y")));
     auth_json_str(&j, "kid", buf_str(dev_id));
     auth_json_end(&j);
     buf_put(&jwks, STR("]}"));
@@ -750,13 +745,13 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     str keys = buf_str(&jwks);
     struct auth_trust *trust = auth_trust_new(device_keys, &keys);
     auth_trust_set_clock(trust, device_clock, c->d);
-    auth_trust_issuer(trust, buf_str(dev_id), buf_str(&c->d->token_url), STR("device"));
+    auth_trust_issuer(trust, buf_str(dev_id), audience, STR("device"));
     struct auth_token t;
     auth_token_init(&t, alloc_heap());
     struct error why;
     if (auth_trust_check(trust, a, &t, &why) != status_ok) {
         error_set(&c->err, "assertion rejected: %s", why.text);
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     str sub = {};
     str jti = {};
@@ -765,40 +760,40 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
     int64_t nbf = 0;
     if (st == status_ok && (!auth_token_claim(&t, STR("sub"), &sub) || !str_eq(sub, buf_str(dev_id)))) {
         error_set(&c->err, "assertion rejected: its sub isn't the device");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     str probe = {};
     if (st == status_ok && (!auth_token_claim(&t, STR("jti"), &jti) || !auth_token_claim(&t, STR("iat"), &probe) ||
                             !auth_token_claim(&t, STR("exp"), &probe))) {
         error_set(&c->err, "assertion rejected: it needs iat, exp and jti");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     str bound = {};
     if (st == status_ok && request_hash.len > 0 && !auth_token_claim(&t, STR("request_hash"), &bound)) {
         error_set(&c->err, "assertion rejected: it needs request_hash");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     // The token library allows a minute's skew; a device gets half that.
     if (st == status_ok && device_claim_i64(&t, "exp", &exp) && c->now > exp + DEVICE_SKEW_S) {
         error_set(&c->err, "assertion rejected: it has expired");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     if (st == status_ok && device_claim_i64(&t, "nbf", &nbf) && nbf > c->now + DEVICE_SKEW_S) {
         error_set(&c->err, "assertion rejected: it isn't valid yet");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     if (st == status_ok && (!device_claim_i64(&t, "iat", &iat) || !device_claim_i64(&t, "exp", &exp) || exp <= iat ||
                             iat > c->now + DEVICE_SKEW_S || exp - iat > DEVICE_ASSERTION_MAX_S)) {
         error_set(&c->err, "assertion lifetime exceeds %llds", (long long)DEVICE_ASSERTION_MAX_S);
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
     if (st == status_ok && request_hash.len > 0 && !str_eq(bound, request_hash)) {
         error_set(&c->err, "assertion does not authorize this request");
-        st = device_refuse(c, 401, "invalid_assertion");
+        st = auth_device_refuse(c, 401, "invalid_assertion");
     }
-    if (st == status_ok && (jti.len == 0 || !device_claim_jti(c->d, jti, exp, c->now))) {
+    if (st == status_ok && (jti.len == 0 || !auth_device_claim_jti(c->d, jti, exp, c->now))) {
         error_set(&c->err, "assertion was already used");
-        st = device_refuse(c, 401, "assertion_replayed");
+        st = auth_device_refuse(c, 401, "assertion_replayed");
     }
     auth_token_drop(&t);
     auth_trust_free(trust);
@@ -808,24 +803,24 @@ STATUS static enum status device_check_assertion(struct device_call *c, yyjson_v
 
 // The machine's account, made on its first token and read on every one, so a demotion or a
 // disabled account holds at the next. Its apps, the grants, into apps.
-STATUS static enum status device_machine(struct device_call *c, const struct device_identity *m, str owner,
+STATUS static enum status device_machine(struct auth_device_call *c, const struct auth_device_identity *m, str owner,
                                          struct buf *apps) {
-    for (size_t attempt = 0; attempt < DEVICE_TRIES; attempt++) {
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
         struct auth_rec_user u = {};
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, auth_record_user, buf_str(&m->id), &u, &version, &found, &c->err) !=
             status_ok) {
-            return device_internal(c);
+            return auth_device_internal(c);
         }
         if (found) {
             enum status st = status_ok;
             if (!str_eq(u.role, STR("service"))) {
                 error_set(&c->err, "the machine account is disabled");
-                st = device_refuse(c, 403, "account_not_approved");
+                st = auth_device_refuse(c, 403, "account_not_approved");
             } else if (!auth_json_canonical(u.apps, apps) || apps->len == 0 || apps->ptr[0] != '{') {
                 error_set(&c->err, "invalid machine grants");
-                st = device_internal(c);
+                st = auth_device_internal(c);
             }
             lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
             return st;
@@ -833,42 +828,42 @@ STATUS static enum status device_machine(struct device_call *c, const struct dev
         struct buf fresh_apps;
         buf_init(&fresh_apps, alloc_heap());
         struct auth_rec_user fresh;
-        device_machine_record(m, owner, c->now, &fresh_apps, &fresh);
+        auth_device_machine_record(m, owner, c->now, &fresh_apps, &fresh);
         struct auth_store_put put = {.record = auth_record_user, .key = buf_str(&m->id), .msg = &fresh};
         bool stale = false;
-        enum status st = device_change(c, &put, 1, &stale);
+        enum status st = auth_device_change(c, &put, 1, &stale);
         buf_drop(&fresh_apps);
         if (st != status_ok) {
             return st;
         }
     }
     error_set(&c->err, "the machine's account kept changing");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
 
 // When the device was last used: now.
-STATUS static enum status device_touch(struct device_call *c, str id) {
-    for (size_t attempt = 0; attempt < DEVICE_TRIES; attempt++) {
+STATUS static enum status device_touch(struct auth_device_call *c, str id) {
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
         struct auth_rec_device dev = {};
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, auth_record_device, id, &dev, &version, &found, &c->err) != status_ok) {
-            return device_internal(c);
+            return auth_device_internal(c);
         }
         dev.last_used_ms = c->now * 1000;
         struct auth_store_put put = {.record = auth_record_device, .key = id, .version = version, .msg = &dev};
         bool stale = false;
-        enum status st = found ? device_change(c, &put, 1, &stale) : status_ok;
+        enum status st = found ? auth_device_change(c, &put, 1, &stale) : status_ok;
         lang_clear(alloc_heap(), &auth_rec_device_desc, &dev);
         if (st != status_ok || !stale) {
             return st;
         }
     }
     error_set(&c->err, "the device's record kept changing");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
 
-static void device_token_answer(struct device_call *c, str token, int64_t exp, str subject, str audience) {
+static void device_token_answer(struct auth_device_call *c, str token, int64_t exp, str subject, str audience) {
     struct auth_json j;
     auth_json_begin(&j, &c->out->body);
     auth_json_str(&j, "token", token);
@@ -881,8 +876,8 @@ static void device_token_answer(struct device_call *c, str token, int64_t exp, s
 }
 
 // The token the audience asks for, for the machine m of owner, from its device name.
-STATUS static enum status device_mint(struct device_call *c, const struct device_audience *target,
-                                      const struct device_identity *m, str owner, str name, str apps) {
+STATUS static enum status device_mint(struct auth_device_call *c, const struct device_audience *target,
+                                      const struct auth_device_identity *m, str owner, str name, str apps) {
     struct buf token;
     buf_init(&token, alloc_heap());
     int64_t exp = 0;
@@ -911,7 +906,7 @@ STATUS static enum status device_mint(struct device_call *c, const struct device
         audience = buf_str(&c->d->tailscale_audience);
         if (audience.len == 0) {
             error_set(&c->err, "Tailscale federation isn't configured on this server");
-            st = device_refuse(c, 403, "audience_not_allowed");
+            st = auth_device_refuse(c, 403, "audience_not_allowed");
         } else {
             buf_format(&tailnet, "machine:%.*s", (int)name.len, name.ptr);
             subject = buf_str(&tailnet);
@@ -920,10 +915,10 @@ STATUS static enum status device_mint(struct device_call *c, const struct device
         }
     }
     if (st == status_ok) {
-        device_log(c, logline_level_info, "device token minted", nullptr, STR(""));
+        auth_device_log(c, logline_level_info, "device token minted", nullptr, STR(""));
         device_token_answer(c, buf_str(&token), exp, subject, audience);
     } else if (c->status == 0) {
-        st = device_internal(c);
+        st = auth_device_internal(c);
     }
     buf_drop(&tailnet);
     buf_drop(&token);
@@ -953,23 +948,23 @@ static const char device_any[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST
 // grants it, as its principal (<subject>@<target>/<user>):
 // a host and an account its grants (apps.ssh) name, the agents' account for an agent's device
 // alone.
-STATUS static enum status device_ssh_principal(struct device_call *c, str subject, str name,
+STATUS static enum status device_ssh_principal(struct auth_device_call *c, str subject, str name,
                                                str target, str user, str apps, struct buf *out) {
     if (!device_chars_ok(target, 253, device_lower, "abcdefghijklmnopqrstuvwxyz0123456789.-") ||
         !(str_eq(user, device_agent_login) ||
           device_chars_ok(user, 64, device_any,
                           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@-"))) {
         error_set(&c->err, "invalid SSH target or user");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     bool agent = str_starts_with(name, STR("agent-"));
     if (agent && !str_eq(user, device_agent_login)) {
         error_set(&c->err, "an agent device logs in only as romaine\\claude");
-        return device_refuse(c, 403, "access_denied");
+        return auth_device_refuse(c, 403, "access_denied");
     }
     if (!agent && str_eq(user, device_agent_login)) {
         error_set(&c->err, "only an agent device logs in as romaine\\claude");
-        return device_refuse(c, 403, "access_denied");
+        return auth_device_refuse(c, 403, "access_denied");
     }
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
@@ -979,13 +974,13 @@ STATUS static enum status device_ssh_principal(struct device_call *c, str subjec
     yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_is_arr(grants) ? grants : nullptr);
     yyjson_val *g;
     while (yyjson_is_arr(grants) && (g = yyjson_arr_iter_next(&it)) != nullptr) {
-        granted = granted || (str_eq(device_json_str(yyjson_obj_get(g, "target")), target) &&
-                              str_eq(device_json_str(yyjson_obj_get(g, "user")), user));
+        granted = granted || (str_eq(auth_device_json_str(yyjson_obj_get(g, "target")), target) &&
+                              str_eq(auth_device_json_str(yyjson_obj_get(g, "user")), user));
     }
     yyjson_doc_free(doc);
     if (!granted) {
         error_set(&c->err, "this machine has no grant for that SSH account");
-        return device_refuse(c, 403, "access_denied");
+        return auth_device_refuse(c, 403, "access_denied");
     }
     buf_format(out, "%.*s@%.*s/%.*s", (int)subject.len, subject.ptr, (int)target.len, target.ptr, (int)user.len,
                user.ptr);
@@ -993,23 +988,24 @@ STATUS static enum status device_ssh_principal(struct device_call *c, str subjec
 }
 
 // An SSH certificate for the key the body names, for the login its target and user name.
-STATUS static enum status device_ssh(struct device_call *c, const struct device_audience *target, yyjson_val *body,
-                                     const struct device_identity *m, str name, str dev_id, str apps) {
+STATUS static enum status device_ssh(struct auth_device_call *c, const struct device_audience *target, yyjson_val *body,
+                                     const struct auth_device_identity *m, str name, str dev_id, str apps) {
     struct buf principal;
     buf_init(&principal, alloc_heap());
-    enum status st = device_ssh_principal(c, buf_str(&m->id), name, device_json_str(yyjson_obj_get(body, "target")),
-                                          device_json_str(yyjson_obj_get(body, "user")), apps, &principal);
+    enum status st = device_ssh_principal(c, buf_str(&m->id), name,
+                                          auth_device_json_str(yyjson_obj_get(body, "target")),
+                                          auth_device_json_str(yyjson_obj_get(body, "user")), apps, &principal);
     uint8_t key[32];
     str rest = {};
     if (st == status_ok &&
-        auth_parse_authorized_key(device_json_str(yyjson_obj_get(body, "public_key")), key, &rest) !=
+        auth_parse_authorized_key(auth_device_json_str(yyjson_obj_get(body, "public_key")), key, &rest) !=
             auth_key_ed25519) {
         error_set(&c->err, "an ed25519 SSH public key is required");
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     }
     if (st == status_ok && c->d->ssh_ca == nullptr) {
         error_set(&c->err, "SSH CA private key not configured");
-        st = device_internal(c);
+        st = auth_device_internal(c);
     }
     struct buf key_id;
     buf_init(&key_id, alloc_heap());
@@ -1024,10 +1020,10 @@ STATUS static enum status device_ssh(struct device_call *c, const struct device_
                                              .valid_after = c->now - DEVICE_SKEW_S,
                                              .valid_before = valid_before,
                                              .permit_pty = true};
-        st = auth_sshca_sign(c->d->ssh_ca, &r, &cert, &c->err) == status_ok ? status_ok : device_internal(c);
+        st = auth_sshca_sign(c->d->ssh_ca, &r, &cert, &c->err) == status_ok ? status_ok : auth_device_internal(c);
     }
     if (st == status_ok) {
-        device_log(c, logline_level_info, "device ssh certificate issued", "principal", buf_str(&principal));
+        auth_device_log(c, logline_level_info, "device ssh certificate issued", "principal", buf_str(&principal));
         struct auth_json j;
         auth_json_begin(&j, &c->out->body);
         auth_json_str(&j, "certificate", buf_str(&cert));
@@ -1042,14 +1038,14 @@ STATUS static enum status device_ssh(struct device_call *c, const struct device_
     return st;
 }
 
-STATUS static enum status device_token(struct device_call *c) {
+STATUS static enum status device_token(struct auth_device_call *c) {
     yyjson_doc *doc = nullptr;
-    enum status st = device_body(c, &doc);
+    enum status st = auth_device_body(c, &doc);
     yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
     yyjson_val *raw = yyjson_obj_get(body, "audience");
     const struct device_audience *target = nullptr;
     if (st == status_ok) {
-        str aud = device_json_str(raw);
+        str aud = auth_device_json_str(raw);
         buf_put(&c->audience, aud);
         bool none = raw == nullptr || yyjson_is_null(raw) || (yyjson_is_str(raw) && aud.len == 0);
         for (size_t i = 0; !none && yyjson_is_str(raw) && i < sizeof device_audiences / sizeof device_audiences[0];
@@ -1060,7 +1056,7 @@ STATUS static enum status device_token(struct device_call *c) {
         }
         if (none) {
             error_set(&c->err, "update the machine client: an explicit machine audience is required");
-            st = device_refuse(c, 400, "invalid_request");
+            st = auth_device_refuse(c, 400, "invalid_request");
         } else if (target == nullptr) {
             struct buf shown;
             buf_init(&shown, alloc_heap());
@@ -1071,10 +1067,10 @@ STATUS static enum status device_token(struct device_call *c) {
             }
             error_set(&c->err, "audience %.*s isn't one a device can ask for", (int)shown.len, shown.ptr);
             buf_drop(&shown);
-            st = device_refuse(c, 400, "audience_not_allowed");
+            st = auth_device_refuse(c, 400, "audience_not_allowed");
         } else if (!target->served) {
             error_set(&c->err, "this server doesn't issue %s tokens yet", target->name);
-            st = device_refuse(c, 400, "audience_not_allowed");
+            st = auth_device_refuse(c, 400, "audience_not_allowed");
         }
     }
     // An SSH certificate's fields are bound to the assertion (and break-glass's session, in piece 7).
@@ -1087,7 +1083,8 @@ STATUS static enum status device_token(struct device_call *c) {
     struct buf dev_id;
     buf_init(&dev_id, alloc_heap());
     if (st == status_ok) {
-        st = device_check_assertion(c, yyjson_obj_get(body, "assertion"), buf_str(&request_hash), &dev, &dev_id);
+        st = auth_device_check_assertion(c, yyjson_obj_get(body, "assertion"), buf_str(&c->d->token_url),
+                                    buf_str(&request_hash), &dev, &dev_id);
     }
     if (st == status_ok && str_starts_with(dev.name, STR("agent-"))) {
         bool allowed = false;
@@ -1096,16 +1093,16 @@ STATUS static enum status device_token(struct device_call *c) {
         }
         if (!allowed) {
             error_set(&c->err, "an agent device can't ask for a %s token", target->name);
-            st = device_refuse(c, 403, "audience_not_allowed");
+            st = auth_device_refuse(c, 403, "audience_not_allowed");
         }
     }
     struct auth_rec_user owner = {};
     if (st == status_ok) {
-        st = device_approved_user(c, dev.user, &owner);
+        st = auth_device_approved_user(c, dev.user, &owner);
     }
-    struct device_identity m = {};
+    struct auth_device_identity m = {};
     if (st == status_ok) {
-        st = device_identity_of(c, dev.user, dev.name, &m);
+        st = auth_device_identity_of(c, dev.user, dev.name, &m);
     }
     struct buf apps;
     buf_init(&apps, alloc_heap());
@@ -1123,7 +1120,7 @@ STATUS static enum status device_token(struct device_call *c) {
     }
     buf_drop(&apps);
     if (m.id.a != nullptr) {
-        device_identity_drop(&m);
+        auth_device_identity_drop(&m);
     }
     lang_clear(alloc_heap(), &auth_rec_user_desc, &owner);
     buf_drop(&dev_id);
@@ -1140,9 +1137,9 @@ static const char device_grants_refused[] = "machine grants request refused";
 static const str device_machine_domain = STR("@service.machine.romaine.life");
 
 // The grants route's own refusal, { error: words } alone, as TypeScript answered it.
-STATUS static enum status device_grants_refuse(struct device_call *c, uint16_t status, const char *words) {
+STATUS static enum status device_grants_refuse(struct auth_device_call *c, uint16_t status, const char *words) {
     error_set(&c->err, "%s", words);
-    return device_refuse(c, status, nullptr);
+    return auth_device_refuse(c, status, nullptr);
 }
 
 // Whether no object in v, down to depth DEVICE_JSON_DEPTH, names a member twice. JSON.parse kept
@@ -1175,7 +1172,7 @@ static bool device_json_unique(yyjson_val *v, size_t depth) {
         yyjson_val *other_value = nullptr;
         yyjson_obj_foreach(v, later, later_max, other, other_value) {
             (void)other_value;
-            if (later > idx && str_eq(device_json_str(other), device_json_str(key))) {
+            if (later > idx && str_eq(auth_device_json_str(other), auth_device_json_str(key))) {
                 return false;
             }
         }
@@ -1210,7 +1207,7 @@ static bool device_grants_shaped(yyjson_val *ssh) {
 // The bearer: the server's own token, an administrator's, from a personal sign-in in the last 10
 // minutes (checkEnrollToken); its subject, the sponsor, into *sponsor, which must still be an
 // approved administrator.
-STATUS static enum status device_grants_sponsor(struct device_call *c, struct auth_rec_user *sponsor) {
+STATUS static enum status device_grants_sponsor(struct auth_device_call *c, struct auth_rec_user *sponsor) {
     str header = c->req->authorization;
     if (!str_starts_with(header, STR("Bearer "))) {
         // No credential: RFC 6750's challenge without an error code (a 401 carries one, RFC 7235).
@@ -1230,14 +1227,14 @@ STATUS static enum status device_grants_sponsor(struct device_call *c, struct au
     auth_token_drop(&token);
     yyjson_doc *signed_claims = st == status_ok ? device_signed_claims(bearer) : nullptr;
     yyjson_val *claims = yyjson_doc_get_root(signed_claims);
-    if (st == status_ok && (!str_eq(device_json_str(yyjson_obj_get(claims, "role")), STR("admin")) ||
+    if (st == status_ok && (!str_eq(auth_device_json_str(yyjson_obj_get(claims, "role")), STR("admin")) ||
                             device_enroll_token_refusal(claims, c->now) != nullptr)) {
         st = device_grants_refuse(c, 403, device_admin_sign_in);
     }
     // String(claims.sub): a sub that isn't a string names no account here.
-    str sub = device_json_str(yyjson_obj_get(claims, "sub"));
+    str sub = auth_device_json_str(yyjson_obj_get(claims, "sub"));
     if (st == status_ok) {
-        st = device_approved_user(c, sub, sponsor);
+        st = auth_device_approved_user(c, sub, sponsor);
     }
     if (st == status_ok && !str_eq(sponsor->role, STR("admin"))) {
         st = device_grants_refuse(c, 403, "administrator required");
@@ -1248,11 +1245,11 @@ STATUS static enum status device_grants_sponsor(struct device_call *c, struct au
 
 // The machine's account, subject, with its version: there, and a machine's (its email in
 // @service.machine.romaine.life).
-STATUS static enum status device_grants_machine(struct device_call *c, str subject, struct auth_rec_user *u,
+STATUS static enum status device_grants_machine(struct auth_device_call *c, str subject, struct auth_rec_user *u,
                                                 uint64_t *version) {
     bool found = false;
     if (auth_store_get(c->d->store, auth_record_user, subject, u, version, &found, &c->err) != status_ok) {
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     if (!found || !str_ends_with(u->email, device_machine_domain)) {
         return device_grants_refuse(c, 404, "unknown machine account");
@@ -1262,7 +1259,8 @@ STATUS static enum status device_grants_machine(struct device_call *c, str subje
 
 // apps, written as the account keeps them, once its SSH grants are each one the machine may hold:
 // a login the certificate route would issue against these grants (machineSshPrincipal).
-STATUS static enum status device_grants_apps(struct device_call *c, str subject, yyjson_val *apps, struct buf *out) {
+STATUS static enum status device_grants_apps(struct auth_device_call *c, str subject, yyjson_val *apps,
+                                             struct buf *out) {
     if (!yyjson_is_obj(apps)) {
         return device_grants_refuse(c, 400, "apps must be an object");
     }
@@ -1288,8 +1286,8 @@ STATUS static enum status device_grants_apps(struct device_call *c, str subject,
     yyjson_arr_foreach(ssh, idx, max, g) {
         buf_clear(&principal);
         if (st == status_ok) {
-            st = device_ssh_principal(c, subject, name, device_json_str(yyjson_obj_get(g, "target")),
-                                      device_json_str(yyjson_obj_get(g, "user")), buf_str(out), &principal);
+            st = device_ssh_principal(c, subject, name, auth_device_json_str(yyjson_obj_get(g, "target")),
+                                      auth_device_json_str(yyjson_obj_get(g, "user")), buf_str(out), &principal);
         }
     }
     buf_drop(&principal);
@@ -1298,7 +1296,7 @@ STATUS static enum status device_grants_apps(struct device_call *c, str subject,
 
 // An administrator sets a machine's grants: its apps, replaced whole. ix/auth's own client sends it
 // (romaine-auth machine grants, auth_set_machine_grants).
-STATUS static enum status device_grants(struct device_call *c) {
+STATUS static enum status device_grants(struct auth_device_call *c) {
     struct auth_rec_user sponsor = {};
     enum status st = device_grants_sponsor(c, &sponsor);
     // readJsonObject: an empty body is {}, anything else must be a JSON object.
@@ -1322,7 +1320,7 @@ STATUS static enum status device_grants(struct device_call *c) {
     }
     yyjson_val *body = yyjson_doc_get_root(doc);
     // String(body.subject ?? ""): a subject that isn't a string names no machine here.
-    str subject = device_json_str(yyjson_obj_get(body, "subject"));
+    str subject = auth_device_json_str(yyjson_obj_get(body, "subject"));
     struct buf apps;
     buf_init(&apps, alloc_heap());
     struct auth_rec_user machine = {};
@@ -1341,22 +1339,22 @@ STATUS static enum status device_grants(struct device_call *c) {
         machine.updated_ms = c->now * 1000;
         struct auth_store_put put = {.record = auth_record_user, .key = subject, .version = version, .msg = &machine};
         bool stale = false;
-        st = device_change(c, &put, 1, &stale);
+        st = auth_device_change(c, &put, 1, &stale);
         machine.apps = kept;
         if (st != status_ok || !stale) {
             break;
         }
         lang_clear(alloc_heap(), &auth_rec_user_desc, &machine);
         machine = (struct auth_rec_user){};
-        if (attempt + 1 == DEVICE_TRIES) {
+        if (attempt + 1 == AUTH_DEVICE_TRIES) {
             error_set(&c->err, "the machine's account kept changing");
-            st = device_internal(c);
+            st = auth_device_internal(c);
         } else {
             st = device_grants_machine(c, subject, &machine, &version);
         }
     }
     if (st == status_ok) {
-        device_log(c, logline_level_info, "machine grants updated", "administrator", sponsor.email);
+        auth_device_log(c, logline_level_info, "machine grants updated", "administrator", sponsor.email);
         struct auth_json j;
         auth_json_begin(&j, &c->out->body);
         auth_json_str(&j, "subject", subject);
@@ -1372,9 +1370,19 @@ STATUS static enum status device_grants(struct device_call *c) {
 
 void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, const struct auth_server_request *req,
                          struct auth_server_answer *out) {
-    static const char *const actions[] = {
-        [auth_device_enroll] = "enroll", [auth_device_token] = "token", [auth_device_grants] = "grants"};
-    struct device_call c = {.d = d, .req = req, .out = out, .now = d->now(d->now_ctx), .action = actions[route]};
+    static const char *const actions[] = {[auth_device_enroll] = "enroll",
+                                          [auth_device_token] = "token",
+                                          [auth_device_grants] = "grants",
+                                          [auth_device_azure_request] = "request",
+                                          [auth_device_azure_status] = "status",
+                                          [auth_device_break_glass_request] = "request",
+                                          [auth_device_break_glass_status] = "status",
+                                          [auth_device_break_glass_active] = "active",
+                                          [auth_device_agent_request] = "agent_request",
+                                          [auth_device_agent_status] = "agent_status",
+                                          [auth_device_decide] = "decide",
+                                          [auth_device_give] = "give"};
+    struct auth_device_call c = {.d = d, .req = req, .out = out, .now = d->now(d->now_ctx), .action = actions[route]};
     buf_init(&c.audience, alloc_heap());
     buf_init(&c.device, alloc_heap());
     buf_init(&c.subject, alloc_heap());
@@ -1382,15 +1390,16 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
     out->status = 200;
     out->content_type = STR("application/json");
     buf_clear(&out->body);
-    enum status st = route == auth_device_enroll  ? device_enroll(&c)
-                     : route == auth_device_token ? device_token(&c)
-                                                  : device_grants(&c);
+    enum status st = route == auth_device_enroll   ? device_enroll(&c)
+                     : route == auth_device_token  ? device_token(&c)
+                     : route == auth_device_grants ? device_grants(&c)
+                                                   : auth_device_approval(&c, route);
     if (st != status_ok) {
         if (c.status == 0) {
             c.status = 500;
             c.reason = "internal";
         }
-        device_answer_refusal(&c);
+        auth_device_answer_refusal(&c);
     }
     buf_drop(&c.subject);
     buf_drop(&c.device);
