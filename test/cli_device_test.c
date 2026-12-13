@@ -108,8 +108,11 @@ static void call(struct world *w, enum auth_cli_device_route route, str body, st
     auth_server_answer_drop(a);
     *a = (struct auth_server_answer){.status = 200, .content_type = STR("application/json")};
     buf_init(&a->body, alloc_heap());
-    auth_cli_device_answer(w->cli, route, &(struct auth_server_request){.method = STR("POST"), .body = body,
-                                                                        .cookie = cookie}, a);
+    // The query too, for GET /cli, the page that reads one.
+    auth_cli_device_answer(
+        w->cli, route,
+        &(struct auth_server_request){.method = STR("POST"), .query = body, .body = body, .cookie = cookie},
+        a);
 }
 
 // The string value of key in a JSON answer, into out.
@@ -165,11 +168,26 @@ TEST(an_admin_approves_a_request_and_the_requester_gets_one_bot_token) {
     call(&w, auth_cli_approve, buf_str(&form), buf_str(&plain), &a);
     CHECK(a.status == 403 && str_eq(buf_str(&a.body), STR("forbidden")));
     sign_in(&w, "u-admin", &admin);
+    // The page the admin reviews it on: signed out, sent to sign in and back.
+    struct buf review;
+    buf_init(&review, alloc_heap());
+    buf_format(&review, "user_code=%.*s", (int)user_code.len, user_code.ptr);
+    call(&w, auth_cli_review, STR(""), STR(""), &a);
+    CHECK(a.status == 200 && has(buf_str(&a.body), STR("Enter the code shown by the requester")));
+    call(&w, auth_cli_review, buf_str(&review), STR(""), &a);
+    CHECK(a.status == 302 &&
+          has(buf_str(&a.fields), STR("Location: /pc-sign-in?callbackURL=%2Fcli%3Fuser_code%3DVK-")));
+    call(&w, auth_cli_review, buf_str(&review), buf_str(&admin), &a);
+    CHECK(a.status == 200 && has(buf_str(&a.body), STR("Review the request below before approving.")));
+    CHECK(has(buf_str(&a.body), STR("<input readonly value=\"teapot\" />")));
+    CHECK(has(buf_str(&a.body), STR("name=\"environment_name\" required")));
+    buf_drop(&review);
     call(&w, auth_cli_approve, buf_str(&form), buf_str(&admin), &a);
     CHECK_EQ(a.status, 200);
-    CHECK(has(buf_str(&a.body), STR("\"teapot\"")) && has(buf_str(&a.body), STR("\"loading-feature\"")));
+    CHECK(has(buf_str(&a.body), STR("identified as &quot;teapot&quot;")));
+    CHECK(has(buf_str(&a.body), STR("Environment name: &quot;loading-feature&quot;")));
     call(&w, auth_cli_approve, buf_str(&form), buf_str(&admin), &a);
-    CHECK(a.status == 409 && str_eq(buf_str(&a.body), STR("That request was already approved.")));
+    CHECK(a.status == 409 && has(buf_str(&a.body), STR("That request was already approved.")));
 
     call(&w, auth_cli_token, buf_str(&body), STR(""), &a);
     CHECK_EQ(a.status, 200);

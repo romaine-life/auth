@@ -994,6 +994,7 @@ struct auth_cli_device_options {
 enum auth_cli_device_route : uint8_t {
     auth_cli_guidance, // GET /api/cli/requester-guidance
     auth_cli_request,  // POST /api/cli/device
+    auth_cli_review,   // GET /cli, the page an admin reviews a request on
     auth_cli_approve,  // POST /cli/approve, an admin's decision
     auth_cli_token,    // POST /api/cli/token
 };

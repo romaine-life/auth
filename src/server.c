@@ -807,6 +807,13 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             auth_cli_device_answer(s->cli, auth_cli_guidance, req, out);
             return;
         }
+    } else if (str_eq(path, STR("/cli"))) {
+        // The page an admin reviews a bot-token request on (cli_device.c).
+        out->allow = STR("GET, HEAD");
+        if (get) {
+            auth_cli_device_answer(s->cli, auth_cli_review, req, out);
+            return;
+        }
     } else if (str_eq(path, STR("/api/cli/device")) || str_eq(path, STR("/api/cli/token")) ||
                str_eq(path, STR("/cli/approve"))) {
         out->allow = STR("POST");
