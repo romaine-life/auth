@@ -10,6 +10,9 @@
 #include <stdint.h>
 
 #include "auth.h"
+#include "auth_token.h"
+
+struct yyjson_alc;
 
 // --- Output and errors (lib.rs) ----------------------------------------------------------------
 
@@ -64,6 +67,8 @@ void auth_civil(int64_t t, int64_t *year, int *month, int *day, int *hour, int *
 // --- base64 -----------------------------------------------------------------------------------
 
 void auth_base64(struct buf *out, const uint8_t *data, size_t len, bool url);
+// bytes, as auth_base64 writes them.
+void auth_base64_put(struct buf *out, str bytes, bool url);
 // Go's base64.StdEncoding (url false: padding required) or RawURLEncoding (url true: none); stray
 // bits after the last character are allowed. False where it isn't base64.
 bool auth_base64_decode(str s, bool url, struct buf *out);
@@ -451,5 +456,20 @@ enum auth_output : uint8_t {
 // ("exit status 1", "signal: killed"). Captured output is appended to captured.
 STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                                      enum auth_output where, struct buf *captured, struct error *err);
+
+// --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
+
+// in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for
+// anything else, stray bits after the last character included, so a token has one spelling.
+bool auth_base64url_strict(str in, struct buf *out);
+// yyjson's allocator over the heap.
+void auth_yyjson_alc(struct yyjson_alc *alc);
+// An RSA public key (PKCS#1 RSAPublicKey, DER) from its modulus and exponent (big-endian), and its
+// modulus and exponent from one (without their leading zeros). The parse is false for anything
+// but one SEQUENCE of two positive INTEGERs.
+void auth_rsa_public_der(str n, str e, struct buf *out);
+bool auth_rsa_public_parse(str der, str *n, str *e);
+// The signer's RSAPublicKey DER (signer.c), for the trust that holds it.
+str auth_signer_public_der(const struct auth_signer *s);
 
 #endif
