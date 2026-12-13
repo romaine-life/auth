@@ -235,6 +235,25 @@ says why (`origin_not_allowed`, `no_certificate`, `unsupported_certificate`, `de
 `account_not_approved`, `invalid_code`, `device_revoked`). Expired codes are swept with the
 sessions.
 
+### The CLI's personal sign-in (`src/user_login.c`)
+
+`romaine-auth user-login` (and homepage-bookmarks) gets the person's own token as RFC 8252 has a
+native app sign in. It listens on a loopback port and opens the browser at
+`GET /api/auth/cli/user-login?redirect_uri=http://127.0.0.1:PORT/callback&state=…&code_challenge=…&code_challenge_method=S256`.
+The redirect_uri must be http on localhost, 127.0.0.1 or [::1] with an explicit port, printable
+ASCII, and have no userinfo, query or fragment. The challenge must be S256's (43 to 128
+base64url characters). A browser not signed in goes to `/pc-sign-in` (which falls back to
+Microsoft) and back. A signed-in person who isn't approved gets a 403. An approved one gets a
+one-time code good for five minutes, kept as an `auth.user-login` record keyed by its SHA-256, and
+is sent to `redirect_uri?code=…&state=…`. The app then POSTs
+`{grant_type: "authorization_code", code, code_verifier, redirect_uri}` to
+`/api/auth/cli/user-token`. That takes the code and checks that it hasn't expired, that it went to
+the same redirect_uri and that its challenge is the verifier's. It reads the person again and
+answers their token, the claims `/api/auth/token`'s have, good for a day:
+`{token, expires_at, expires_in_hours: 24}`, with `Cache-Control: no-store`. Refusals are OAuth
+errors (`invalid_request`, `unsupported_grant_type`, `invalid_grant`, `access_denied`). Expired
+codes are swept with the sessions.
+
 ### Its signing key in the cloud: `romaine-auth make-key`
 
 `romaine-auth make-key --vault URL --secret NAME --tenant ID --client ID --token-file PATH` makes the
@@ -255,7 +274,7 @@ the cloud one member over the `store` folder on a volume (`house_host`), and at 
 the house's one log. `src/store.c` opens it and declares the record types, each a message in
 `gen/auth/records.proto`, so the house's generic view shows any of them: `auth.user`,
 `auth.account`, `auth.device`, `auth.oauth-client`, `auth.managed-origin`, `auth.cli-grant`,
-`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in` and `auth.pc-code`, keyed by the
+`auth.azure-grant`, `auth.break-glass-grant`, `auth.agent-device-request`, `auth.session`, `auth.sign-in`, `auth.pc-code` and `auth.user-login`, keyed by the
 TypeScript service's ids. A change is one batch, done whole or not at all, naming the version each
 record was read at; a stale one is refused, and the caller reads again.
 

@@ -44,6 +44,7 @@ struct auth_server {
     struct auth_trust *providers;   // Microsoft's and Google's id_tokens
     struct auth_signin *signin;     // signing in with them (signin.c), when the config names one
     struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
+    struct auth_user_login *user_login; // the CLI's personal sign-in (user_login.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
@@ -400,6 +401,12 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                   .issuer = buf_str(&s->config.issuer),
                                                   .log = server_log_for,
                                                   .log_ctx = s});
+    s->user_login = auth_user_login_new(&(struct auth_user_login_options){.store = s->store,
+                                                                          .sessions = s->sessions,
+                                                                          .signer = s->signer,
+                                                                          .issuer = buf_str(&s->config.issuer),
+                                                                          .log = server_log_for,
+                                                                          .log_ctx = s});
     if (server_signin(s, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
@@ -423,6 +430,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_sessions_set_clock(s->sessions, now, ctx);
     auth_trust_set_clock(s->providers, now, ctx);
     auth_pc_set_clock(s->pc, now, ctx);
+    auth_user_login_set_clock(s->user_login, now, ctx);
     if (s->signin != nullptr) {
         auth_signin_set_clock(s->signin, now, ctx);
     }
@@ -439,6 +447,7 @@ void auth_server_free(struct auth_server *s) {
         serve_stop(&s->pc_http);
     }
     auth_pc_free(s->pc);
+    auth_user_login_free(s->user_login);
     auth_forgejo_free(s->forgejo);
     auth_signin_free(s->signin);
     auth_trust_free(s->providers);
@@ -602,6 +611,15 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         out->allow = post ? STR("POST") : STR("GET, HEAD");
         if (post ? str_eq(method, STR("POST")) : get) {
             auth_sessions_answer(s->sessions, session_routes[session_route].route, req, out);
+            return;
+        }
+        get = false;
+    } else if (str_eq(path, STR("/api/auth/cli/user-login")) || str_eq(path, STR("/api/auth/cli/user-token"))) {
+        // The CLI's personal sign-in: the browser's start by GET, the app's exchange by POST.
+        bool token = str_eq(path, STR("/api/auth/cli/user-token"));
+        out->allow = token ? STR("POST") : STR("GET, HEAD");
+        if (token ? str_eq(method, STR("POST")) : get) {
+            auth_user_login_answer(s->user_login, token ? auth_user_login_token : auth_user_login_start, req, out);
             return;
         }
         get = false;
@@ -836,6 +854,9 @@ static void server_sweep(struct auth_server *s) {
     removed = 0;
     st = auth_pc_sweep(s->pc, &removed, &err);
     server_sweep_one(s, "PC sign-in code", st, removed, &err);
+    removed = 0;
+    st = auth_user_login_sweep(s->user_login, &removed, &err);
+    server_sweep_one(s, "user sign-in code", st, removed, &err);
 }
 
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {

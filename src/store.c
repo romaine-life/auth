@@ -32,6 +32,7 @@ static const struct {
     [auth_record_session] = {"auth.session", &auth_rec_session_desc},
     [auth_record_sign_in] = {"auth.sign-in", &auth_rec_sign_in_desc},
     [auth_record_pc_code] = {"auth.pc-code", &auth_rec_pc_code_desc},
+    [auth_record_user_login] = {"auth.user-login", &auth_rec_user_login_desc},
 };
 
 str auth_record_type(enum auth_record r) {
