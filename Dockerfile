@@ -1,13 +1,13 @@
 # auth's cloud copy (ORD-1174): romaine-auth built for Linux, as anvil's C image is built (Ammon in
-# the image's build stage), from the world's list of what each of auth's uses is built at.
+# the image's build stage), with auth's uses at the versions the world's list gives them.
 #
-# The build is warm by construction: it asks the house store for each step, and auth's c-test-linux
-# job has already put there the Linux objects of auth and its uses at the same sources, under the
-# same name (ix/auth) and profile (debug). A release profile would be compiled cold every time,
-# since nothing builds the world's uses for a Linux release, so the image runs the debug build the
-# tests ran against. That is the program's build, not the tests': Ammon compiles a program with no
-# sanitizer in either profile (src/plan.c, program_cfg), and debug differs from release only in
-# -O0 against -O2. The sanitizers are the tests' alone, and --no-tests builds none.
+# The build is warm by construction: it is auth's c-test-linux job's own build (image/build.sh: the
+# same uses, the same command, the same name, tests included), so every step's key is one that job
+# has already put in the house store. A release profile would be compiled cold every time, since
+# nothing builds the world's uses for a Linux release, so the image runs the job's [debug] program.
+# That is the program's build, not the tests': Ammon compiles a program with no sanitizer in either
+# profile (src/plan.c, program_cfg), and debug differs from release only in -O0 against -O2. The
+# sanitizers are the tests' alone.
 #
 # The build stage is the CI Linux job's own image, at the digest the cluster runner pins for
 # ubuntu-latest (nelsong6/home-cluster k8s/runner-config.yaml). A compile's key covers every header
@@ -38,10 +38,11 @@ COPY include ./include
 COPY gen ./gen
 COPY src ./src
 COPY test ./test
-# Auth's uses from the world's registry (Forgejo's packages), signed in with the job's token.
+COPY image/build.sh /build.sh
+# Auth's uses from the world's registry (Forgejo's packages), signed in with the job's token, and
+# the build the tests' job makes (image/build.sh).
 RUN --mount=type=secret,id=FORGEJO_PACKAGES_TOKEN,env=AMMON_REGISTRY_TOKEN \
-    ammon . --name ix/auth --components /ix/release/components --outside /ix/release/outside.pin \
-      --profile debug --no-tests \
+    sh /build.sh /ix/release/components /ix/release/outside.pin /uses \
  && cp out/debug/bin/ix.auth /romaine-auth
 
 # The runtime is trixie-slim: its glibc (2.41) runs a program linked against Ubuntu 24.04's (2.39).
