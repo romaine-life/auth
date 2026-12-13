@@ -1000,6 +1000,50 @@ void auth_cli_device_set_clock(struct auth_cli_device *d, auth_clock_fn *now, vo
 void auth_cli_device_answer(struct auth_cli_device *d, enum auth_cli_device_route route,
                             const struct auth_server_request *req, struct auth_server_answer *out);
 
+// ---- the admin's actions (admin.c)
+
+// How long an admin's bot or service token lasts: a day.
+#define AUTH_ADMIN_TOKEN_TTL_S ((int64_t)24 * 60 * 60)
+
+// requireAdmin: a signed-in admin (by session) or an admin's token from this issuer (by Bearer).
+// 0 with the admin's id appended to user and their email to email; 302 when there's neither (the
+// routes answer it 401), 403 for anyone else, 500 when it couldn't tell, saying why in err.
+uint16_t auth_admin_gate(struct auth_store *store, struct auth_sessions *sessions, struct auth_trust *users,
+                         const struct auth_server_request *req, struct auth_server_answer *out, struct buf *user,
+                         struct buf *email, struct error *err);
+// An admin's day-long token for user id u (mintAdminBotToken): role admin, purpose bot and their apps;
+// or, when service, role service with actor_email their own email and no apps (/admin/service-tokens).
+STATUS enum status auth_admin_token(const struct auth_signer *signer, str id, const struct auth_rec_user *u,
+                                    bool service, struct buf *token, int64_t *exp, struct error *err);
+// A new record id as Better Auth made them: 32 of [A-Za-z0-9], appended to out.
+STATUS enum status auth_record_id(struct buf *out, struct error *err);
+
+struct auth_admin_options {
+    struct auth_store *store;
+    struct auth_sessions *sessions;
+    struct auth_signer *signer;
+    struct auth_trust *users;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_admin_route : uint8_t {
+    auth_admin_bot_tokens,     // POST /admin/bot-tokens
+    auth_admin_service_tokens, // POST /admin/service-tokens
+    auth_admin_enroll,         // POST /admin/users
+    auth_admin_user,           // POST /admin/users/<id>
+    auth_admin_revoke,         // POST /admin/devices/<id>/revoke
+};
+
+struct auth_admin;
+
+struct auth_admin *auth_admin_new(const struct auth_admin_options *o);
+void auth_admin_free(struct auth_admin *a);
+void auth_admin_set_clock(struct auth_admin *a, auth_clock_fn *now, void *ctx);
+// What route answers; id is the user's or device's from the path, "" for the others.
+void auth_admin_answer(struct auth_admin *a, enum auth_admin_route route, str id,
+                       const struct auth_server_request *req, struct auth_server_answer *out);
+
 // ---- the OIDC provider (oidc.c)
 
 struct auth_oidc_options {

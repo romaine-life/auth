@@ -169,7 +169,7 @@ STATUS static enum status signin_random(struct buf *out, struct error *err) {
 }
 
 // A new record id as Better Auth made them: 32 of [A-Za-z0-9].
-STATUS static enum status signin_id(struct buf *out, struct error *err) {
+STATUS enum status auth_record_id(struct buf *out, struct error *err) {
     static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     size_t made = 0;
     while (made < 32) {
@@ -629,7 +629,7 @@ static bool signin_user(struct auth_signin *s, const struct auth_signin_provider
         struct auth_store_put puts[2];
         size_t count = 0;
         if (!linked) {
-            if (signin_id(&account_id, &err) != status_ok) {
+            if (auth_record_id(&account_id, &err) != status_ok) {
                 buf_put(detail, str_from(err.text));
                 ok = false;
             }
@@ -667,7 +667,7 @@ static bool signin_user(struct auth_signin *s, const struct auth_signin_provider
         }
         struct buf account_id;
         buf_init(&account_id, alloc_heap());
-        if (ok && (signin_id(&id, &err) != status_ok || signin_id(&account_id, &err) != status_ok)) {
+        if (ok && (auth_record_id(&id, &err) != status_ok || auth_record_id(&account_id, &err) != status_ok)) {
             buf_put(detail, str_from(err.text));
             ok = false;
         }
