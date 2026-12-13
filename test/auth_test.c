@@ -32,6 +32,23 @@ TEST(op_path_undoes_git_bash) {
     }
 }
 
+// --- git_credential.c -----------------------------------------------------------------------------
+
+TEST(git_credential_answers_source_only) {
+    EXPECT(auth_git_credential_for_world(STR("protocol=https\nhost=ix.romaine.life\npath=source/ix/platform.git\n\n")));
+    EXPECT(auth_git_credential_for_world(STR("host=IX.romaine.life\r\nprotocol=https\r\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=http\nhost=ix.romaine.life\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\nhost=forgejo.romaine.life\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\nhost=ix.romaine.life.example\n\n")));
+    EXPECT(!auth_git_credential_for_world(STR("protocol=https\n\nhost=ix.romaine.life\n")));
+    EXPECT(!auth_git_credential_for_world(STR("")));
+    struct buf got;
+    buf_init(&got, alloc_heap());
+    auth_git_credential_answer(STR("jwt"), &got);
+    EXPECT_STR_EQ(B(got), STR("username=x-access-token\npassword=jwt\n"));
+    buf_drop(&got);
+}
+
 // --- client/ssh_host/tests.rs --------------------------------------------------------------------
 
 TEST(logins) {
