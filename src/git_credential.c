@@ -2,13 +2,21 @@
 // git asks it on each fetch or push, and it answers `get` with a fresh machine token for audience
 // "source" as Basic's password. A token for source alone can't be replayed at a service that trusts
 // another audience, and it lasts minutes, so nothing is saved: `store` and `erase` do nothing, and
-// git's config lists this helper alone for that host, so no other helper keeps it either.
+// git's config lists this helper alone for that host, so no other helper keeps it either. That
+// config is the registration's: enroll and agent-device adopt write it into the account's
+// .gitconfig, and `git-credential register` writes it for an account registered before them.
 #include <platform.h>
 
 #include "auth_internal.h"
 
 #define GIT_CREDENTIAL_HOST "ix.romaine.life"
 #define GIT_CREDENTIAL_AUDIENCE "source"
+
+// The section romaine-auth keeps in the account's git config: the empty entry clears the helpers
+// git read before it (GCM's among them), then this helper alone, found on PATH where `ix install`
+// links it.
+#define GIT_CREDENTIAL_SECTION "[credential \"https://" GIT_CREDENTIAL_HOST "\"]"
+#define GIT_CREDENTIAL_BLOCK GIT_CREDENTIAL_SECTION "\n\thelper =\n\thelper = !romaine-auth git-credential\n"
 
 // git writes a few short lines; a request this long isn't git's.
 #define GIT_CREDENTIAL_INPUT_LIMIT ((size_t)64 << 10)
@@ -66,10 +74,84 @@ STATUS static enum status git_credential_input(struct buf *out, struct error *er
     }
 }
 
+void auth_git_config_with_helper(str original, struct buf *out) {
+    bool placed = false;
+    bool ours = false;
+    str rest = original;
+    while (rest.len > 0) {
+        size_t end = str_find(rest, STR("\n"));
+        size_t take = end < rest.len ? end + 1 : rest.len;
+        str line = str_slice(rest, 0, take);
+        rest = str_slice(rest, take, rest.len - take);
+        str trimmed = auth_trim_space(line);
+        if (trimmed.len > 0 && trimmed.ptr[0] == '[') {
+            ours = str_eq(trimmed, STR(GIT_CREDENTIAL_SECTION));
+            if (ours && !placed) {
+                buf_put(out, STR(GIT_CREDENTIAL_BLOCK));
+                placed = true;
+            }
+        }
+        if (!ours) {
+            buf_put(out, line);
+        }
+    }
+    if (!placed) {
+        str have = buf_str(out);
+        if (have.len > 0 && have.ptr[have.len - 1] != '\n') {
+            buf_put_byte(out, '\n');
+        }
+        buf_put(out, STR(GIT_CREDENTIAL_BLOCK));
+    }
+}
+
+STATUS enum status auth_git_credential_register(struct error *err) {
+    struct buf home;
+    buf_init(&home, alloc_heap());
+    if (!platform_home(&home)) {
+        buf_drop(&home);
+        error_set(err, "this account has no home folder for git's config");
+        return status_failed;
+    }
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    platform_path_join(&path, buf_str(&home), STR(".gitconfig"));
+    buf_drop(&home);
+    struct buf have;
+    struct buf want;
+    buf_init(&have, alloc_heap());
+    buf_init(&want, alloc_heap());
+    enum status st = status_ok;
+    if (platform_file_exists(buf_str(&path))) {
+        st = platform_file_read(buf_str(&path), &have, err);
+    }
+    if (st == status_ok) {
+        auth_git_config_with_helper(buf_str(&have), &want);
+    }
+    // Written beside it and renamed over it, so git never reads half a config.
+    if (st == status_ok && !str_eq(buf_str(&have), buf_str(&want))) {
+        struct buf next;
+        buf_init(&next, alloc_heap());
+        buf_put(&next, buf_str(&path));
+        buf_put(&next, STR(".romaine-auth"));
+        st = platform_file_write(buf_str(&next), buf_str(&want), err);
+        if (st == status_ok) {
+            st = platform_file_rename(buf_str(&next), buf_str(&path), err);
+        }
+        buf_drop(&next);
+    }
+    buf_drop(&have);
+    buf_drop(&want);
+    buf_drop(&path);
+    return st;
+}
+
 STATUS enum status auth_cmd_git_credential(const str *args, size_t count, struct error *err) {
+    if (count == 1 && str_eq(args[0], STR("register"))) {
+        return auth_git_credential_register(err);
+    }
     bool get = count == 1 && str_eq(args[0], STR("get"));
     if (!get && !(count == 1 && (str_eq(args[0], STR("store")) || str_eq(args[0], STR("erase"))))) {
-        error_set(err, "git-credential get|store|erase: git runs it as a credential helper");
+        error_set(err, "git-credential get|store|erase (git runs it as a credential helper) or register");
         return status_failed;
     }
     // A token goes to git's pipe only, never to a terminal (`token` never prints one either).

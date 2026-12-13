@@ -326,6 +326,11 @@ STATUS enum status auth_cmd_git_credential(const str *args, size_t count, struct
 bool auth_git_credential_for_world(str input);
 // The helper's answer to git for token.
 void auth_git_credential_answer(str token, struct buf *out);
+// original, a git config, with romaine-auth's section for source in place of any it had: where the
+// first was, or added at the end.
+void auth_git_config_with_helper(str original, struct buf *out);
+// That section written into this account's .gitconfig, unless it is there already.
+STATUS enum status auth_git_credential_register(struct error *err);
 
 // ssh_host.rs's checks, for the tests.
 bool auth_valid_login(str user);

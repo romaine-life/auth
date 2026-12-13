@@ -688,7 +688,10 @@ password; source's access file grants on its `purpose`, `device` and `owner_sub`
 other host, `store` and `erase` get no answer, and it refuses to write a token to a terminal.
 The token lasts minutes and is fetched on every fetch or push, so git's config lists this
 helper alone for that host (an empty entry first, clearing helpers read before it), and nothing
-saves it.
+saves it. That config is part of registering: `enroll` and `agent-device adopt` write the
+`[credential "https://ix.romaine.life"]` section into the account's `.gitconfig` (replacing any
+section of that name, leaving the rest), and `git-credential register` writes it for an account
+registered before them.
 
 ## CLI-approved bot-token flow
 
