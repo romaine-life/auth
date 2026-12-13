@@ -23,16 +23,20 @@ static void test_file(const char *leaf, struct buf *path) {
 }
 
 // json read as a config: status_ok, or the refusal's text in why.
-STATUS static enum status read_config(const char *json, struct buf *why) {
+STATUS static enum status read_config_text(str json, struct buf *why) {
     struct auth_server_config c;
     struct error err;
     buf_clear(why);
-    if (auth_server_config_read(str_from(json), &c, &err) != status_ok) {
+    if (auth_server_config_read(json, &c, &err) != status_ok) {
         buf_put(why, str_from(err.text));
         return status_failed;
     }
     auth_server_config_drop(&c);
     return status_ok;
+}
+
+STATUS static enum status read_config(const char *json, struct buf *why) {
+    return read_config_text(str_from(json), why);
 }
 
 TEST(the_config_is_read_and_checked) {
@@ -433,5 +437,67 @@ TEST(the_ssh_ca_is_published_when_configured_and_a_missing_key_stops_the_server)
     (void)platform_file_remove(buf_str(&key), &err);
     remove_store(buf_str(&key));
     buf_drop(&ca);
+    buf_drop(&key);
+}
+
+// A release job's certificate route: POST only; without forgejo_actions in the config it says the
+// exchange isn't set up (503) rather than reading anything; with it, its rules are checked when
+// the config is read, so a rule that can't be what it says stops the server.
+TEST(the_release_certificate_route_and_its_config) {
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    static const char base[] = "{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\",";
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    buf_format(&json,
+               "%s\"forgejo_actions\":{\"issuer\":\"https://forgejo.romaine.life/api/actions\","
+               "\"audience\":\"https://auth.romaine.life/ssh-cert\",\"rules\":[{\"owners\":[\"ix\"],"
+               "\"repositories\":[\"romaine-life/pipeline-templates\"],\"refs\":[\"refs/heads/main\"],"
+               "\"events\":[\"push\"],\"workflows\":[\"release/ci.yml\"]}]}}",
+               base);
+    CHECK_EQ(read_config_text(buf_str(&json), &why), status_ok);
+    buf_clear(&json);
+    buf_format(&json,
+               "%s\"forgejo_actions\":{\"issuer\":\"https://forgejo.romaine.life/api/actions\","
+               "\"audience\":\"a\",\"rules\":[{\"owners\":[\"ix\"],\"refs\":[\"refs/heads/main\"],"
+               "\"events\":[\"pull_request\"],\"workflows\":[\"release/ci.yml\"]}]}}",
+               base);
+    CHECK_EQ(read_config_text(buf_str(&json), &why), status_failed);
+    CHECK(str_starts_with(buf_str(&why), STR("the config's forgejo_actions has a rule allowing a pull request")));
+    buf_clear(&json);
+    buf_format(&json,
+               "%s\"forgejo_actions\":{\"issuer\":\"https://forgejo.romaine.life/api/actions\","
+               "\"audience\":\"a\",\"rules\":[{\"owners\":[\"ix\"],\"refs\":[\"refs/heads/main\"],"
+               "\"events\":[\"push\"],\"workflows\":[\"release/ci.yml\"],\"workflowRefs\":[\".*\"]}]}}",
+               base);
+    CHECK_EQ(read_config_text(buf_str(&json), &why), status_failed);
+    buf_drop(&json);
+    buf_drop(&why);
+
+    struct buf key;
+    test_file("auth-server-forgejo.pem", &key);
+    remove_store(buf_str(&key));
+    struct error err;
+    struct auth_server *s = server_with(buf_str(&key), STR(",\"signer_key_generate\":true"), &err);
+    CHECK(s != nullptr);
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    answer(s, "GET", "/api/auth/exchange/ssh-cert/forgejo", &a);
+    CHECK_EQ(a.status, 405U);
+    CHECK_STR_EQ(a.allow, STR("POST"));
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("POST"),
+                                                     .path = STR("/api/auth/exchange/ssh-cert/forgejo"),
+                                                     .authorization = STR("Bearer x"),
+                                                     .body = STR("{\"purpose\":\"treadmill-wake\",\"public_key\":"
+                                                                 "\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBm/RAlphM3+"
+                                                                 "hUG6wWfcO5bIUIaqMLa2ywxcOK1wMWbh\"}")},
+                       &a);
+    CHECK_EQ(a.status, 503U);
+    CHECK(str_find(buf_str(&a.body), STR("\"reason\":\"error_rules\"")) < a.body.len);
+    auth_server_free(s);
+    buf_drop(&a.body);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
     buf_drop(&key);
 }

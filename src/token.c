@@ -258,15 +258,18 @@ struct token_issuer {
     const struct auth_signer *signer; // its key is the signer's, and keys stays empty
     struct token_keyset keys;          // under the trust's lock
     bool read;                          // the keys were read once
+    bool read_failed;                   // the last read of them failed
     int64_t next_read;                  // when they may be read again (the trust's clock)
 };
 
 struct auth_trust {
-    struct platform_mutex lock; // over each issuer's keys, read and next_read
+    struct platform_mutex lock; // over each issuer's keys, read, read_failed and next_read
     auth_fetch_fn *fetch;
     void *fetch_ctx;
     auth_clock_fn *now;
     void *now_ctx;
+    bool jose_time; // auth_trust_set_jose_time's rule, with tolerance_s
+    int64_t tolerance_s;
     struct token_issuer *issuers;
     size_t len;
     size_t cap;
@@ -387,6 +390,11 @@ void auth_trust_set_clock(struct auth_trust *t, auth_clock_fn *now, void *ctx) {
     t->now_ctx = ctx;
 }
 
+void auth_trust_set_jose_time(struct auth_trust *t, int64_t tolerance_s) {
+    t->jose_time = true;
+    t->tolerance_s = tolerance_s;
+}
+
 static struct token_issuer *token_trust_add(struct auth_trust *t, str iss, str audience) {
     if (t->len == t->cap) {
         size_t cap = t->cap == 0 ? 4 : t->cap * 2;
@@ -416,9 +424,11 @@ void auth_trust_signer(struct auth_trust *t, const struct auth_signer *signer, s
 
 // The key of issuer that kid names (any of kind when kid is empty and it has one of that kind
 // alone), its kind and material copied into out. The issuer's keys are read when they never have
-// been, or when none matches and auth_keys_refresh_s has passed since the last read.
+// been, or when none matches and auth_keys_refresh_s has passed since the last read. *unread is set
+// when it fails because the keys couldn't be read: now, or by the last read, not yet due again.
 STATUS static enum status token_trust_key(struct auth_trust *t, struct token_issuer *issuer, str kid,
-                                           enum token_key_kind kind, struct buf *out, struct error *err) {
+                                           enum token_key_kind kind, struct buf *out, bool *unread,
+                                           struct error *err) {
     if (issuer->signer != nullptr) {
         if (kind != token_key_rsa || (kid.len > 0 && !str_eq(kid, auth_signer_kid(issuer->signer)))) {
             error_set(err, "the token names a key its issuer doesn't have");
@@ -455,7 +465,15 @@ STATUS static enum status token_trust_key(struct auth_trust *t, struct token_iss
             issuer->read = true;
             issuer->next_read = now + auth_keys_refresh_s;
         }
+        bool last_failed = issuer->read_failed;
+        int64_t next_read = issuer->next_read;
         platform_mutex_unlock(&t->lock);
+        if (!may_read && round == 0 && last_failed) {
+            *unread = true;
+            error_set(err, "the keys of %.*s couldn't be read: the last read failed, and it's tried again in %lld s",
+                      (int)issuer->iss.len, issuer->iss.ptr, (long long)(next_read - now));
+            return status_failed;
+        }
         if (!may_read) {
             break;
         }
@@ -470,6 +488,10 @@ STATUS static enum status token_trust_key(struct auth_trust *t, struct token_iss
         buf_drop(&jwks);
         if (st != status_ok) {
             token_keyset_drop(&keys);
+            platform_mutex_lock(&t->lock);
+            issuer->read_failed = true;
+            platform_mutex_unlock(&t->lock);
+            *unread = true;
             char why[sizeof err->text];
             (void)snprintf(why, sizeof why, "%s", err->text);
             error_set(err, "the keys of %.*s couldn't be read: %s", (int)issuer->iss.len, issuer->iss.ptr, why);
@@ -478,6 +500,7 @@ STATUS static enum status token_trust_key(struct auth_trust *t, struct token_iss
         platform_mutex_lock(&t->lock);
         token_keyset_drop(&issuer->keys);
         issuer->keys = keys;
+        issuer->read_failed = false;
         platform_mutex_unlock(&t->lock);
     }
     error_set(err, "the token names a key %.*s doesn't have", (int)issuer->iss.len, issuer->iss.ptr);
@@ -565,17 +588,20 @@ STATUS static enum status token_check_payload(struct auth_trust *t, const struct
         error_set(err, "the token has no expiry");
         return status_failed;
     }
-    if (now > exp + auth_token_leeway_s) {
+    // jose's rule (auth_trust_set_jose_time), or the leeway on each.
+    bool expired = t->jose_time ? exp <= now - t->tolerance_s : now > exp + auth_token_leeway_s;
+    if (expired) {
         error_set(err, "the token expired %lld s ago", (long long)(now - exp));
         return status_failed;
     }
+    int64_t ahead = t->jose_time ? t->tolerance_s : auth_token_leeway_s;
     int64_t nbf = 0;
-    if (!token_date(payload, "nbf", &has, &nbf) || (has && nbf > now + auth_token_leeway_s)) {
+    if (!token_date(payload, "nbf", &has, &nbf) || (has && nbf > now + ahead)) {
         error_set(err, "the token isn't valid yet");
         return status_failed;
     }
     int64_t iat = 0;
-    if (!token_date(payload, "iat", &has, &iat) || (has && iat > now + auth_token_leeway_s)) {
+    if (!token_date(payload, "iat", &has, &iat) || (has && !t->jose_time && iat > now + ahead)) {
         error_set(err, "the token was issued in the future");
         return status_failed;
     }
@@ -590,6 +616,7 @@ struct token_jwt {
     struct buf key;
     yyjson_doc *hdoc;
     yyjson_doc *pdoc;
+    bool unread; // the issuer's keys couldn't be read
 };
 
 // The check of parts j, the token's signing input being input.
@@ -626,7 +653,8 @@ STATUS static enum status token_check_parts(struct auth_trust *t, struct token_j
         error_set(err, "this program doesn't trust the issuer '%.*s'", (int)(iss.len > 200 ? 200 : iss.len), iss.ptr);
         return status_failed;
     }
-    if (token_trust_key(t, issuer, token_json_str(yyjson_obj_get(h, "kid")), kind, &j->key, err) != status_ok) {
+    if (token_trust_key(t, issuer, token_json_str(yyjson_obj_get(h, "kid")), kind, &j->key, &j->unread, err) !=
+        status_ok) {
         return status_failed;
     }
     if (!token_verify(kind, buf_str(&j->key), input, buf_str(&j->sig))) {
@@ -645,6 +673,13 @@ STATUS static enum status token_check_parts(struct auth_trust *t, struct token_j
 }
 
 STATUS enum status auth_trust_check(struct auth_trust *t, str jwt, struct auth_token *out, struct error *err) {
+    enum auth_trust_refusal why = auth_trust_refused_token;
+    return auth_trust_check_why(t, jwt, out, &why, err);
+}
+
+STATUS enum status auth_trust_check_why(struct auth_trust *t, str jwt, struct auth_token *out,
+                                        enum auth_trust_refusal *why, struct error *err) {
+    *why = auth_trust_refused_token;
     token_clear(out);
     size_t dot1 = str_find(jwt, STR("."));
     str rest = dot1 < jwt.len ? str_slice(jwt, dot1 + 1, SIZE_MAX) : STR("");
@@ -669,6 +704,7 @@ STATUS enum status auth_trust_check(struct auth_trust *t, str jwt, struct auth_t
     }
     if (st != status_ok) {
         token_clear(out);
+        *why = j.unread ? auth_trust_keys_unread : auth_trust_refused_token;
     }
     yyjson_doc_free(j.pdoc);
     yyjson_doc_free(j.hdoc);

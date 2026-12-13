@@ -65,6 +65,12 @@ struct auth_trust *auth_trust_new(auth_fetch_fn *fetch, void *fetch_ctx);
 void auth_trust_free(struct auth_trust *t);
 // Its own clock in place of the system's, for a test.
 void auth_trust_set_clock(struct auth_trust *t, auth_clock_fn *now, void *ctx);
+// Checks a token's time as jose's jwtVerify does with clockTolerance tolerance_s and no
+// maxTokenAge, in place of auth_token_leeway_s on each of exp, nbf and iat: for a port that must take
+// exactly what a TypeScript service took. exp is still required, and is refused at or before now -
+// tolerance_s; nbf is refused after now + tolerance_s; iat must be a number but isn't compared with
+// the clock.
+void auth_trust_set_jose_time(struct auth_trust *t, int64_t tolerance_s);
 // Trusts the tokens iss signs whose aud holds audience. Its keys are the JWKS at keys_url (RS256
 // and ES256), read on first need and again when a token names a key it doesn't have.
 void auth_trust_issuer(struct auth_trust *t, str iss, str audience, str keys_url);
@@ -76,6 +82,16 @@ void auth_trust_signer(struct auth_trust *t, const struct auth_signer *signer, s
 // issuer and claims go into out (initialized by the caller, cleared here). A refusal says why, in
 // words for the server's log; the caller is told only that it was refused.
 STATUS enum status auth_trust_check(struct auth_trust *t, str jwt, struct auth_token *out, struct error *err);
+// Why auth_trust_check_why refused a token: the token itself, or its issuer's keys couldn't be read
+// (a fetch or a key set that failed now, or the last read's failure within auth_keys_refresh_s): the
+// issuer's outage, which a server answers as one (503), not as the caller's bad credential.
+enum auth_trust_refusal : uint8_t {
+    auth_trust_refused_token,
+    auth_trust_keys_unread,
+};
+// auth_trust_check, saying in *why which refusal it was.
+STATUS enum status auth_trust_check_why(struct auth_trust *t, str jwt, struct auth_token *out,
+                                        enum auth_trust_refusal *why, struct error *err);
 
 // A grant: what tokens of an issuer may do to some targets (for source, repos named
 // "<owner>/<repo>").

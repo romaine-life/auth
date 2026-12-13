@@ -13,6 +13,8 @@
 #include "auth_internal.h"
 
 DECL_DESCRIBE(auth_public_jwk, AUTH_PUBLIC_JWK);
+DECL_DESCRIBE(auth_forgejo_rule, AUTH_FORGEJO_RULE, .deny_unknown = true);
+DECL_DESCRIBE(auth_forgejo_config, AUTH_FORGEJO_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
 
 // A signer's key made when the config's file isn't there yet and it says to make one
@@ -29,6 +31,8 @@ struct auth_server {
     struct auth_trust *users;     // its own tokens: what a signed-in person presents
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
+    struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
+    struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct buf jwks; // the signer's key and the config's previous_keys, made once
     struct serve_server http;
     bool serving;
@@ -55,6 +59,8 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = "tailscale_audience isn't one exact api.tailscale.com/ audience";
     } else if (out->store.len == 0) {
         why = "store names no folder";
+    } else if (out->forgejo_actions.some) {
+        why = auth_forgejo_config_problem(&out->forgejo_actions.value);
     }
     for (size_t i = 0; why == nullptr && i < out->previous_keys.len; i++) {
         const struct auth_public_jwk *k = &out->previous_keys.items[i];
@@ -177,6 +183,31 @@ STATUS static enum status server_ssh_ca(str path, struct auth_sshca **out, struc
     return st;
 }
 
+// The issuers' documents the server reads (Forgejo Actions' discovery and keys): an HTTPS GET,
+// each phase bounded, retried as netclient retries a GET. Anything but 200 is a failure.
+STATUS static enum status server_fetch(void *ctx, str url, struct buf *out, struct error *err) {
+    struct auth_server *s = ctx;
+    struct netclient_response *r = nullptr;
+    struct netclient_error nerr;
+    if (netclient_get(s->client, url, &r, &nerr) != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s", (int)why.len, why.ptr);
+        return status_failed;
+    }
+    enum status st = status_ok;
+    uint16_t code = netclient_response_status(r);
+    if (code != 200) {
+        error_set(err, "%.*s answered HTTP %u", (int)url.len, url.ptr, (unsigned)code);
+        st = status_failed;
+    } else if (netclient_response_read_all(r, out, &nerr) != status_ok) {
+        str why = netclient_error_text(&nerr);
+        error_set(err, "%.*s: %.*s", (int)url.len, url.ptr, (int)why.len, why.ptr);
+        st = status_failed;
+    }
+    netclient_response_free(r);
+    return st;
+}
+
 STATUS enum status auth_server_new(struct auth_server_config *config, struct auth_server **out, struct error *err) {
     *out = nullptr;
     struct auth_server *s = ALLOC(alloc_heap(), struct auth_server, 1);
@@ -204,6 +235,19 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                      buf_str(&s->config.tailscale_audience),
                                                                  .log = server_log_for,
                                                                  .log_ctx = s});
+    // Forgejo is read only when a job's token names a key not read yet: a few seconds a phase, so a
+    // job waiting on a Forgejo that's down hears so in about as long as TypeScript's 5 s.
+    if (s->config.forgejo_actions.some) {
+        s->client = netclient_client_new(&(struct netclient_options){
+            .dial_ms = 5'000, .headers_ms = 5'000, .idle_ms = 5'000, .give_up_ms = 10'000});
+    }
+    s->forgejo = auth_forgejo_new(&(struct auth_forgejo_options){
+        .config = s->config.forgejo_actions.some ? &s->config.forgejo_actions.value : nullptr,
+        .ssh_ca = s->ssh_ca,
+        .fetch = server_fetch,
+        .fetch_ctx = s,
+        .log = server_log_for,
+        .log_ctx = s});
     *out = s;
     return status_ok;
 }
@@ -212,6 +256,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_signer_set_clock(s->signer, now, ctx);
     auth_trust_set_clock(s->users, now, ctx);
     auth_devices_set_clock(s->devices, now, ctx);
+    auth_forgejo_set_clock(s->forgejo, now, ctx);
 }
 
 void auth_server_free(struct auth_server *s) {
@@ -220,6 +265,10 @@ void auth_server_free(struct auth_server *s) {
     }
     if (s->serving) {
         serve_stop(&s->http);
+    }
+    auth_forgejo_free(s->forgejo);
+    if (s->client != nullptr) {
+        netclient_client_free(s->client);
     }
     auth_devices_free(s->devices);
     auth_trust_free(s->users);
@@ -271,7 +320,14 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
     bool get = str_eq(method, STR("GET")) || str_eq(method, STR("HEAD"));
     bool known = true;
     bool device_route = str_eq(path, STR("/api/auth/device/enroll")) || str_eq(path, STR("/api/auth/device/token"));
-    if (device_route) {
+    if (str_eq(path, STR("/api/auth/exchange/ssh-cert/forgejo"))) {
+        out->allow = STR("POST");
+        if (str_eq(method, STR("POST"))) {
+            auth_forgejo_answer(s->forgejo, req, out);
+            return;
+        }
+        get = false;
+    } else if (device_route) {
         out->allow = STR("POST");
         if (str_eq(method, STR("POST"))) {
             auth_devices_answer(s->devices,

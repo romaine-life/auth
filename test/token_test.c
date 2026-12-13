@@ -536,3 +536,144 @@ TEST(grants_give_the_most_any_gives_and_public_repos_are_read_by_anyone) {
     CHECK_EQ(auth_rules_access(&rules, &t, STR("nelsong6/openbao"), &grant), auth_access_none);
     auth_token_drop(&t);
 }
+
+// A trust over the outside issuer's ES256 key (kid "ec-1"), its keys read through k.
+static struct auth_trust *bao_trust(struct issuer_keys *k, psa_key_id_t *key) {
+    buf_init(&k->jwks, alloc_heap());
+    struct buf ec;
+    buf_init(&ec, alloc_heap());
+    ec_key(&ec, key);
+    buf_put(&k->jwks, STR("{\"keys\":["));
+    buf_put(&k->jwks, buf_str(&ec));
+    buf_put(&k->jwks, STR("]}"));
+    buf_drop(&ec);
+    struct auth_trust *t = auth_trust_new(fetch_keys, k);
+    auth_trust_set_clock(t, test_clock, nullptr);
+    auth_trust_issuer(t, STR("https://bao.example/v1/identity/oidc"), STR("source"),
+                      STR("https://bao.example/v1/identity/oidc/.well-known/keys"));
+    return t;
+}
+
+// Whether t takes a token of the bao issuer's for source with times (a JSON fragment).
+static bool takes(struct auth_trust *t, psa_key_id_t key, const char *times) {
+    struct buf payload;
+    buf_init(&payload, alloc_heap());
+    buf_format(&payload, "{\"iss\":\"https://bao.example/v1/identity/oidc\",\"aud\":\"source\",%s}", times);
+    struct buf jwt;
+    buf_init(&jwt, alloc_heap());
+    es256(key, buf_str(&payload), &jwt);
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct error err;
+    bool ok = auth_trust_check(t, buf_str(&jwt), &token, &err) == status_ok;
+    auth_token_drop(&token);
+    buf_drop(&jwt);
+    buf_drop(&payload);
+    return ok;
+}
+
+// jose's rule (auth_trust_set_jose_time), for a port of a TypeScript check: exp refused at or
+// before now - tolerance, nbf after now + tolerance, iat a number but not compared with the clock.
+TEST(jose_time_takes_exactly_what_jose_took) {
+    struct issuer_keys k = {};
+    psa_key_id_t key = 0;
+    struct auth_trust *t = bao_trust(&k, &key);
+    char times[160];
+    const long long now = test_now;
+
+    // The default first: auth_token_leeway_s on each of exp, nbf and iat.
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now - 30);
+    CHECK(takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"iat\":%lld", now + 600, now + 3600);
+    CHECK(!takes(t, key, times));
+
+    auth_trust_set_jose_time(t, 0);
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now - 30);
+    CHECK(!takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now);
+    CHECK(!takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now + 1);
+    CHECK(takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"nbf\":%lld", now + 600, now + 1);
+    CHECK(!takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"nbf\":%lld", now + 600, now);
+    CHECK(takes(t, key, times));
+    // iat ahead of the clock, with no nbf: jose without maxTokenAge doesn't compare it.
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"iat\":%lld", now + 600, now + 3600);
+    CHECK(takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"iat\":\"soon\"", now + 600);
+    CHECK(!takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"nbf\":%lld", now);
+    CHECK(!takes(t, key, times)); // exp is still required
+
+    auth_trust_set_jose_time(t, 5);
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now - 4);
+    CHECK(takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld", now - 5);
+    CHECK(!takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"nbf\":%lld", now + 600, now + 5);
+    CHECK(takes(t, key, times));
+    (void)snprintf(times, sizeof times, "\"exp\":%lld,\"nbf\":%lld", now + 600, now + 6);
+    CHECK(!takes(t, key, times));
+
+    auth_trust_free(t);
+    (void)psa_destroy_key(key);
+    buf_drop(&k.jwks);
+}
+
+// An issuer whose keys can't be read is its outage, said apart from a bad token: when the read
+// fails, and while the failed read isn't due again; a read that works ends it.
+TEST(keys_that_cant_be_read_are_said_apart_from_a_bad_token) {
+    struct issuer_keys k = {};
+    psa_key_id_t key = 0;
+    struct auth_trust *t = bao_trust(&k, &key);
+    struct buf payload;
+    buf_init(&payload, alloc_heap());
+    buf_format(&payload, "{\"iss\":\"https://bao.example/v1/identity/oidc\",\"aud\":\"source\",\"exp\":%lld}",
+               (long long)(test_now + 600));
+    struct buf jwt;
+    buf_init(&jwt, alloc_heap());
+    es256(key, buf_str(&payload), &jwt);
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct error err;
+    enum auth_trust_refusal why = auth_trust_refused_token;
+
+    k.broken = true;
+    CHECK(auth_trust_check_why(t, buf_str(&jwt), &token, &why, &err) == status_failed);
+    CHECK_EQ(why, auth_trust_keys_unread);
+    CHECK(str_find(str_from(err.text), STR("couldn't be read")) < strlen(err.text));
+    // Not due again yet: still the outage, without another read.
+    CHECK(auth_trust_check_why(t, buf_str(&jwt), &token, &why, &err) == status_failed);
+    CHECK_EQ(why, auth_trust_keys_unread);
+    CHECK_EQ(k.reads, 1);
+    // A token refused for itself meanwhile is still its own fault.
+    CHECK(auth_trust_check_why(t, STR("not.a-jwt"), &token, &why, &err) == status_failed);
+    CHECK_EQ(why, auth_trust_refused_token);
+
+    // Back, and due: read, and taken.
+    k.broken = false;
+    test_now += auth_keys_refresh_s;
+    CHECK(auth_trust_check_why(t, buf_str(&jwt), &token, &why, &err) == status_ok);
+    // A key the issuer doesn't have, after a read that worked: the token's fault.
+    struct buf other;
+    buf_init(&other, alloc_heap());
+    psa_key_id_t stranger = 0;
+    ec_key(&other, &stranger);
+    struct buf forged;
+    buf_init(&forged, alloc_heap());
+    es256(stranger, buf_str(&payload), &forged);
+    CHECK(auth_trust_check_why(t, buf_str(&forged), &token, &why, &err) == status_failed);
+    CHECK_EQ(why, auth_trust_refused_token);
+    test_now -= auth_keys_refresh_s;
+
+    (void)psa_destroy_key(stranger);
+    buf_drop(&forged);
+    buf_drop(&other);
+    auth_token_drop(&token);
+    buf_drop(&jwt);
+    buf_drop(&payload);
+    auth_trust_free(t);
+    (void)psa_destroy_key(key);
+    buf_drop(&k.jwks);
+}

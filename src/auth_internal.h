@@ -475,6 +475,26 @@ STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct 
     X(string, e, "e")
 DECL_RECORD(auth_public_jwk, AUTH_PUBLIC_JWK);
 
+// A release job's SSH certificate (forgejo.c): whose job tokens are taken (Forgejo Actions'
+// issuer, and the audience a job asks Forgejo for), and which jobs get one. A job is let in when
+// one rule takes its token's repository, ref, event_name and workflow; with none that does, it is
+// refused, and no rules refuse every job. A rule's repositories are whole owner/name values; its
+// owners take any repository of theirs whose name is one or more of [A-Za-z0-9._-]. refs, events
+// and workflows are exact values, and a pull request's event is never one.
+#define AUTH_FORGEJO_RULE(X)                                                                                           \
+    X(opt(list(string)), owners, "owners")                                                                             \
+    X(opt(list(string)), repositories, "repositories")                                                                 \
+    X(list(string), refs, "refs")                                                                                      \
+    X(list(string), events, "events")                                                                                  \
+    X(list(string), workflows, "workflows")
+DECL_RECORD(auth_forgejo_rule, AUTH_FORGEJO_RULE);
+
+#define AUTH_FORGEJO_CONFIG(X)                                                                                         \
+    X(string, issuer, "issuer")                                                                                        \
+    X(string, audience, "audience")                                                                                    \
+    X(list(record(auth_forgejo_rule)), rules, "rules")
+DECL_RECORD(auth_forgejo_config, AUTH_FORGEJO_CONFIG);
+
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, bind, "bind")                                                                                            \
@@ -485,7 +505,8 @@ DECL_RECORD(auth_public_jwk, AUTH_PUBLIC_JWK);
     X(string, store, "store")                                                                                          \
     X(string, log, "log")                                                                                              \
     X(string, tailscale_audience, "tailscale_audience")                                                                \
-    X(string, ssh_ca_key, "ssh_ca_key")
+    X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
+    X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 
 // json read into out (owning nothing yet), and checked. On failure out owns nothing.
@@ -605,14 +626,52 @@ struct auth_sshca_request {
     str principal;
     int64_t valid_after; // seconds since the epoch
     int64_t valid_before;
+    bool permit_pty;   // its one possible extension
+    str force_command; // its one possible critical option: "" for none, else one line
 };
-// A user certificate for r, with permit-pty and no critical options, appended to out as a
-// -cert.pub line holds it: "ssh-ed25519-cert-v01@openssh.com <base64>".
+// A user certificate for r, appended to out as a -cert.pub line holds it:
+// "ssh-ed25519-cert-v01@openssh.com <base64>". Nothing else is ever in it: no forwarding, no X11,
+// no user rc.
 STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct auth_sshca_request *r, struct buf *out,
                                    struct error *err);
 
 typedef void auth_devices_log_fn(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                                  size_t count);
+
+// --- A release job's SSH certificate (forgejo.c, ORD-1174 piece 4) -----------------------------
+
+// Why c can't be used, in words after "the config's", or nullptr when it can.
+const char *auth_forgejo_config_problem(const struct auth_forgejo_config *c);
+
+// The claims of a job token the rules read ("" for one it hasn't).
+struct auth_forgejo_claims {
+    str repository;
+    str ref;
+    str workflow;
+    str workflow_ref;
+    str event_name;
+    str run_id;
+};
+// Why c's rules refuse a job with claims, in words for the caller, or nullptr when one takes it.
+const char *auth_forgejo_refusal(const struct auth_forgejo_config *c, const struct auth_forgejo_claims *claims);
+
+struct auth_forgejo_options {
+    const struct auth_forgejo_config *config; // nullptr when the config has none; outlives it
+    const struct auth_sshca *ssh_ca;          // nullptr when the config names no CA key
+    auth_fetch_fn *fetch;                     // an HTTPS GET: the issuer's discovery document and keys
+    void *fetch_ctx;
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+struct auth_forgejo;
+struct auth_forgejo *auth_forgejo_new(const struct auth_forgejo_options *o);
+void auth_forgejo_free(struct auth_forgejo *f);
+void auth_forgejo_set_clock(struct auth_forgejo *f, auth_clock_fn *now, void *ctx);
+// POST /api/auth/exchange/ssh-cert/forgejo: { public_key, purpose } with the job's token as the
+// bearer, answered { certificate, valid_before, key_id, principals, force_command }, or
+// { error, reason } when refused.
+void auth_forgejo_answer(struct auth_forgejo *f, const struct auth_server_request *req, struct auth_server_answer *out);
 
 struct auth_devices_options {
     struct auth_store *store;

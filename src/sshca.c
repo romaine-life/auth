@@ -8,7 +8,8 @@
 // and never makes one: a new CA key is a new trust anchor on every host.
 //
 // A certificate is for one principal, with permit-pty and nothing else (no forwarding, no X11, no
-// user rc, no critical options), backdated by the skew the caller gives.
+// user rc), or, for a release job, a force-command and no extension at all; backdated by the skew
+// the caller gives.
 #include <string.h>
 
 #include <monocypher-ed25519.h>
@@ -114,6 +115,18 @@ STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct aut
         error_set(err, "a certificate needs a key id, a principal and a window");
         return status_failed;
     }
+    // A force command is one line with something on it (TypeScript's check).
+    bool broken = false;
+    bool blank = true;
+    for (size_t i = 0; i < r->force_command.len; i++) {
+        char ch = r->force_command.ptr[i];
+        broken = broken || ch == '\0' || ch == '\r' || ch == '\n';
+        blank = blank && (ch == ' ' || ch == '\t');
+    }
+    if (r->force_command.len > 0 && (broken || blank)) {
+        error_set(err, "a certificate's force command must be one non-empty line");
+        return status_failed;
+    }
     uint8_t nonce[32];
     if (auth_random(nonce, sizeof nonce, err) != status_ok) {
         return status_failed;
@@ -133,10 +146,22 @@ STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct aut
     sshca_string(&body, buf_str(&list));
     sshca_u64(&body, (uint64_t)r->valid_after);
     sshca_u64(&body, (uint64_t)r->valid_before);
-    sshca_string(&body, STR("")); // no critical options
+    // Critical options: none, or force-command, whose data is itself a string.
     buf_clear(&list);
-    sshca_string(&list, STR("permit-pty"));
-    sshca_string(&list, STR(""));
+    if (r->force_command.len > 0) {
+        struct buf data;
+        buf_init(&data, alloc_heap());
+        sshca_string(&data, r->force_command);
+        sshca_string(&list, STR("force-command"));
+        sshca_string(&list, buf_str(&data));
+        buf_drop(&data);
+    }
+    sshca_string(&body, buf_str(&list));
+    buf_clear(&list);
+    if (r->permit_pty) {
+        sshca_string(&list, STR("permit-pty"));
+        sshca_string(&list, STR(""));
+    }
     sshca_string(&body, buf_str(&list)); // extensions
     sshca_string(&body, STR(""));         // reserved
     buf_clear(&list);

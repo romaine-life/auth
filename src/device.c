@@ -988,7 +988,8 @@ STATUS static enum status device_ssh(struct device_call *c, const struct device_
                                              .key_id = buf_str(&key_id),
                                              .principal = buf_str(&principal),
                                              .valid_after = c->now - DEVICE_SKEW_S,
-                                             .valid_before = valid_before};
+                                             .valid_before = valid_before,
+                                             .permit_pty = true};
         st = auth_sshca_sign(c->d->ssh_ca, &r, &cert, &c->err) == status_ok ? status_ok : device_internal(c);
     }
     if (st == status_ok) {
