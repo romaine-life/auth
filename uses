@@ -8,8 +8,11 @@ ix/auth-client
 ix/buildinfo
 # The flags, read as Go's flag package reads them, and auth's answers read as JSON.
 ix/decl
-# The sign-in page opened in the person's browser through the world.
+# The sign-in page opened in the person's browser through the world, and the store's records'
+# messages, generated from gen/auth/records.proto, and their codec.
 ix/language
+# The store: auth's records on the house's records layer, one member over a folder (house_host).
+ix/house
 # platform's headers name logline's levels in their log calls, so romaine-auth reads logline's
 # header through them; the server's request lines (server.c).
 ix/logline

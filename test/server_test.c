@@ -38,9 +38,10 @@ STATUS static enum status read_config(const char *json, struct buf *why) {
 TEST(the_config_is_read_and_checked) {
     struct buf why;
     buf_init(&why, alloc_heap());
-    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\"}", &why), status_ok);
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"store\":\"s\"}", &why),
+             status_ok);
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"bind\":\"0.0.0.0\",\"port\":8081,"
-                         "\"signer_key\":\"k.pem\",\"log\":\"\"}",
+                         "\"signer_key\":\"k.pem\",\"store\":\"s\",\"log\":\"\"}",
                          &why),
              status_ok);
 
@@ -51,10 +52,23 @@ TEST(the_config_is_read_and_checked) {
     CHECK_STR_EQ(buf_str(&why), STR("the config's port isn't 0 to 65535"));
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\"}", &why), status_failed);
     CHECK_STR_EQ(buf_str(&why), STR("the config's signer_key names no file"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\"}", &why), status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's store names no folder"));
     // A misspelled key is refused rather than left at its default.
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"signer_key\":\"k.pem\",\"prot\":1}", &why),
              status_failed);
     buf_drop(&why);
+}
+
+// The store a server over key keeps, beside it (new_server), removed.
+static void remove_store(str key) {
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    buf_put(&dir, key);
+    buf_put(&dir, STR(".store"));
+    struct error err;
+    (void)platform_dir_remove_all(buf_str(&dir), &err);
+    buf_drop(&dir);
 }
 
 // A server over key and log, or nullptr with the reason on stderr. (CHECK returns from the function
@@ -68,8 +82,15 @@ static struct auth_server *new_server(str key, str log) {
     struct buf l;
     buf_init(&l, alloc_heap());
     auth_json_string(&l, log);
-    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"log\":%.*s}", (int)k.len, k.ptr,
-               (int)l.len, l.ptr);
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    buf_put(&dir, key);
+    buf_put(&dir, STR(".store"));
+    struct buf d;
+    buf_init(&d, alloc_heap());
+    auth_json_string(&d, buf_str(&dir));
+    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"store\":%.*s,\"log\":%.*s}",
+               (int)k.len, k.ptr, (int)d.len, d.ptr, (int)l.len, l.ptr);
     struct auth_server_config c;
     struct error err;
     struct auth_server *s = nullptr;
@@ -77,6 +98,8 @@ static struct auth_server *new_server(str key, str log) {
         (void)fprintf(stderr, "no server: %s\n", err.text);
     }
     buf_drop(&l);
+    buf_drop(&d);
+    buf_drop(&dir);
     buf_drop(&k);
     buf_drop(&json);
     return s;
@@ -93,6 +116,7 @@ TEST(the_server_makes_its_key_once_and_answers_its_paths) {
     test_file("auth-server.log", &log);
     struct error err;
     (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
     (void)platform_file_remove(buf_str(&log), &err);
 
     struct auth_server *s = new_server(buf_str(&key), buf_str(&log));
@@ -147,7 +171,8 @@ TEST(the_server_makes_its_key_once_and_answers_its_paths) {
     struct buf k;
     buf_init(&k, alloc_heap());
     auth_json_string(&k, buf_str(&key));
-    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s}", (int)k.len, k.ptr);
+    buf_format(&json, "{\"issuer\":\"https://auth.example\",\"signer_key\":%.*s,\"store\":\"unused\"}", (int)k.len,
+               k.ptr);
     struct auth_server_config c;
     CHECK_EQ(auth_server_config_read(buf_str(&json), &c, &err), status_ok);
     struct auth_server *bad = nullptr;
@@ -157,6 +182,7 @@ TEST(the_server_makes_its_key_once_and_answers_its_paths) {
     auth_server_config_drop(&c);
 
     (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
     (void)platform_file_remove(buf_str(&log), &err);
     buf_drop(&k);
     buf_drop(&json);
@@ -173,6 +199,7 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     test_file("auth-server-http.log", &log);
     struct error err;
     (void)platform_file_remove(buf_str(&log), &err);
+    remove_store(buf_str(&key));
 
     struct auth_server *s = new_server(buf_str(&key), buf_str(&log));
     CHECK(s != nullptr);
@@ -209,6 +236,7 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     netclient_client_free(client);
     auth_server_free(s);
     (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
     (void)platform_file_remove(buf_str(&log), &err);
     buf_drop(&lines);
     buf_drop(&a.body);
