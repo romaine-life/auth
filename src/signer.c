@@ -267,16 +267,37 @@ static bool signer_claim_reserved(str name) {
 STATUS enum status auth_signer_sign(const struct auth_signer *s, str sub, str aud, int64_t ttl_s,
                                       const struct auth_pair *claims, size_t count, struct buf *out,
                                       struct error *err) {
+    int64_t exp = 0;
+    return auth_signer_sign_json(s, sub, aud, ttl_s, claims, count, nullptr, 0, out, &exp, err);
+}
+
+STATUS enum status auth_signer_sign_json(const struct auth_signer *s, str sub, str aud, int64_t ttl_s,
+                                           const struct auth_pair *claims, size_t count,
+                                           const struct auth_pair *json_claims, size_t json_count, struct buf *out,
+                                           int64_t *exp, struct error *err) {
+    *exp = 0;
     if (ttl_s <= 0) {
         error_set(err, "a token lasts a second or more");
         return status_failed;
     }
-    for (size_t i = 0; i < count; i++) {
-        if (signer_claim_reserved(claims[i].name)) {
-            error_set(err, "the claim %.*s is the signer's own", (int)claims[i].name.len, claims[i].name.ptr);
+    for (size_t i = 0; i < count + json_count; i++) {
+        str name = i < count ? claims[i].name : json_claims[i - count].name;
+        if (signer_claim_reserved(name)) {
+            error_set(err, "the claim %.*s is the signer's own", (int)name.len, name.ptr);
             return status_failed;
         }
     }
+    struct buf canonical;
+    buf_init(&canonical, alloc_heap());
+    for (size_t i = 0; i < json_count; i++) {
+        buf_clear(&canonical);
+        if (!auth_json_canonical(json_claims[i].value, &canonical)) {
+            buf_drop(&canonical);
+            error_set(err, "the claim %.*s isn't JSON", (int)json_claims[i].name.len, json_claims[i].name.ptr);
+            return status_failed;
+        }
+    }
+    buf_drop(&canonical);
     uint8_t random[16];
     if (psa_generate_random(random, sizeof random) != PSA_SUCCESS) {
         error_set(err, "no random bytes for the token's jti");
@@ -308,6 +329,12 @@ STATUS enum status auth_signer_sign(const struct auth_signer *s, str sub, str au
         buf_put_byte(&payload, ':');
         auth_json_string(&payload, claims[i].value);
     }
+    for (size_t i = 0; i < json_count; i++) {
+        buf_put_byte(&payload, ',');
+        auth_json_string(&payload, json_claims[i].name);
+        buf_put_byte(&payload, ':');
+        (void)auth_json_canonical(json_claims[i].value, &payload);
+    }
     buf_put_byte(&payload, '}');
     size_t start = out->len;
     auth_base64_put(out, buf_str(&header), true);
@@ -326,5 +353,6 @@ STATUS enum status auth_signer_sign(const struct auth_signer *s, str sub, str au
     }
     buf_put_byte(out, '.');
     auth_base64_put(out, (str){(const char *)sig, sig_len}, true);
+    *exp = now + ttl_s;
     return status_ok;
 }

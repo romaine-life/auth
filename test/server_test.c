@@ -123,7 +123,7 @@ static struct auth_server *new_server(str key, str log) {
 }
 
 static void answer(struct auth_server *s, const char *method, const char *path, struct auth_server_answer *a) {
-    auth_server_answer(s, str_from(method), str_from(path), a);
+    auth_server_answer(s, &(struct auth_server_request){.method = str_from(method), .path = str_from(path)}, a);
 }
 
 TEST(the_server_makes_its_key_once_and_answers_its_paths) {

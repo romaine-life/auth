@@ -5,6 +5,7 @@
 #include <authclient.h>
 #include <decl.h>
 #include <house.h>
+#include <logline.h>
 #include <language.h>
 #include <netclient.h>
 #include <platform.h>
@@ -482,7 +483,8 @@ DECL_RECORD(auth_public_jwk, AUTH_PUBLIC_JWK);
     X(bool, signer_key_generate, "signer_key_generate")                                                                \
     X(list(record(auth_public_jwk)), previous_keys, "previous_keys")                                                   \
     X(string, store, "store")                                                                                          \
-    X(string, log, "log")
+    X(string, log, "log")                                                                                              \
+    X(string, tailscale_audience, "tailscale_audience")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 
 // json read into out (owning nothing yet), and checked. On failure out owns nothing.
@@ -556,17 +558,60 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err);
 // Where it listens ("http://127.0.0.1:<port>"), appended.
 void auth_server_url(const struct auth_server *s, struct buf *out);
 
-// An answer: its status, content type and body (which the caller initializes and drops).
+// An answer: its status, content type and body (which the caller initializes and drops), and on a
+// 405 the methods the path takes.
 struct auth_server_answer {
     uint16_t status;
     str content_type;
     struct buf body;
+    str allow;
 };
 
-// What the server answers method at path (the target before any '?'): the probes, the metrics,
-// the issuer's discovery document and its keys; 404 for anything else, 405 for a method other than
-// GET or HEAD.
-void auth_server_answer(struct auth_server *s, str method, str path, struct auth_server_answer *out);
+// A request, as far as an answer reads it: path is the target before any '?'; authorization is
+// the Authorization header's value ("" for none).
+struct auth_server_request {
+    str method;
+    str path;
+    str authorization;
+    str body;
+};
+
+// What the server answers: the probes, the metrics, the issuer's discovery document and its keys
+// (GET or HEAD); a device's enroll and tokens (POST, device.c); 404 for anything else, 405 for
+// another method.
+void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out);
+// Its own clock in place of the system's, for a test: its signer's, its checks', its devices'.
+void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx);
+
+// --- Devices (device.c, ORD-1174 piece 4) -------------------------------------------------------
+//
+// A home machine's credential: enrolled once by a signed-in person, then trading assertions signed
+// by its own key for tokens. Each call is answered with { error, reason } when it's refused.
+
+typedef void auth_devices_log_fn(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
+                                 size_t count);
+
+struct auth_devices_options {
+    struct auth_store *store;
+    const struct auth_signer *signer; // its issuer is the token URL's origin, and the machine token's aud
+    struct auth_trust *users;         // the server's own tokens, for enroll's bearer
+    str tailscale_audience;           // "" when Tailscale's federation isn't set up
+    auth_devices_log_fn *log;
+    void *log_ctx;
+};
+
+enum auth_device_route : uint8_t {
+    auth_device_enroll, // POST /api/auth/device/enroll
+    auth_device_token,  // POST /api/auth/device/token
+};
+
+struct auth_devices;
+// The devices' routes over o's store and signer, which outlive it; o's strings are copied.
+struct auth_devices *auth_devices_new(const struct auth_devices_options *o);
+void auth_devices_free(struct auth_devices *d);
+void auth_devices_set_clock(struct auth_devices *d, auth_clock_fn *now, void *ctx);
+void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, const struct auth_server_request *req,
+                         struct auth_server_answer *out);
 
 // serve --config FILE: serves until SIGINT or SIGTERM.
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err);
