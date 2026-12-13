@@ -127,6 +127,42 @@ struct auth_rules {
 // (empty for a public read or none).
 enum auth_access auth_rules_access(const struct auth_rules *r, const struct auth_token *token, str target, str *rule);
 
+// ---- An access file: the issuers a program trusts and what their tokens may do
+//
+// Source's access file (ORD-1173) and auth's trust file (ORD-1174) are this one shape, JSON:
+//
+//   {
+//     "issuers": [{"iss": "https://auth.romaine.life", "audience": "source",
+//                  "keys": "https://auth.romaine.life/api/auth/jwks"}],
+//     "grants": [{"name": "nelson", "iss": "https://auth.romaine.life", "claims": {"role": "admin"},
+//                 "<targets>": ["*"], "access": "write"}],
+//     "public": ["ix/*"]
+//   }
+//
+// Each issuer is added to the trust the reader is given, its keys read through that trust's fetch.
+// A grant is an auth_rule; its targets are under the key the shape names ("repos" for source). Every
+// part may be left out, and a member the shape doesn't know is refused, not ignored.
+struct auth_access_shape {
+    const char *what;    // the file, for errors: "the access file", "the trust file"
+    const char *targets; // the key of a grant's targets
+    // Other members of the file's object, which its program reads itself (auth_access_file_root).
+    const char *const *extra;
+    size_t extra_count;
+};
+
+struct auth_access_file;
+struct yyjson_val;
+
+// json read in shape into a file whose issuers are added to trust, which must outlive it.
+// can_fetch says trust was made with a fetch: without one, an issuer (whose keys it reads) is refused.
+STATUS enum status auth_access_file_load(str json, const struct auth_access_shape *shape, struct auth_trust *trust,
+                                         bool can_fetch, struct auth_access_file **out, struct error *err);
+void auth_access_file_free(struct auth_access_file *f);
+// Its grants and public targets.
+const struct auth_rules *auth_access_file_rules(const struct auth_access_file *f);
+// Its object, for the shape's extra members.
+struct yyjson_val *auth_access_file_root(const struct auth_access_file *f);
+
 // ---- Signed tokens: the program as an issuer
 //
 // A signer signs tokens (RS256) as issuer, an https URL whose /.well-known/openid-configuration
