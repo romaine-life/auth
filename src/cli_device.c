@@ -29,7 +29,6 @@
 enum : int64_t {
     CLI_EXPIRES_S = 10 * 60,
     CLI_POLL_INTERVAL_S = 5,
-    CLI_BOT_TOKEN_TTL_S = 24 * 60 * 60,
 };
 enum : size_t {
     CLI_WHERE_MAX = 500,
@@ -906,55 +905,6 @@ static void cli_device(struct auth_cli_device *d, const struct auth_server_reque
 
 // ---- POST /cli/approve, from an admin's browser
 
-// requireAdmin: a signed-in admin, or an admin's token. 302 when there's neither (answered 401),
-// 403 for anyone else, 500 when it couldn't tell; 0 with who it is.
-static uint16_t cli_admin(struct auth_cli_device *d, const struct auth_server_request *req,
-                          struct auth_server_answer *out, struct buf *user, struct buf *email) {
-    struct buf role;
-    buf_init(&role, alloc_heap());
-    bool found = false;
-    struct error err;
-    uint16_t gate = 0;
-    if (auth_sessions_user(d->sessions, req, out, user, &role, &found, &err) != status_ok) {
-        cli_log(d, logline_level_error, "cli approval failed", "error", str_from(err.text), nullptr, STR(""));
-        gate = 500;
-    } else if (found) {
-        gate = str_eq(buf_str(&role), STR("admin")) ? 0 : 403;
-        struct auth_rec_user u = {};
-        uint64_t version = 0;
-        bool there = false;
-        if (gate == 0 &&
-            auth_store_get(d->store, auth_record_user, buf_str(user), &u, &version, &there, &err) != status_ok) {
-            cli_log(d, logline_level_error, "cli approval failed", "error", str_from(err.text), nullptr, STR(""));
-            gate = 500;
-        } else if (gate == 0) {
-            buf_put(email, u.email);
-        }
-        lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
-    } else if (str_starts_with(req->authorization, STR("Bearer "))) {
-        struct auth_token t;
-        auth_token_init(&t, alloc_heap());
-        str bearer = cli_trim(str_slice(req->authorization, 7, req->authorization.len - 7));
-        str claim = {};
-        gate = 403;
-        if (auth_trust_check(d->users, bearer, &t, &err) == status_ok && auth_token_claim(&t, STR("role"), &claim) &&
-            str_eq(claim, STR("admin"))) {
-            gate = 0;
-            if (auth_token_claim(&t, STR("sub"), &claim)) {
-                buf_put(user, claim);
-            }
-            if (auth_token_claim(&t, STR("email"), &claim)) {
-                buf_put(email, claim);
-            }
-        }
-        auth_token_drop(&t);
-    } else {
-        gate = 302;
-    }
-    buf_drop(&role);
-    return gate;
-}
-
 // cliStatusMessage.
 static str cli_status_message(struct auth_cli_device *d, const struct cli_found *f) {
     if (!f->found) {
@@ -1096,7 +1046,10 @@ static void cli_approve(struct auth_cli_device *d, const struct auth_server_requ
     struct cli_found f;
     cli_found_init(&f);
     struct error err;
-    uint16_t gate = cli_admin(d, req, out, &user, &email);
+    uint16_t gate = auth_admin_gate(d->store, d->sessions, d->users, req, out, &user, &email, &err);
+    if (gate == 500) {
+        cli_log(d, logline_level_error, "cli approval failed", "error", str_from(err.text), nullptr, STR(""));
+    }
     struct buf raw;
     buf_init(&raw, alloc_heap());
     cli_form(req->body, "user_code", &raw);
@@ -1154,21 +1107,6 @@ static void cli_approve(struct auth_cli_device *d, const struct auth_server_requ
 
 // ---- POST /api/cli/token, from the requester
 
-// The approver's bot token (mintAdminBotToken): role admin, purpose bot, its apps, a day long.
-STATUS static enum status cli_bot_token(struct auth_cli_device *d, str id, const struct auth_rec_user *u,
-                                        struct buf *token, int64_t *exp, struct error *err) {
-    struct buf apps;
-    buf_init(&apps, alloc_heap());
-    auth_user_apps(u->apps, &apps);
-    const struct auth_pair claims[] = {
-        {STR("email"), u->email}, {STR("name"), u->name}, {STR("role"), STR("admin")}, {STR("purpose"), STR("bot")}};
-    const struct auth_pair json_claims[] = {{STR("apps"), buf_str(&apps)}};
-    enum status st = auth_signer_sign_json(d->signer, id, auth_signer_issuer(d->signer), CLI_BOT_TOKEN_TTL_S, claims,
-                                           sizeof claims / sizeof claims[0], json_claims, 1, token, exp, err);
-    buf_drop(&apps);
-    return st;
-}
-
 // consumeApprovedCliGrant: an approved request's token, once; else why not, as RFC 8628 3.5 says.
 static void cli_consume(struct auth_cli_device *d, struct cli_found *f, struct auth_server_answer *out) {
     struct error err;
@@ -1217,7 +1155,8 @@ static void cli_consume(struct auth_cli_device *d, struct cli_found *f, struct a
         if (st == status_ok && stale) {
             cli_oauth_error(out, 400, "invalid_grant", nullptr, false);
         } else if (st == status_ok &&
-                   (st = cli_bot_token(d, f->rec.approved_by_user, &approver, &token, &exp, &err)) == status_ok) {
+                   (st = auth_admin_token(d->signer, f->rec.approved_by_user, &approver, false, &token, &exp, &err)) ==
+                       status_ok) {
             cli_log(d, logline_level_info, "bot token minted", "user", f->rec.approved_by_user, "source",
                     STR("cli-device"));
             cli_values_json(&m, &values);
@@ -1229,7 +1168,7 @@ static void cli_consume(struct auth_cli_device *d, struct cli_found *f, struct a
             auth_json_begin(&j, &out->body);
             auth_json_str(&j, "token", buf_str(&token));
             auth_json_i64(&j, "expires_at", exp);
-            auth_json_i64(&j, "expires_in_hours", CLI_BOT_TOKEN_TTL_S / 3600);
+            auth_json_i64(&j, "expires_in_hours", AUTH_ADMIN_TOKEN_TTL_S / 3600);
             auth_json_str(&j, "purpose", STR("bot"));
             auth_json_raw(&j, "approval_values", buf_str(&values));
             auth_json_end(&j);

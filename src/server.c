@@ -46,6 +46,7 @@ struct auth_server {
     struct auth_pc *pc;             // PC sign-in (pc_sign_in.c)
     struct auth_user_login *user_login; // the CLI's personal sign-in (user_login.c)
     struct auth_cli_device *cli;        // the CLI's bot-token device flow (cli_device.c)
+    struct auth_admin *admin;           // an admin's actions (admin.c)
     struct auth_oidc *oidc;             // the OIDC provider (oidc.c)
     struct netclient_client *client; // what server_fetch reads issuers' documents with
     struct netclient_client *poster; // what server_post redeems a provider's code with
@@ -418,6 +419,12 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                   .issuer = buf_str(&s->config.issuer),
                                                                   .log = server_log_for,
                                                                   .log_ctx = s});
+    s->admin = auth_admin_new(&(struct auth_admin_options){.store = s->store,
+                                                           .sessions = s->sessions,
+                                                           .signer = s->signer,
+                                                           .users = s->users,
+                                                           .log = server_log_for,
+                                                           .log_ctx = s});
     s->oidc = auth_oidc_new(&(struct auth_oidc_options){.store = s->store,
                                                         .sessions = s->sessions,
                                                         .signer = s->signer,
@@ -449,6 +456,7 @@ void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx)
     auth_pc_set_clock(s->pc, now, ctx);
     auth_user_login_set_clock(s->user_login, now, ctx);
     auth_cli_device_set_clock(s->cli, now, ctx);
+    auth_admin_set_clock(s->admin, now, ctx);
     auth_oidc_set_clock(s->oidc, now, ctx);
     if (s->signin != nullptr) {
         auth_signin_set_clock(s->signin, now, ctx);
@@ -468,6 +476,7 @@ void auth_server_free(struct auth_server *s) {
     auth_pc_free(s->pc);
     auth_user_login_free(s->user_login);
     auth_cli_device_free(s->cli);
+    auth_admin_free(s->admin);
     auth_oidc_free(s->oidc);
     auth_forgejo_free(s->forgejo);
     auth_signin_free(s->signin);
@@ -538,6 +547,31 @@ void auth_server_answer_pc(struct auth_server *s, const struct auth_server_reque
     buf_put(&out->body, STR("not found\n"));
 }
 
+// Which admin action path is (admin.c), with the user's or device's id it names into *id; false when
+// it isn't one. An id is one path segment, not empty.
+static bool server_admin_route(str path, enum auth_admin_route *route, str *id) {
+    *id = (str){};
+    if (str_eq(path, STR("/admin/bot-tokens")) || str_eq(path, STR("/admin/service-tokens")) ||
+        str_eq(path, STR("/admin/users"))) {
+        *route = str_eq(path, STR("/admin/bot-tokens"))       ? auth_admin_bot_tokens
+                 : str_eq(path, STR("/admin/service-tokens")) ? auth_admin_service_tokens
+                                                              : auth_admin_enroll;
+        return true;
+    }
+    const str users = STR("/admin/users/");
+    const str devices = STR("/admin/devices/");
+    const str revoke = STR("/revoke");
+    if (str_starts_with(path, users)) {
+        *id = str_slice(path, users.len, path.len - users.len);
+        *route = auth_admin_user;
+    } else if (str_starts_with(path, devices) && str_ends_with(path, revoke) &&
+               path.len > devices.len + revoke.len) {
+        *id = str_slice(path, devices.len, path.len - devices.len - revoke.len);
+        *route = auth_admin_revoke;
+    }
+    return id->len > 0 && str_find(*id, STR("/")) == id->len;
+}
+
 void auth_server_answer(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     out->status = 200;
     out->content_type = STR("application/json");
@@ -573,6 +607,8 @@ static void server_route(struct auth_server *s, const struct auth_server_request
     str path = req->path;
     bool get = str_eq(method, STR("GET")) || str_eq(method, STR("HEAD"));
     bool known = true;
+    enum auth_admin_route admin_route = auth_admin_bot_tokens;
+    str admin_id = {};
     // The device routes, and the grants route that sets what a machine may log in as.
     static const struct {
         const char *path;
@@ -704,6 +740,14 @@ static void server_route(struct auth_server *s, const struct auth_server_request
                                                : str_eq(path, STR("/api/cli/token")) ? auth_cli_token
                                                                                      : auth_cli_approve;
             auth_cli_device_answer(s->cli, route, req, out);
+            return;
+        }
+        get = false;
+    } else if (server_admin_route(path, &admin_route, &admin_id)) {
+        // An admin's actions (admin.c); the /admin page is piece 8's.
+        out->allow = STR("POST");
+        if (str_eq(method, STR("POST"))) {
+            auth_admin_answer(s->admin, admin_route, admin_id, req, out);
             return;
         }
         get = false;
