@@ -153,13 +153,18 @@ k8sOidc:
   # one entry lands here.
   #
   # Pinned to the exact OIDC trust-credential audience for the romaine.life
-  # tailnet (Tailscale "Trust credentials" client id
-  # T6vFBk1dAa11CNTRL-kf6kJRvG5T11CNTRL). Previously this was the wildcard
+  # tailnet: Tailscale "Trust credentials" client id
+  # T6vFBk1dAa11CNTRL-kvtYm1pyDD21CNTRL, subject machine:*, Auth Keys write,
+  # tag:pc, which home PCs join with (romaine-auth tailnet join, AUT-10;
+  # made 2026-12-12). It replaced T6vFBk1dAa11CNTRL-kf6kJRvG5T11CNTRL, subject
+  # k8s:*, whose service accounts above no longer exist (SES-188); the
+  # device-token exchange takes the one exact entry here (tailscaleAudience).
+  # Previously this was the wildcard
   # "api.tailscale.com/*", which would have minted-key-exchange-authorized
   # ANY Tailscale tailnet's trust credential, not just ours. Exact match is
   # least-privilege; if Tailscale ever rotates the client-id suffix, update
   # this value (and the matching console-side trust credential) in lockstep.
-  federationAudienceAllowlist: "api.tailscale.com/T6vFBk1dAa11CNTRL-kf6kJRvG5T11CNTRL"
+  federationAudienceAllowlist: "api.tailscale.com/T6vFBk1dAa11CNTRL-kvtYm1pyDD21CNTRL"
   # SSH user-certificate exchange (/api/auth/exchange/ssh-cert). auth owns
   # the SSH CA key and signs short-lived OpenSSH user certs here, replacing
   # glimmung's retired local signer (glimmung/internal/server/ssh_ca.go +
