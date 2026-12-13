@@ -23,7 +23,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
-#include "device_internal.h"
+#include "auth_device_internal.h"
 
 enum : int64_t {
     APPROVAL_PENDING_S = 30 * 60,      // an Azure or break-glass request waits this long
@@ -80,18 +80,18 @@ struct approval_machine {
     struct buf device;  // its name
 };
 
-static void approval_log(struct device_call *c, enum logline_level level, const char *msg,
+static void approval_log(struct auth_device_call *c, enum logline_level level, const char *msg,
                          const struct logline_field *fields, size_t count) {
     c->d->log(c->d->log_ctx, level, str_from(msg), fields, count);
 }
 
 // The caller's machine, from its own machine token: this server's, role service and purpose
 // machine, and its account still enabled (role service), as the device token exchange requires.
-STATUS static enum status approval_machine(struct device_call *c, struct approval_machine *m) {
+STATUS static enum status approval_machine(struct auth_device_call *c, struct approval_machine *m) {
     str header = c->req->authorization;
     if (!str_starts_with(header, STR("Bearer "))) {
         error_set(&c->err, "a home machine's token is required");
-        return device_refuse(c, 401, "not_machine");
+        return auth_device_refuse(c, 401, "not_machine");
     }
     str bearer = approval_trim(str_slice(header, 7, SIZE_MAX));
     struct auth_token t;
@@ -100,7 +100,7 @@ STATUS static enum status approval_machine(struct device_call *c, struct approva
     enum status st = status_ok;
     if (auth_trust_check(c->d->users, bearer, &t, &why) != status_ok) {
         error_set(&c->err, "token rejected: %s", why.text);
-        st = device_refuse(c, 401, "not_machine");
+        st = auth_device_refuse(c, 401, "not_machine");
     }
     str role = {};
     str purpose = {};
@@ -112,7 +112,7 @@ STATUS static enum status approval_machine(struct device_call *c, struct approva
          !auth_token_claim(&t, STR("sub"), &sub) || !str_starts_with(sub, STR("device:")) ||
          !auth_token_claim(&t, STR("device"), &device) || device.len == 0)) {
         error_set(&c->err, "a home machine's token is required");
-        st = device_refuse(c, 403, "not_machine");
+        st = auth_device_refuse(c, 403, "not_machine");
     }
     if (st == status_ok) {
         buf_put(&m->subject, sub);
@@ -128,11 +128,11 @@ STATUS static enum status approval_machine(struct device_call *c, struct approva
     bool found = false;
     if (auth_store_get(c->d->store, auth_record_user, buf_str(&m->subject), &u, &version, &found, &c->err) !=
         status_ok) {
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     if (!found || !str_eq(u.role, STR("service"))) {
         error_set(&c->err, "the machine account is disabled");
-        st = device_refuse(c, 403, "not_machine");
+        st = auth_device_refuse(c, 403, "not_machine");
     }
     lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
     return st;
@@ -143,11 +143,11 @@ static bool approval_is_agent(str device) {
 }
 
 // Azure access and break-glass are Nelson's PCs' to file: an agent device can't.
-STATUS static enum status approval_not_agent(struct device_call *c, const struct approval_machine *m,
+STATUS static enum status approval_not_agent(struct auth_device_call *c, const struct approval_machine *m,
                                              const char *what) {
     if (approval_is_agent(buf_str(&m->device))) {
         error_set(&c->err, "an agent device can't request %s", what);
-        return device_refuse(c, 403, "not_machine");
+        return auth_device_refuse(c, 403, "not_machine");
     }
     return status_ok;
 }
@@ -200,26 +200,26 @@ static bool approval_whole(yyjson_val *v, int64_t *out) {
 }
 
 // A session from the body, required.
-STATUS static enum status approval_session(struct device_call *c, yyjson_val *v, struct buf *out) {
-    str s = yyjson_is_str(v) ? approval_trim(device_json_str(v)) : (str){};
+STATUS static enum status approval_session(struct auth_device_call *c, yyjson_val *v, struct buf *out) {
+    str s = yyjson_is_str(v) ? approval_trim(auth_device_json_str(v)) : (str){};
     if (s.len == 0) {
         error_set(&c->err, "session is required: the Claude session id the grant is for");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (!approval_session_ok(s)) {
         error_set(&c->err, "session isn't a Claude session id");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     buf_put(out, s);
     return status_ok;
 }
 
 // A request's reason, its whitespace runs made one space, and its minutes (60 when absent).
-STATUS static enum status approval_reason_minutes(struct device_call *c, yyjson_val *body, struct buf *reason,
+STATUS static enum status approval_reason_minutes(struct auth_device_call *c, yyjson_val *body, struct buf *reason,
                                                   int64_t *minutes) {
     yyjson_val *r = yyjson_obj_get(body, "reason");
     if (yyjson_is_str(r)) {
-        str text = device_json_str(r);
+        str text = auth_device_json_str(r);
         bool gap = false;
         for (size_t i = 0; i < text.len; i++) {
             if (approval_space(text.ptr[i])) {
@@ -235,22 +235,22 @@ STATUS static enum status approval_reason_minutes(struct device_call *c, yyjson_
     }
     if (reason->len == 0) {
         error_set(&c->err, "reason is required: say what the access is for");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (approval_js_length(buf_str(reason)) > APPROVAL_REASON_MAX) {
         error_set(&c->err, "reason is longer than %lld characters", (long long)APPROVAL_REASON_MAX);
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     *minutes = APPROVAL_DEFAULT_MINUTES;
     yyjson_val *m = yyjson_obj_get(body, "minutes");
     if (m != nullptr && !approval_whole(m, minutes)) {
         error_set(&c->err, "minutes must be a whole number");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (*minutes < APPROVAL_MIN_MINUTES || *minutes > APPROVAL_MAX_MINUTES) {
         error_set(&c->err, "minutes must be %lld to %lld", (long long)APPROVAL_MIN_MINUTES,
                   (long long)APPROVAL_MAX_MINUTES);
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     return status_ok;
 }
@@ -271,10 +271,10 @@ static bool approval_target_ok(str t) {
 }
 
 // A scope, "<group>" or "<group> <target>", written with one space between.
-STATUS static enum status approval_scope(struct device_call *c, yyjson_val *v, struct buf *out) {
+STATUS static enum status approval_scope(struct auth_device_call *c, yyjson_val *v, struct buf *out) {
     str words[3] = {};
     size_t count = 0;
-    str rest = yyjson_is_str(v) ? device_json_str(v) : (str){};
+    str rest = yyjson_is_str(v) ? auth_device_json_str(v) : (str){};
     while (rest.len > 0) {
         while (rest.len > 0 && approval_space(rest.ptr[0])) {
             rest = str_slice(rest, 1, SIZE_MAX);
@@ -299,20 +299,20 @@ STATUS static enum status approval_scope(struct device_call *c, yyjson_val *v, s
         error_set(&c->err,
                   "scope must be \"<group>\" or \"<group> <target>\", the group one of ssh, web, gh, tea, cluster, "
                   "openproject, argocd, tofu, adb");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     const char *group = approval_scope_groups[g].group;
     if (approval_scope_groups[g].target && count == 1) {
         error_set(&c->err, "scope \"%s\" needs a target: \"%s <target>\"", group, group);
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (!approval_scope_groups[g].target && count == 2) {
         error_set(&c->err, "scope \"%s\" takes no target", group);
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     if (count == 2 && !approval_target_ok(words[1])) {
         error_set(&c->err, "a scope's target is 1 to 200 characters of letters, digits and . _ * : / @ -");
-        return device_refuse(c, 400, "invalid_request");
+        return auth_device_refuse(c, 400, "invalid_request");
     }
     buf_put(out, words[0]);
     if (count == 2) {
@@ -323,11 +323,11 @@ STATUS static enum status approval_scope(struct device_call *c, yyjson_val *v, s
 }
 
 // An id: prefix and a URL-safe random token.
-STATUS static enum status approval_new_id(struct device_call *c, const char *prefix, size_t bytes,
+STATUS static enum status approval_new_id(struct auth_device_call *c, const char *prefix, size_t bytes,
                                           struct buf *out) {
     uint8_t random[APPROVAL_DEVICE_ID_BYTES];
     if (auth_random(random, bytes, &c->err) != status_ok) {
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     buf_put(out, str_from(prefix));
     auth_base64_put(out, (str){(const char *)random, bytes}, true);
@@ -351,7 +351,7 @@ static bool approval_id_ok(str id, const char *prefix) {
 }
 
 // The id a status route's path ends in.
-static str approval_path_id(const struct device_call *c) {
+static str approval_path_id(const struct auth_device_call *c) {
     str path = c->req->path;
     size_t at = path.len;
     while (at > 0 && path.ptr[at - 1] != '/') {
@@ -361,7 +361,7 @@ static str approval_path_id(const struct device_call *c) {
 }
 
 // The value of a query's parameter, "" when it has none (the routes' values need no decoding).
-static str approval_query(const struct device_call *c, str name) {
+static str approval_query(const struct auth_device_call *c, str name) {
     str rest = c->req->query;
     while (rest.len > 0) {
         size_t amp = str_find(rest, STR("&"));
@@ -376,7 +376,7 @@ static str approval_query(const struct device_call *c, str name) {
 }
 
 // ?wait=N in milliseconds: JavaScript's Number(N) || 0, kept to 0 to APPROVAL_WAIT_MAX_S seconds.
-static uint64_t approval_wait_ms(const struct device_call *c) {
+static uint64_t approval_wait_ms(const struct auth_device_call *c) {
     str w = approval_query(c, STR("wait"));
     char text[32];
     if (w.len == 0 || w.len >= sizeof text) {
@@ -386,7 +386,7 @@ static uint64_t approval_wait_ms(const struct device_call *c) {
     text[w.len] = '\0';
     char *end = nullptr;
     double s = strtod(text, &end);
-    if (end != text + w.len || !(s > 0)) {
+    if (end != &text[w.len] || !(s > 0)) {
         return 0;
     }
     return s >= (double)APPROVAL_WAIT_MAX_S ? (uint64_t)APPROVAL_WAIT_MAX_S * 1000 : (uint64_t)(s * 1000);
@@ -449,7 +449,7 @@ static void approval_json_time(struct auth_json *j, const char *key, int64_t ms)
 }
 
 // A grant as its status route answers it: Azure's in snake case, break-glass's in camel case.
-static void approval_grant_json(struct device_call *c, enum auth_record r, str id,
+static void approval_grant_json(struct auth_device_call *c, enum auth_record r, str id,
                                 const struct auth_rec_access_grant *g, struct buf *out) {
     struct auth_json j;
     auth_json_begin(&j, out);
@@ -475,14 +475,14 @@ static void approval_grant_json(struct device_call *c, enum auth_record r, str i
     auth_json_end(&j);
 }
 
-static void approval_put_one(struct device_call *c, enum auth_record r, str key, uint64_t version, const void *msg,
+static void approval_put_one(struct auth_device_call *c, enum auth_record r, str key, uint64_t version, const void *msg,
                              enum status *st, bool *stale) {
     struct auth_store_put put = {.record = r, .key = key, .version = version, .msg = msg};
-    *st = device_change(c, &put, 1, stale);
+    *st = auth_device_change(c, &put, 1, stale);
 }
 
 // POST /api/azure-access/requests and /api/break-glass/requests.
-STATUS static enum status approval_grant_request(struct device_call *c, enum auth_record r) {
+STATUS static enum status approval_grant_request(struct auth_device_call *c, enum auth_record r) {
     bool azure = r == auth_record_azure_grant;
     c->refused = azure ? "azure access refused" : "[break-glass] refused";
     c->failed = azure ? "azure access failed" : "[break-glass] failed";
@@ -500,7 +500,7 @@ STATUS static enum status approval_grant_request(struct device_call *c, enum aut
         st = approval_not_agent(c, &m, azure ? "Azure access" : "break-glass");
     }
     if (st == status_ok) {
-        st = device_body(c, &doc);
+        st = auth_device_body(c, &doc);
     }
     yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
     int64_t minutes = 0;
@@ -509,10 +509,10 @@ STATUS static enum status approval_grant_request(struct device_call *c, enum aut
     }
     yyjson_val *s = st == status_ok ? yyjson_obj_get(body, "session") : nullptr;
     if (st == status_ok && azure && s != nullptr) {
-        str text = yyjson_is_str(s) ? approval_trim(device_json_str(s)) : (str){};
+        str text = yyjson_is_str(s) ? approval_trim(auth_device_json_str(s)) : (str){};
         if (!approval_session_ok(text)) {
             error_set(&c->err, "session isn't a Claude session id");
-            st = device_refuse(c, 400, "invalid_request");
+            st = auth_device_refuse(c, 400, "invalid_request");
         } else {
             buf_put(&session, text);
         }
@@ -520,9 +520,9 @@ STATUS static enum status approval_grant_request(struct device_call *c, enum aut
         st = approval_session(c, s, &session);
         yyjson_val *sc = st == status_ok ? yyjson_obj_get(body, "scope") : nullptr;
         if (st == status_ok && (sc == nullptr || yyjson_is_null(sc) ||
-                                (yyjson_is_str(sc) && approval_trim(device_json_str(sc)).len == 0))) {
+                                (yyjson_is_str(sc) && approval_trim(auth_device_json_str(sc)).len == 0))) {
             error_set(&c->err, "%s", approval_scope_required);
-            st = device_refuse(c, 400, "scope_required");
+            st = auth_device_refuse(c, 400, "scope_required");
         } else if (st == status_ok) {
             st = approval_scope(c, sc, &scope);
         }
@@ -545,7 +545,7 @@ STATUS static enum status approval_grant_request(struct device_call *c, enum aut
         approval_put_one(c, r, buf_str(&id), 0, &g, &st, &stale);
         if (st == status_ok && stale) {
             error_set(&c->err, "a new request's id was taken");
-            st = device_internal(c);
+            st = auth_device_internal(c);
         }
     }
     if (st == status_ok) {
@@ -607,7 +607,7 @@ STATUS static enum status approval_grant_request(struct device_call *c, enum aut
 
 // GET /api/azure-access/requests/<id> and /api/break-glass/requests/<id>, held open with ?wait=N
 // while it is pending, until it is decided or the wait ends.
-STATUS static enum status approval_grant_status(struct device_call *c, enum auth_record r) {
+STATUS static enum status approval_grant_status(struct auth_device_call *c, enum auth_record r) {
     bool azure = r == auth_record_azure_grant;
     c->refused = azure ? "azure access refused" : "[break-glass] refused";
     c->failed = azure ? "azure access failed" : "[break-glass] failed";
@@ -625,12 +625,12 @@ STATUS static enum status approval_grant_status(struct device_call *c, enum auth
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, r, id, &g, &version, &found, &c->err) != status_ok) {
-            st = device_internal(c);
+            st = auth_device_internal(c);
             break;
         }
         if (first && (!found || !str_eq(g.machine_subject, buf_str(&m.subject)))) {
             error_set(&c->err, "no such request from this machine");
-            st = device_refuse(c, 404, "not_found");
+            st = auth_device_refuse(c, 404, "not_found");
             break;
         }
         uint64_t now = platform_timer_ms();
@@ -682,13 +682,14 @@ static int approval_later_first(const void *a, const void *b) {
 
 // The machine's active grants of record r, the longest-lasting first, appended to the answer's
 // array; *comma says whether one is written already.
-STATUS static enum status approval_list_active(struct device_call *c, enum auth_record r, str subject, bool *comma) {
+STATUS static enum status approval_list_active(struct auth_device_call *c, enum auth_record r, str subject,
+                                               bool *comma) {
     bool azure = r == auth_record_azure_grant;
     struct approval_active a = {.subject = subject, .now_ms = c->now * 1000, .sessions_only = azure};
     buf_init(&a.keys, alloc_heap());
     if (auth_store_each(c->d->store, r, STR(""), approval_find_active, &a, &c->err) != status_ok) {
         buf_drop(&a.keys);
-        return device_internal(c);
+        return auth_device_internal(c);
     }
     size_t count = 0;
     for (size_t i = 0; i < a.keys.len; i++) {
@@ -706,7 +707,7 @@ STATUS static enum status approval_list_active(struct device_call *c, enum auth_
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, r, key, &g, &version, &found, &c->err) != status_ok) {
-            st = device_internal(c);
+            st = auth_device_internal(c);
         } else if (found) {
             struct approval_listed *l = &list[n++];
             buf_init(&l->id, alloc_heap());
@@ -754,7 +755,7 @@ STATUS static enum status approval_list_active(struct device_call *c, enum auth_
 // GET /api/break-glass/active[?include=azure]: the machine's approved, unexpired, unrevoked grants,
 // a full one kind "break-glass" and a scoped one "scoped" with its scope; with include=azure, its
 // Azure grants that name a session, kind "azure", after them.
-STATUS static enum status approval_active(struct device_call *c) {
+STATUS static enum status approval_active(struct auth_device_call *c) {
     c->refused = "[break-glass] refused";
     c->failed = "[break-glass] failed";
     struct approval_machine m;
@@ -821,15 +822,15 @@ static bool approval_find_same_key(void *ctx, str key, uint64_t version, const v
     yyjson_val *k = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
     yyjson_val *x = yyjson_obj_get(k, "x");
     yyjson_val *y = yyjson_obj_get(k, "y");
-    f->found = f->found || (yyjson_is_str(x) && yyjson_is_str(y) && str_eq(device_json_str(x), f->x) &&
-                            str_eq(device_json_str(y), f->y));
+    f->found = f->found || (yyjson_is_str(x) && yyjson_is_str(y) && str_eq(auth_device_json_str(x), f->x) &&
+                            str_eq(auth_device_json_str(y), f->y));
     yyjson_doc_free(doc);
     return !f->found;
 }
 
 // POST /api/agent-devices/requests: the PC asks for its agents' device, agent-<the PC>, with the
 // public half of the agents' account's key.
-STATUS static enum status approval_agent_request(struct device_call *c) {
+STATUS static enum status approval_agent_request(struct auth_device_call *c) {
     c->refused = "agent device request refused";
     c->failed = "agent device request failed";
     struct approval_machine m;
@@ -843,11 +844,11 @@ STATUS static enum status approval_agent_request(struct device_call *c) {
     enum status st = approval_machine(c, &m);
     // The body is read before the name is checked, as TypeScript evaluated its arguments.
     if (st == status_ok) {
-        st = device_body(c, &doc);
+        st = auth_device_body(c, &doc);
     }
     if (st == status_ok && approval_is_agent(buf_str(&m.device))) {
         error_set(&c->err, "an agent device can't enroll another");
-        st = device_refuse(c, 403, "not_machine");
+        st = auth_device_refuse(c, 403, "not_machine");
     }
     if (st == status_ok) {
         buf_put(&name, STR("agent-"));
@@ -859,23 +860,23 @@ STATUS static enum status approval_agent_request(struct device_call *c) {
         }
         if (!ok) {
             error_set(&c->err, "the PC's name is too long for an agent device");
-            st = device_refuse(c, 400, "invalid_request");
+            st = auth_device_refuse(c, 400, "invalid_request");
         }
     }
     yyjson_val *key = st == status_ok ? yyjson_obj_get(yyjson_doc_get_root(doc), "public_key_jwk") : nullptr;
     if (st == status_ok) {
-        st = device_enroll_key(c, key, &jwk);
+        st = auth_device_enroll_key(c, key, &jwk);
     }
     if (st == status_ok) {
-        struct approval_same_key same = {.x = device_json_str(yyjson_obj_get(key, "x")),
-                                         .y = device_json_str(yyjson_obj_get(key, "y"))};
+        struct approval_same_key same = {.x = auth_device_json_str(yyjson_obj_get(key, "x")),
+                                         .y = auth_device_json_str(yyjson_obj_get(key, "y"))};
         if (auth_store_each(c->d->store, auth_record_device, STR(""), approval_find_same_key, &same, &c->err) !=
             status_ok) {
-            st = device_internal(c);
+            st = auth_device_internal(c);
         } else if (same.found) {
             error_set(&c->err, "that key is already a device's: file the agents' account's own key (romaine-auth "
                                "agent-device key, run as that account)");
-            st = device_refuse(c, 400, "invalid_request");
+            st = auth_device_refuse(c, 400, "invalid_request");
         }
     }
     if (st == status_ok) {
@@ -894,7 +895,7 @@ STATUS static enum status approval_agent_request(struct device_call *c) {
         approval_put_one(c, auth_record_agent_device_request, buf_str(&id), 0, &q, &st, &stale);
         if (st == status_ok && stale) {
             error_set(&c->err, "a new request's id was taken");
-            st = device_internal(c);
+            st = auth_device_internal(c);
         }
     }
     if (st == status_ok) {
@@ -928,7 +929,7 @@ STATUS static enum status approval_agent_request(struct device_call *c) {
 
 // An agent device request as the filing PC reads it; approved, with the registration the agents'
 // account saves.
-static void approval_agent_json(struct device_call *c, str id, const struct auth_rec_agent_device_request *q,
+static void approval_agent_json(struct auth_device_call *c, str id, const struct auth_rec_agent_device_request *q,
                                 struct buf *out) {
     str status = approval_agent_status(q, c->now);
     struct auth_json j;
@@ -960,7 +961,7 @@ static void approval_agent_json(struct device_call *c, str id, const struct auth
 }
 
 // GET /api/agent-devices/requests/<id>, held open as a grant's is.
-STATUS static enum status approval_agent_status_route(struct device_call *c) {
+STATUS static enum status approval_agent_status_route(struct auth_device_call *c) {
     c->refused = "agent device request refused";
     c->failed = "agent device request failed";
     struct approval_machine m;
@@ -979,12 +980,12 @@ STATUS static enum status approval_agent_status_route(struct device_call *c) {
         if (approval_id_ok(id, "adr_") &&
             auth_store_get(c->d->store, auth_record_agent_device_request, id, &q, &version, &found, &c->err) !=
                 status_ok) {
-            st = device_internal(c);
+            st = auth_device_internal(c);
             break;
         }
         if (first && (!found || !str_eq(q.machine_subject, buf_str(&m.subject)))) {
             error_set(&c->err, "no such request from this machine");
-            st = device_refuse(c, 404, "not_found");
+            st = auth_device_refuse(c, 404, "not_found");
             break;
         }
         uint64_t now = platform_timer_ms();
@@ -1006,7 +1007,7 @@ STATUS static enum status approval_agent_status_route(struct device_call *c) {
 
 // The hex SHA-256 of a request's fields as Go marshals a map of strings (sorted keys): what an
 // approver's assertion carries as request_hash, written by the client's own code.
-STATUS static enum status approval_hash(struct device_call *c, const struct authclient_fields *fields,
+STATUS static enum status approval_hash(struct auth_device_call *c, const struct authclient_fields *fields,
                                         struct buf *out) {
     struct buf json;
     buf_init(&json, alloc_heap());
@@ -1018,7 +1019,7 @@ STATUS static enum status approval_hash(struct device_call *c, const struct auth
         psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len) !=
             PSA_SUCCESS) {
         error_set(&c->err, "the request couldn't be hashed");
-        st = device_internal(c);
+        st = auth_device_internal(c);
     }
     for (size_t i = 0; st == status_ok && i < len; i++) {
         buf_format(out, "%02x", digest[i]);
@@ -1029,11 +1030,11 @@ STATUS static enum status approval_hash(struct device_call *c, const struct auth
 
 // The approver: the assertion's device, one on the approver list under its own name, whose sponsor
 // is an administrator now; the sponsor into *sponsor and the device's name into c->device.
-STATUS static enum status approval_approver(struct device_call *c, yyjson_val *assertion, str audience, str hash,
+STATUS static enum status approval_approver(struct auth_device_call *c, yyjson_val *assertion, str audience, str hash,
                                             struct auth_rec_device *dev, struct auth_rec_user *sponsor) {
     struct buf dev_id;
     buf_init(&dev_id, alloc_heap());
-    enum status st = device_check_assertion(c, assertion, audience, hash, dev, &dev_id);
+    enum status st = auth_device_check_assertion(c, assertion, audience, hash, dev, &dev_id);
     bool listed = false;
     str list = buf_str(&c->d->approvers);
     while (st == status_ok && list.len > 0 && !listed) {
@@ -1048,24 +1049,24 @@ STATUS static enum status approval_approver(struct device_call *c, yyjson_val *a
     if (st == status_ok && !listed) {
         error_set(&c->err, "%.*s isn't a device that may decide approval requests", (int)dev->name.len,
                   dev->name.ptr);
-        st = device_refuse(c, 403, "not_approver");
+        st = auth_device_refuse(c, 403, "not_approver");
     }
     uint64_t version = 0;
     bool found = false;
     if (st == status_ok &&
         auth_store_get(c->d->store, auth_record_user, dev->user, sponsor, &version, &found, &c->err) != status_ok) {
-        st = device_internal(c);
+        st = auth_device_internal(c);
     }
     if (st == status_ok && (!found || !str_eq(sponsor->role, STR("admin")))) {
         error_set(&c->err, "%.*s's sponsor isn't an administrator", (int)dev->name.len, dev->name.ptr);
-        st = device_refuse(c, 403, "not_approver");
+        st = auth_device_refuse(c, 403, "not_approver");
     }
     buf_drop(&dev_id);
     return st;
 }
 
 // Nothing changed: the request was no longer pending. 409, with its status.
-static void approval_not_pending(struct device_call *c, str status) {
+static void approval_not_pending(struct auth_device_call *c, str status) {
     c->out->status = 409;
     buf_clear(&c->out->body);
     struct buf words;
@@ -1091,21 +1092,21 @@ struct approval_outcome {
 };
 
 // Decides an Azure or break-glass request still pending; *g is the request as it was read.
-STATUS static enum status approval_decide_grant(struct device_call *c, enum auth_record r, str id, bool approve,
+STATUS static enum status approval_decide_grant(struct auth_device_call *c, enum auth_record r, str id, bool approve,
                                                 str email, struct auth_rec_access_grant *g,
                                                 struct approval_outcome *o) {
-    for (size_t attempt = 0; attempt < DEVICE_TRIES; attempt++) {
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
         lang_clear(alloc_heap(), &auth_rec_access_grant_desc, g);
         *g = (struct auth_rec_access_grant){};
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, r, id, g, &version, &found, &c->err) != status_ok) {
-            return device_internal(c);
+            return auth_device_internal(c);
         }
         if (!found) {
             error_set(&c->err, r == auth_record_azure_grant ? "no Azure access request has that id"
                                                             : "no break-glass request has that id");
-            return device_refuse(c, 404, "not_found");
+            return auth_device_refuse(c, 404, "not_found");
         }
         if (!str_eq(approval_status(g, c->now), STR("pending"))) {
             *o = (struct approval_outcome){.status = approval_status(g, c->now),
@@ -1131,28 +1132,28 @@ STATUS static enum status approval_decide_grant(struct device_call *c, enum auth
         }
     }
     error_set(&c->err, "the request's record kept changing");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
 
 // Decides an agent device request still pending. Approving it makes the agent's device from the
 // request's key under the PC's sponsor (whose account must still be approved), revokes any live
 // device of that name of the sponsor's, and makes its machine account, in the one change that
 // marks the request. *q is the request as it was read; the new device's id goes in device_id.
-STATUS static enum status approval_decide_agent(struct device_call *c, str id, bool approve, str email,
+STATUS static enum status approval_decide_agent(struct auth_device_call *c, str id, bool approve, str email,
                                                 struct auth_rec_agent_device_request *q, struct buf *device_id,
                                                 struct approval_outcome *o) {
-    for (size_t attempt = 0; attempt < DEVICE_TRIES; attempt++) {
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
         lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, q);
         *q = (struct auth_rec_agent_device_request){};
         uint64_t version = 0;
         bool found = false;
         if (auth_store_get(c->d->store, auth_record_agent_device_request, id, q, &version, &found, &c->err) !=
             status_ok) {
-            return device_internal(c);
+            return auth_device_internal(c);
         }
         if (!found) {
             error_set(&c->err, "no agent device request has that id");
-            return device_refuse(c, 404, "not_found");
+            return auth_device_refuse(c, 404, "not_found");
         }
         if (!str_eq(approval_agent_status(q, c->now), STR("pending"))) {
             *o = (struct approval_outcome){.status = approval_agent_status(q, c->now)};
@@ -1167,30 +1168,30 @@ STATUS static enum status approval_decide_agent(struct device_call *c, str id, b
         bool stale = false;
         enum status st = status_ok;
         if (!approve) {
-            st = device_change(c, &put, 1, &stale);
+            st = auth_device_change(c, &put, 1, &stale);
         } else {
             str owner = approval_subject_owner(q->machine_subject);
             if (owner.len == 0) {
                 error_set(&c->err, "a home machine's token is required");
-                return device_refuse(c, 403, "not_machine");
+                return auth_device_refuse(c, 403, "not_machine");
             }
             struct auth_rec_user sponsor = {};
-            st = device_approved_user(c, owner, &sponsor);
+            st = auth_device_approved_user(c, owner, &sponsor);
             lang_clear(alloc_heap(), &auth_rec_user_desc, &sponsor);
             buf_clear(device_id);
             if (st == status_ok) {
                 st = approval_new_id(c, "dev_", APPROVAL_DEVICE_ID_BYTES, device_id);
             }
-            struct device_identity m = {};
+            struct auth_device_identity m = {};
             if (st == status_ok) {
-                st = device_identity_of(c, owner, q->agent_name, &m);
+                st = auth_device_identity_of(c, owner, q->agent_name, &m);
             }
             if (st == status_ok) {
                 next.device = buf_str(device_id);
-                st = device_enroll_try(c, owner, q->agent_name, buf_str(device_id), q->public_key_jwk, &m, &put,
+                st = auth_device_enroll_try(c, owner, q->agent_name, buf_str(device_id), q->public_key_jwk, &m, &put,
                                        &stale);
             }
-            device_identity_drop(&m);
+            auth_device_identity_drop(&m);
         }
         if (st != status_ok) {
             return st;
@@ -1201,7 +1202,7 @@ STATUS static enum status approval_decide_agent(struct device_call *c, str id, b
         }
     }
     error_set(&c->err, "the request's record kept changing");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
 
 static const struct {
@@ -1216,30 +1217,30 @@ static const struct {
 
 // POST /api/approvals/decide: { kind, id, decision, assertion } from an approver device, decided
 // as its sponsor; answered { kind, id, status, decidedBy, grantExpiresAt }.
-STATUS static enum status approval_decide(struct device_call *c) {
+STATUS static enum status approval_decide(struct auth_device_call *c) {
     c->refused = "approval decision refused";
     c->failed = "approval decision failed";
     yyjson_doc *doc = nullptr;
-    enum status st = device_body(c, &doc);
+    enum status st = auth_device_body(c, &doc);
     yyjson_val *body = st == status_ok ? yyjson_doc_get_root(doc) : nullptr;
     size_t k = sizeof approval_kinds / sizeof approval_kinds[0];
-    str kind = device_json_str(yyjson_obj_get(body, "kind"));
+    str kind = auth_device_json_str(yyjson_obj_get(body, "kind"));
     for (size_t i = 0; st == status_ok && i < sizeof approval_kinds / sizeof approval_kinds[0]; i++) {
         if (str_eq(kind, str_from(approval_kinds[i].kind))) {
             k = i;
         }
     }
-    str decision = device_json_str(yyjson_obj_get(body, "decision"));
-    str id = device_json_str(yyjson_obj_get(body, "id"));
+    str decision = auth_device_json_str(yyjson_obj_get(body, "decision"));
+    str id = auth_device_json_str(yyjson_obj_get(body, "id"));
     if (st == status_ok && k == sizeof approval_kinds / sizeof approval_kinds[0]) {
         error_set(&c->err, "kind must be \"break-glass\", \"azure-access\" or \"agent-device\"");
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     } else if (st == status_ok && !str_eq(decision, STR("approve")) && !str_eq(decision, STR("deny"))) {
         error_set(&c->err, "decision must be \"approve\" or \"deny\"");
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     } else if (st == status_ok && !approval_id_ok(id, approval_kinds[k].prefix)) {
         error_set(&c->err, "id isn't a %s request id", approval_kinds[k].kind);
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     }
     struct buf hash;
     buf_init(&hash, alloc_heap());
@@ -1317,17 +1318,17 @@ STATUS static enum status approval_decide(struct device_call *c) {
 // POST /api/approvals/give: { kind: "break-glass", session, minutes, assertion } from an approver
 // device; an approved full grant for that session on the device's own machine, at once, decided
 // by its sponsor. Answered { kind, id, status, session, grantExpiresAt }.
-STATUS static enum status approval_give(struct device_call *c) {
+STATUS static enum status approval_give(struct auth_device_call *c) {
     c->refused = "[break-glass] give refused";
     c->failed = "[break-glass] give failed";
     yyjson_doc *doc = nullptr;
-    enum status st = device_body(c, &doc);
+    enum status st = auth_device_body(c, &doc);
     yyjson_val *body = st == status_ok ? yyjson_doc_get_root(doc) : nullptr;
     struct buf session;
     buf_init(&session, alloc_heap());
-    if (st == status_ok && !str_eq(device_json_str(yyjson_obj_get(body, "kind")), STR("break-glass"))) {
+    if (st == status_ok && !str_eq(auth_device_json_str(yyjson_obj_get(body, "kind")), STR("break-glass"))) {
         error_set(&c->err, "kind must be \"break-glass\"");
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     }
     if (st == status_ok) {
         st = approval_session(c, yyjson_obj_get(body, "session"), &session);
@@ -1338,7 +1339,7 @@ STATUS static enum status approval_give(struct device_call *c) {
                             minutes < APPROVAL_MIN_MINUTES || minutes > APPROVAL_MAX_MINUTES)) {
         error_set(&c->err, "minutes must be a whole number from %lld to %lld", (long long)APPROVAL_MIN_MINUTES,
                   (long long)APPROVAL_MAX_MINUTES);
-        st = device_refuse(c, 400, "invalid_request");
+        st = auth_device_refuse(c, 400, "invalid_request");
     }
     struct buf hash, mins;
     buf_init(&hash, alloc_heap());
@@ -1383,7 +1384,7 @@ STATUS static enum status approval_give(struct device_call *c) {
         approval_put_one(c, auth_record_break_glass_grant, buf_str(&id), 0, &g, &st, &stale);
         if (st == status_ok && stale) {
             error_set(&c->err, "a new grant's id was taken");
-            st = device_internal(c);
+            st = auth_device_internal(c);
         }
     }
     if (st == status_ok) {
@@ -1413,7 +1414,7 @@ STATUS static enum status approval_give(struct device_call *c) {
     return st;
 }
 
-STATUS enum status device_approval(struct device_call *c, enum auth_device_route route) {
+STATUS enum status auth_device_approval(struct auth_device_call *c, enum auth_device_route route) {
     switch (route) {
     case auth_device_azure_request:
         return approval_grant_request(c, auth_record_azure_grant);
@@ -1439,5 +1440,5 @@ STATUS enum status device_approval(struct device_call *c, enum auth_device_route
         break;
     }
     error_set(&c->err, "no such approval route");
-    return device_internal(c);
+    return auth_device_internal(c);
 }
