@@ -347,11 +347,14 @@ Windows' Service Control Manager, `serve` runs as the service `auth` until its s
 What the house program's home-sync steps set up on upstairspc (house-program-shell, ORD-1198),
 declared for upstairspc only:
 
-- the service `auth`: `auth.exe serve --config D:\auth\config.json` from the program's folder, as
-  `NT SERVICE\auth`, with `D:\auth` and the log's folder granted to that account;
-- `D:\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
-  "http://upstairspc:9420", "bind": "0.0.0.0", "port": 9420, "signer_key": "D:\auth\signer.pem",
-  "store": "D:\auth\store", "log": "<log>", "trust": "D:\auth\trust.json"}`. The log is
+- the role `auth` in the house program's one process, as the PC's user, from
+  `D:\Programs\anvil\auth\config.json` (the root's src/main.c). Its folder is `D:\Programs\anvil\auth`,
+  in the house program's home. It was `D:\auth` until v0.1.19, but D:'s top level is Nelson's (kb
+  pc-drive-layout). converge's roles carried its signer key and store over;
+- `D:\Programs\anvil\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
+  "http://upstairspc:9420", "bind": "0.0.0.0", "port": 9420, "signer_key":
+  "D:\Programs\anvil\auth\signer.pem", "store": "D:\Programs\anvil\auth\store", "log": "<log>",
+  "trust": "D:\Programs\anvil\auth\trust.json"}`. The log is
   ix/platform's `platform_app_log_path` for "auth" (kb world-owns-every-log). The store is the
   house's records layer over that folder (`house_host` of one member) until the house's one log is
   born. The trust file names auth.romaine.life's issuer, its public keys inline (its JWKS as it
