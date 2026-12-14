@@ -13,6 +13,20 @@
       "claims": {"purpose": "machine"},
       "vouches": ["device-adopt"],
       "access": "read"
+    },
+    {
+      "name": "home-users",
+      "iss": "https://auth.romaine.life",
+      "claims": {"role": "user"},
+      "vouches": ["user-adopt"],
+      "access": "read"
+    },
+    {
+      "name": "home-admins",
+      "iss": "https://auth.romaine.life",
+      "claims": {"role": "admin"},
+      "vouches": ["user-adopt"],
+      "access": "read"
     }
   ]
 }

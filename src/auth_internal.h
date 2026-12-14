@@ -711,6 +711,7 @@ enum auth_device_route : uint8_t {
     auth_device_token,  // POST /api/auth/device/token
     auth_device_grants, // POST /api/admin/machines/grants
     auth_device_adopt,  // POST /api/auth/device/adopt (AUT-21 10c; removed with the cloud cutover)
+    auth_device_user_adopt, // POST /api/auth/user/adopt (AUT-21 10d; removed with the cloud cutover)
     // The approvals (approvals.c, piece 7): a machine's requests and their status, held open with
     // ?wait=N, the id after the path's last slash; its active grants; an approver device's decision
     // and Nelson's give.

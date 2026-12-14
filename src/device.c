@@ -1253,6 +1253,137 @@ STATUS static enum status device_adopt(struct auth_device_call *c) {
     return st;
 }
 
+// ---- a person's record from the other instance: POST /api/auth/user/adopt (AUT-21 10d)
+//
+// The owner of a device adopted here (above) takes a user record here with no person deciding:
+// their own token from auth.romaine.life, which the trust file must let vouch for "user-adopt" (its
+// grants home-users and home-admins: role user, role admin). Only a person approved there: role
+// user or admin, no device claim, not a bot's. Only the owner of a live device here: the vouch
+// can't bring in anyone else. The record's role is never looser than the cloud's: a new one takes
+// the cloud's role; one already here keeps its own unless the cloud's is lower (an admin there now
+// a user is a user here), and a role here that isn't user or admin (disabled) stays as it is.
+//
+// Interim, as adopt: removed with the cloud's C cutover (AUT-21 #22447), when sign-in at home
+// stands on its own.
+
+struct device_owned {
+    str user;
+    bool found;
+};
+
+static bool device_find_owned(void *ctx, str key, uint64_t version, const void *msg) {
+    (void)key;
+    (void)version;
+    struct device_owned *f = ctx;
+    const struct auth_rec_device *dev = msg;
+    f->found = f->found || (str_eq(dev->user, f->user) && dev->revoked_ms == 0);
+    return !f->found;
+}
+
+// A role's rank, for "never looser": admin over user over anything else.
+static int device_role_rank(str role) {
+    return str_eq(role, STR("admin")) ? 2 : str_eq(role, STR("user")) ? 1 : 0;
+}
+
+STATUS static enum status device_user_adopt(struct auth_device_call *c) {
+    yyjson_doc *doc = nullptr;
+    enum status st = auth_device_body(c, &doc);
+    yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
+    yyjson_val *token_val = body != nullptr ? yyjson_obj_get(body, "token") : nullptr;
+    if (st == status_ok && !yyjson_is_str(token_val)) {
+        error_set(&c->err, "token must be a string");
+        st = auth_device_refuse(c, 400, "invalid_request");
+    }
+    str jwt = auth_device_json_str(token_val);
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct error why;
+    if (st == status_ok && auth_peers_vouch(c->d->peers, jwt, STR("user-adopt"), &token, &why) != status_ok) {
+        error_set(&c->err, "token rejected: %s", why.text);
+        st = auth_device_refuse(c, 401, "invalid_token");
+    }
+    // The claims as signed: a person's role, approved there, and no device's or bot's token.
+    yyjson_doc *signed_claims = st == status_ok ? device_signed_claims(jwt) : nullptr;
+    yyjson_val *claims = signed_claims != nullptr ? yyjson_doc_get_root(signed_claims) : nullptr;
+    str role = auth_device_json_str(yyjson_obj_get(claims, "role"));
+    str sub = auth_device_json_str(yyjson_obj_get(claims, "sub"));
+    if (st == status_ok &&
+        (device_role_rank(role) == 0 || yyjson_obj_get(claims, "device") != nullptr ||
+         yyjson_obj_get(claims, "actorEmail") != nullptr ||
+         str_eq(auth_device_json_str(yyjson_obj_get(claims, "purpose")), STR("bot")) || sub.len == 0)) {
+        error_set(&c->err, "an approved person's own token is required");
+        st = auth_device_refuse(c, 403, "invalid_token");
+    }
+    if (st == status_ok) {
+        buf_put(&c->subject, sub);
+        struct device_owned owned = {.user = sub};
+        if (auth_store_each(c->d->store, auth_record_device, STR(""), device_find_owned, &owned, &c->err) !=
+            status_ok) {
+            st = auth_device_internal(c);
+        } else if (!owned.found) {
+            error_set(&c->err, "no device adopted here is this person's");
+            st = auth_device_refuse(c, 403, "no_device");
+        }
+    }
+    struct buf kept_role;
+    buf_init(&kept_role, alloc_heap());
+    for (size_t attempt = 0; st == status_ok && attempt <= AUTH_DEVICE_TRIES; attempt++) {
+        if (attempt == AUTH_DEVICE_TRIES) {
+            error_set(&c->err, "the person's record kept changing under the adopt");
+            st = auth_device_internal(c);
+            break;
+        }
+        struct auth_rec_user u = {};
+        uint64_t version = 0;
+        bool found = false;
+        if (auth_store_get(c->d->store, auth_record_user, sub, &u, &version, &found, &c->err) != status_ok) {
+            st = auth_device_internal(c);
+            break;
+        }
+        struct auth_rec_user fresh = {.email = auth_device_json_str(yyjson_obj_get(claims, "email")),
+                                      .name = auth_device_json_str(yyjson_obj_get(claims, "name")),
+                                      .role = role,
+                                      .apps = STR("{}"),
+                                      .created_ms = c->now * 1000,
+                                      .updated_ms = c->now * 1000};
+        struct auth_rec_user lowered = u;
+        bool change = !found;
+        if (found && device_role_rank(u.role) > device_role_rank(role)) {
+            lowered.role = role;
+            lowered.updated_ms = c->now * 1000;
+            change = true;
+        }
+        buf_clear(&kept_role);
+        buf_put(&kept_role, !found ? role : lowered.role);
+        bool stale = false;
+        if (change) {
+            struct auth_store_put put = {
+                .record = auth_record_user, .key = sub, .version = version, .msg = found ? &lowered : &fresh};
+            st = auth_device_change(c, &put, 1, &stale);
+            if (st != status_ok) {
+                st = c->status != 0 ? st : auth_device_internal(c);
+            }
+        }
+        lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
+        if (!stale) {
+            break;
+        }
+    }
+    if (st == status_ok) {
+        auth_device_log(c, logline_level_info, "user adopted", "role", buf_str(&kept_role));
+        struct auth_json j;
+        auth_json_begin(&j, &c->out->body);
+        auth_json_str(&j, "subject", sub);
+        auth_json_str(&j, "role", buf_str(&kept_role));
+        auth_json_end(&j);
+    }
+    buf_drop(&kept_role);
+    yyjson_doc_free(signed_claims);
+    auth_token_drop(&token);
+    yyjson_doc_free(doc);
+    return st;
+}
+
 // ---- grants: POST /api/admin/machines/grants
 
 static const char device_admin_sign_in[] = "recent personal administrator sign-in required";
@@ -1497,6 +1628,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
                                           [auth_device_token] = "token",
                                           [auth_device_grants] = "grants",
                                           [auth_device_adopt] = "adopt",
+                                          [auth_device_user_adopt] = "user_adopt",
                                           [auth_device_azure_request] = "request",
                                           [auth_device_azure_status] = "status",
                                           [auth_device_break_glass_request] = "request",
@@ -1520,6 +1652,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
     enum status st = route == auth_device_enroll   ? device_enroll(&c)
                      : route == auth_device_token  ? device_token(&c)
                      : route == auth_device_adopt  ? device_adopt(&c)
+                     : route == auth_device_user_adopt ? device_user_adopt(&c)
                      : route == auth_device_grants ? device_grants(&c)
                                                    : auth_device_approval(&c, route);
     if (st != status_ok) {

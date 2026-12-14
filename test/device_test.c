@@ -1320,7 +1320,11 @@ static void adopt_open(struct adopt_world *a, const char *name, bool trusted) {
     buf_format(&file,
                "{\"issuers\":[{\"iss\":\"https://cloud.example\",\"audience\":\"https://cloud.example\",\"keys\":%.*s}],"
                "\"grants\":[{\"name\":\"home-pcs\",\"iss\":\"https://cloud.example\","
-               "\"claims\":{\"purpose\":\"machine\"},\"vouches\":[\"device-adopt\"],\"access\":\"read\"}]}",
+               "\"claims\":{\"purpose\":\"machine\"},\"vouches\":[\"device-adopt\"],\"access\":\"read\"},"
+               "{\"name\":\"home-users\",\"iss\":\"https://cloud.example\",\"claims\":{\"role\":\"user\"},"
+               "\"vouches\":[\"user-adopt\"],\"access\":\"read\"},"
+               "{\"name\":\"home-admins\",\"iss\":\"https://cloud.example\",\"claims\":{\"role\":\"admin\"},"
+               "\"vouches\":[\"user-adopt\"],\"access\":\"read\"}]}",
                (int)jwks.len, jwks.ptr);
     a->peers = nullptr;
     if (trusted && (platform_file_write(buf_str(&a->trust_path), buf_str(&file), &err) != status_ok ||
@@ -1513,5 +1517,204 @@ TEST(without_a_trust_file_nothing_is_adopted) {
     buf_drop(&r.body);
     buf_drop(&jwt);
     machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+// ---- a person's record from the other instance (AUT-21 10d) --------------------------------------
+
+// A person's token as the other instance signs one: sub and role, and extra claims after.
+static void person_token(struct auth_signer *s, const char *sub, const char *role, const struct auth_pair *extra,
+                         size_t count, struct buf *out) {
+    struct auth_pair claims[5] = {
+        {STR("role"), str_from(role)}, {STR("email"), STR("ada@example.com")}, {STR("name"), STR("Ada")}};
+    for (size_t i = 0; i < count; i++) {
+        claims[3 + i] = extra[i];
+    }
+    buf_init(out, alloc_heap());
+    int64_t exp = 0;
+    struct error err;
+    (void)auth_signer_sign_json(s, str_from(sub), cloud_iss, 3600, claims, 3 + count, nullptr, 0, out, &exp, &err);
+}
+
+static void user_adopt(struct world *w, str token, struct reply *r) {
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    buf_format(&body, "{\"token\":\"%.*s\"}", (int)token.len, token.ptr);
+    call(w, auth_device_user_adopt, STR(""), buf_str(&body), r);
+    buf_drop(&body);
+}
+
+// Adopts nelsonpc for owner, with key k.
+static void adopt_pc(struct adopt_world *a, const struct machine_key *k, const char *owner, struct buf *id) {
+    struct buf jwt, kid;
+    cloud_token(a->cloud, "machine", owner, "nelsonpc", &jwt);
+    buf_init(&kid, alloc_heap());
+    buf_format(&kid, "device:%s/nelsonpc", owner);
+    struct reply r;
+    adopt(&a->w, buf_str(&jwt), k, k, buf_str(&kid).ptr, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_init(id, alloc_heap());
+    member(&r, "device_id", id);
+    buf_drop(&r.body);
+    buf_drop(&kid);
+    buf_drop(&jwt);
+}
+
+static void home_role(struct world *w, const char *id, struct buf *out) {
+    struct auth_rec_user u = {};
+    uint64_t version = 0;
+    bool found = false;
+    struct error err;
+    buf_clear(out);
+    if (auth_store_get(w->store, auth_record_user, str_from(id), &u, &version, &found, &err) == status_ok && found) {
+        buf_put(out, u.role);
+    }
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
+}
+
+TEST(a_devices_owner_approved_there_is_a_user_here_and_its_device_gets_tokens) {
+    struct adopt_world a;
+    adopt_open(&a, "user-adopt", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id;
+    adopt_pc(&a, &k, "u1", &id);
+    struct buf jwt;
+    person_token(a.cloud, "u1", "user", nullptr, 0, &jwt);
+    struct reply r;
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf v;
+    buf_init(&v, alloc_heap());
+    member(&r, "role", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("user"));
+    buf_drop(&r.body);
+    home_role(&a.w, "u1", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("user"));
+    // The device's key now gets this instance's tokens.
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "j-ua"}, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    // Again changes nothing.
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    buf_drop(&v);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(a_role_here_is_never_looser_than_the_clouds) {
+    struct adopt_world a;
+    adopt_open(&a, "user-adopt-role", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id, jwt, v;
+    adopt_pc(&a, &k, "u1", &id);
+    buf_init(&v, alloc_heap());
+    struct reply r;
+    // An admin here who is a user there is a user here.
+    put_user(&a.w, "u1", "admin", "{}");
+    person_token(a.cloud, "u1", "user", nullptr, 0, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    home_role(&a.w, "u1", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("user"));
+    // An admin there doesn't raise a user here.
+    person_token(a.cloud, "u1", "admin", nullptr, 0, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    member(&r, "role", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("user"));
+    buf_drop(&r.body);
+    // Disabled here stays disabled.
+    put_user(&a.w, "u1", "disabled", "{}");
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    home_role(&a.w, "u1", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("disabled"));
+    buf_drop(&jwt);
+    buf_drop(&v);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(user_adopt_refuses_a_forged_token_another_kind_and_a_person_with_no_device_here) {
+    struct adopt_world a;
+    adopt_open(&a, "user-adopt-refused", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id, jwt, v;
+    adopt_pc(&a, &k, "u1", &id);
+    buf_init(&v, alloc_heap());
+    struct reply r;
+
+    // Forged: the cloud's issuer, another key.
+    struct auth_signer *forger = nullptr;
+    struct error err;
+    CHECK_EQ(auth_signer_generate(cloud_iss, 2048, &forger, &err), status_ok);
+    auth_signer_set_clock(forger, test_clock, nullptr);
+    person_token(forger, "u1", "admin", nullptr, 0, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    auth_signer_free(forger);
+
+    // The wrong kind: a machine's token (role service) vouches for no user.
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    // A bot's, and a device's person token, are no person's own.
+    person_token(a.cloud, "u1", "user", &(struct auth_pair){STR("purpose"), STR("bot")}, 1, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 403U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    person_token(a.cloud, "u1", "user", &(struct auth_pair){STR("device"), STR("nelsonpc")}, 1, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 403U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+
+    // Approved there, but owning no device here.
+    person_token(a.cloud, "u2", "admin", nullptr, 0, &jwt);
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "no_device"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    home_role(&a.w, "u2", &v);
+    CHECK_EQ(v.len, (size_t)0);
+    home_role(&a.w, "u1", &v);
+    CHECK_EQ(v.len, (size_t)0);
+
+    buf_drop(&v);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(without_a_trust_file_no_user_is_adopted) {
+    struct adopt_world a;
+    adopt_open(&a, "user-adopt-untrusted", false);
+    struct buf jwt;
+    person_token(a.cloud, "u1", "user", nullptr, 0, &jwt);
+    struct reply r;
+    user_adopt(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
     adopt_close(&a);
 }

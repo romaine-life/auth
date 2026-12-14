@@ -363,8 +363,9 @@ declared for upstairspc only:
 - the trust file, written whole each release by `romaine-auth trust --write FILE` from the one built
   into the program (`release/trust.json`), as `source access --write` writes source's: nobody edits
   it by hand. It names auth.romaine.life's issuer, its public keys inline (its JWKS as it stands),
-  and what its tokens may vouch for here. Its one grant so far, `home-pcs` (10c), lets a cloud
-  machine token (`purpose: machine`) vouch for `device-adopt`; the moves 10d to 10f add theirs. When
+  and what its tokens may vouch for here. Its grants: `home-pcs` (10c) lets a cloud
+  machine token (`purpose: machine`) vouch for `device-adopt`; `home-users` and `home-admins` (10d)
+  let a person's token (`role` user, admin) vouch for `user-adopt`; 10e and 10f add theirs. When
   the cloud's key changes, a new release carries its new key set;
 - the signer key `D:\Programs\anvil\auth\signer.pem`, made once and never again: a new key would leave every
   holder of a token from the old one unable to check it;
@@ -391,6 +392,15 @@ nelsonpc; an agent device isn't adopted. It answers as enroll does (`device_id`,
 device record and the machine's account and gives no access: a token for it still needs its owner
 to be an approved user here. The route is interim: the PCs hold a registration at each instance
 until the cloud's C cutover (AUT-21 #22447), which removes it.
+
+The owner of a device adopted here takes their user record the same way, by `POST
+/api/auth/user/adopt` (AUT-21 10d): `token`, their own token from auth.romaine.life, which the
+trust file's `home-users` and `home-admins` grants let vouch for `user-adopt`. Only a person
+approved there (role `user` or `admin`, no `device` claim, not a bot's or a service's token) who
+owns a live device here; anyone else is refused (`no_device`). The role here is never looser than
+the cloud's: a new record takes the cloud's role, a record already here is lowered to it when the
+cloud's is lower and is never raised, and a role here that is neither (a disabled account) stays.
+It answers `subject` and `role`. Interim, as adopt: the cloud's C cutover removes it.
 
 Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
 never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is
