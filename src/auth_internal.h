@@ -633,8 +633,9 @@ struct auth_sshca;
 STATUS enum status auth_sshca_read(str pem, struct auth_sshca **out, struct error *err);
 // Wipes the key and gives back the memory.
 void auth_sshca_free(struct auth_sshca *ca);
-// What a host trusts, appended: "ssh-ed25519 <base64> auth.romaine.life-ssh-ca".
-void auth_sshca_public_line(const struct auth_sshca *ca, struct buf *out);
+// What a host trusts, appended: "ssh-ed25519 <base64> <name>-ssh-ca", its name issuer's without
+// the scheme, each / a - (auth.romaine.life-ssh-ca; ix.romaine.life-auth-ssh-ca).
+void auth_sshca_public_line(const struct auth_sshca *ca, str issuer, struct buf *out);
 
 struct auth_sshca_request {
     const uint8_t *user_key; // the 32 bytes of the ed25519 key the certificate is for

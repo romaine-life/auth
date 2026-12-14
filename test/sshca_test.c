@@ -24,9 +24,16 @@ TEST(the_ca_key_is_read_from_pkcs8_and_published_as_a_host_trusts_it) {
     CHECK_EQ(auth_sshca_read(str_from(rfc8410_pem), &ca, &err), status_ok);
     struct buf line;
     buf_init(&line, alloc_heap());
-    auth_sshca_public_line(ca, &line);
+    auth_sshca_public_line(ca, STR("https://auth.romaine.life"), &line);
     CHECK(str_starts_with(buf_str(&line), STR("ssh-ed25519 ")));
     CHECK(str_ends_with(buf_str(&line), STR(" auth.romaine.life-ssh-ca")));
+    // Home's, named for its issuer (AUT-21 Ruling 6), the same key text before the name.
+    struct buf home;
+    buf_init(&home, alloc_heap());
+    auth_sshca_public_line(ca, STR("https://ix.romaine.life/auth"), &home);
+    CHECK(str_ends_with(buf_str(&home), STR(" ix.romaine.life-auth-ssh-ca")));
+    CHECK(str_starts_with(buf_str(&home), str_slice(buf_str(&line), 0, line.len - STR(" auth.romaine.life-ssh-ca").len)));
+    buf_drop(&home);
     uint8_t key[32];
     str rest = {};
     CHECK_EQ(auth_parse_authorized_key(buf_str(&line), key, &rest), auth_key_ed25519);

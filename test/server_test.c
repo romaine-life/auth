@@ -511,7 +511,7 @@ TEST(the_ssh_ca_is_published_when_configured_and_a_missing_key_stops_the_server)
     CHECK_EQ(a.status, 200U);
     CHECK_STR_EQ(buf_str(&a.body),
                  STR("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBm/RAlphM3+hUG6wWfcO5bIUIaqMLa2ywxcOK1wMWbh "
-                     "auth.romaine.life-ssh-ca\n"));
+                     "auth.example-ssh-ca\n"));
     auth_server_free(s);
 
     auth_server_answer_drop(&a);

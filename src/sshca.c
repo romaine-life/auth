@@ -99,13 +99,25 @@ static void sshca_key_blob(struct buf *out, const uint8_t key[32]) {
     sshca_string(out, (str){(const char *)key, 32});
 }
 
-void auth_sshca_public_line(const struct auth_sshca *ca, struct buf *out) {
+void auth_sshca_public_line(const struct auth_sshca *ca, str issuer, struct buf *out) {
     struct buf blob;
     buf_init(&blob, alloc_heap());
     sshca_key_blob(&blob, ca->public_key);
     buf_put(out, STR("ssh-ed25519 "));
     auth_base64_put(out, buf_str(&blob), false);
-    buf_put(out, STR(" auth.romaine.life-ssh-ca"));
+    // Named for its instance: the issuer without its scheme, each / a -, then -ssh-ca
+    // (auth.romaine.life-ssh-ca; home's ix.romaine.life-auth-ssh-ca), so a host trusting both CAs
+    // (AUT-21 Ruling 6) tells their lines apart.
+    buf_put_byte(out, ' ');
+    str name = issuer;
+    size_t scheme = str_find(name, STR("://"));
+    if (scheme < name.len) {
+        name = str_slice(name, scheme + 3, SIZE_MAX);
+    }
+    for (size_t i = 0; i < name.len; i++) {
+        buf_put_byte(out, name.ptr[i] == '/' ? '-' : (uint8_t)name.ptr[i]);
+    }
+    buf_put(out, STR("-ssh-ca"));
     buf_drop(&blob);
 }
 

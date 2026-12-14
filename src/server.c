@@ -962,7 +962,7 @@ static void server_route(struct auth_server *s, const struct auth_server_request
             out->status = 404;
             buf_put(&out->body, STR("SSH CA not configured"));
         } else {
-            auth_sshca_public_line(s->ssh_ca, &out->body);
+            auth_sshca_public_line(s->ssh_ca, buf_str(&s->config.issuer), &out->body);
             buf_put_byte(&out->body, '\n');
         }
     } else {
