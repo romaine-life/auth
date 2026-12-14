@@ -1151,6 +1151,44 @@ STATUS static enum status device_token(struct auth_device_call *c) {
     return st;
 }
 
+// The machine token jwt from the other instance, vouched for "device-adopt" into token, and the
+// device it names: owner and name, the subject's middle and its device claim. The owner is the
+// subject's middle, device:<owner>/<name>: the machine token carries no owner_sub (auth-service
+// machineTokenInput; only its source token does). An agent device is refused: it is enrolled on an
+// administrator's approval, never adopted.
+STATUS static enum status device_vouched_machine(struct auth_device_call *c, str jwt, struct auth_token *token,
+                                                 str *owner, str *name) {
+    struct error why;
+    if (auth_peers_vouch(c->d->peers, jwt, STR("device-adopt"), token, &why) != status_ok) {
+        error_set(&c->err, "token rejected: %s", why.text);
+        return auth_device_refuse(c, 401, "invalid_token");
+    }
+    str sub = {};
+    if (!auth_token_claim(token, STR("sub"), &sub) || !auth_token_claim(token, STR("device"), name) ||
+        !device_name_ok(*name)) {
+        error_set(&c->err, "the token names no device");
+        return auth_device_refuse(c, 403, "invalid_token");
+    }
+    str tail = str_slice(sub, sub.len > name->len ? sub.len - name->len - 1 : 0, SIZE_MAX);
+    bool shaped = str_starts_with(sub, STR("device:")) && sub.len > 7 + 1 + name->len && tail.ptr[0] == '/' &&
+                  str_eq(str_slice(tail, 1, SIZE_MAX), *name);
+    *owner = shaped ? str_slice(sub, 7, sub.len - 7 - 1 - name->len) : (str){};
+    if (owner->len == 0 || str_find(*owner, STR("/")) != owner->len) {
+        error_set(&c->err, "the token's subject isn't its device's");
+        return auth_device_refuse(c, 403, "invalid_token");
+    }
+    if (str_starts_with(*name, STR("agent-"))) {
+        error_set(&c->err, "an agent device isn't adopted: it is enrolled on an administrator's approval");
+        return auth_device_refuse(c, 403, "invalid_request");
+    }
+    return status_ok;
+}
+
+// Written after the grants route, below: the machine subject's SSH grants made the ones in the
+// vouched machine token jwt (AUT-21 Ruling 5), its apps appended to apps.
+STATUS static enum status device_grants_mirror(struct auth_device_call *c, str subject, str owner, str jwt,
+                                               struct buf *apps);
+
 // ---- adopt: POST /api/auth/device/adopt (AUT-21 10c)
 //
 // A PC the other instance (auth.romaine.life) already knows takes a device record here with no
@@ -1176,36 +1214,14 @@ STATUS static enum status device_adopt(struct auth_device_call *c) {
     }
     struct auth_token token;
     auth_token_init(&token, alloc_heap());
-    struct error why;
-    if (st == status_ok &&
-        auth_peers_vouch(c->d->peers, auth_device_json_str(token_val), STR("device-adopt"), &token, &why) !=
-            status_ok) {
-        error_set(&c->err, "token rejected: %s", why.text);
-        st = auth_device_refuse(c, 401, "invalid_token");
-    }
-    str sub = {};
-    str name = {};
-    if (st == status_ok && (!auth_token_claim(&token, STR("sub"), &sub) ||
-                            !auth_token_claim(&token, STR("device"), &name) || !device_name_ok(name))) {
-        error_set(&c->err, "the token names no device");
-        st = auth_device_refuse(c, 403, "invalid_token");
-    }
-    // The owner is the subject's middle, device:<owner>/<name>: the machine token carries no
-    // owner_sub (auth-service machineTokenInput; only its source token does).
     str owner = {};
+    str name = {};
+    str sub = {};
     if (st == status_ok) {
-        str tail = str_slice(sub, sub.len > name.len ? sub.len - name.len - 1 : 0, SIZE_MAX);
-        bool shaped = str_starts_with(sub, STR("device:")) && sub.len > 7 + 1 + name.len && tail.ptr[0] == '/' &&
-                      str_eq(str_slice(tail, 1, SIZE_MAX), name);
-        owner = shaped ? str_slice(sub, 7, sub.len - 7 - 1 - name.len) : (str){};
-        if (owner.len == 0 || str_find(owner, STR("/")) != owner.len) {
-            error_set(&c->err, "the token's subject isn't its device's");
-            st = auth_device_refuse(c, 403, "invalid_token");
-        }
+        st = device_vouched_machine(c, auth_device_json_str(token_val), &token, &owner, &name);
     }
-    if (st == status_ok && str_starts_with(name, STR("agent-"))) {
-        error_set(&c->err, "an agent device isn't adopted: it is enrolled on an administrator's approval");
-        st = auth_device_refuse(c, 403, "invalid_request");
+    if (st == status_ok) {
+        (void)auth_token_claim(&token, STR("sub"), &sub);
     }
     struct buf jwk;
     buf_init(&jwk, alloc_heap());
@@ -1233,6 +1249,13 @@ STATUS static enum status device_adopt(struct auth_device_call *c) {
         buf_put(&c->subject, buf_str(&m.id));
         st = device_enroll_write(c, owner, name, buf_str(&id), buf_str(&jwk), &m);
     }
+    // Its SSH grants, the cloud's (AUT-21 Ruling 5); the device step keeps them so (below).
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    if (st == status_ok) {
+        st = device_grants_mirror(c, buf_str(&m.id), owner, auth_device_json_str(token_val), &apps);
+    }
+    buf_drop(&apps);
     if (st == status_ok) {
         auth_device_log(c, logline_level_info, "device adopted", "id", buf_str(&id));
         struct auth_json j;
@@ -1548,6 +1571,35 @@ STATUS static enum status device_grants_apps(struct auth_device_call *c, str sub
     return st;
 }
 
+// The machine's account, subject, read at version into machine, given apps and written; read again
+// when it changed since. machine holds what was last read, which the caller clears.
+STATUS static enum status device_grants_write(struct auth_device_call *c, str subject, str apps,
+                                              struct auth_rec_user *machine, uint64_t version) {
+    enum status st = status_ok;
+    for (size_t attempt = 0; st == status_ok; attempt++) {
+        // The record owns what it read; apps is lent for the write and the record's own put back.
+        str kept = machine->apps;
+        machine->apps = apps;
+        machine->updated_ms = c->now * 1000;
+        struct auth_store_put put = {.record = auth_record_user, .key = subject, .version = version, .msg = machine};
+        bool stale = false;
+        st = auth_device_change(c, &put, 1, &stale);
+        machine->apps = kept;
+        if (st != status_ok || !stale) {
+            break;
+        }
+        lang_clear(alloc_heap(), &auth_rec_user_desc, machine);
+        *machine = (struct auth_rec_user){};
+        if (attempt + 1 == AUTH_DEVICE_TRIES) {
+            error_set(&c->err, "the machine's account kept changing");
+            st = auth_device_internal(c);
+        } else {
+            st = device_grants_machine(c, subject, machine, &version);
+        }
+    }
+    return st;
+}
+
 // An administrator sets a machine's grants: its apps, replaced whole. ix/auth's own client sends it
 // (romaine-auth machine grants, auth_set_machine_grants).
 STATUS static enum status device_grants(struct auth_device_call *c) {
@@ -1586,26 +1638,8 @@ STATUS static enum status device_grants(struct auth_device_call *c) {
     if (st == status_ok) {
         st = device_grants_apps(c, subject, yyjson_obj_get(body, "apps"), &apps);
     }
-    for (size_t attempt = 0; st == status_ok; attempt++) {
-        // The record owns what it read; apps is lent for the write and the record's own put back.
-        str kept = machine.apps;
-        machine.apps = buf_str(&apps);
-        machine.updated_ms = c->now * 1000;
-        struct auth_store_put put = {.record = auth_record_user, .key = subject, .version = version, .msg = &machine};
-        bool stale = false;
-        st = auth_device_change(c, &put, 1, &stale);
-        machine.apps = kept;
-        if (st != status_ok || !stale) {
-            break;
-        }
-        lang_clear(alloc_heap(), &auth_rec_user_desc, &machine);
-        machine = (struct auth_rec_user){};
-        if (attempt + 1 == AUTH_DEVICE_TRIES) {
-            error_set(&c->err, "the machine's account kept changing");
-            st = auth_device_internal(c);
-        } else {
-            st = device_grants_machine(c, subject, &machine, &version);
-        }
+    if (st == status_ok) {
+        st = device_grants_write(c, subject, buf_str(&apps), &machine, version);
     }
     if (st == status_ok) {
         auth_device_log(c, logline_level_info, "machine grants updated", "administrator", sponsor.email);
@@ -1622,6 +1656,124 @@ STATUS static enum status device_grants(struct auth_device_call *c) {
     return st;
 }
 
+// ---- the cloud's grants, mirrored: POST /api/auth/device/grants (AUT-21 10e, Ruling 5)
+//
+// An adopted machine's SSH grants (apps.ssh) are the cloud's, never its own, and no administrator
+// sets them here: adopt copies them from the machine token it vouches for, and every converge run
+// sends that token here again, which writes them over this machine's, removals included. The body
+// is {token}: the cloud's word, vouched for "device-adopt", naming a machine adopted here. It needs
+// no assertion: replayed, it only writes what the cloud says. The grants are read from the token's
+// own payload, the text whose signature the vouch checked (the vouch's claims are flattened).
+// Interim, as adopt: removed with the cloud's C cutover (AUT-21 #22447).
+
+// The vouched token jwt's SSH grants, its apps.ssh, as JSON appended to out: [] when it names none.
+STATUS static enum status device_cloud_ssh(struct auth_device_call *c, str jwt, struct buf *out) {
+    size_t dot = str_find(jwt, STR("."));
+    str rest = dot < jwt.len ? str_slice(jwt, dot + 1, SIZE_MAX) : STR("");
+    str payload = str_slice(rest, 0, str_find(rest, STR(".")));
+    struct buf json;
+    buf_init(&json, alloc_heap());
+    yyjson_doc *doc = nullptr;
+    if (auth_base64_decode(payload, true, &json)) {
+        yyjson_alc alc;
+        auth_yyjson_alc(&alc);
+        doc = yyjson_read_opts((char *)json.ptr, json.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+    }
+    yyjson_val *root = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
+    yyjson_val *apps = yyjson_is_obj(root) ? yyjson_obj_get(root, "apps") : nullptr;
+    yyjson_val *ssh = yyjson_is_obj(apps) ? yyjson_obj_get(apps, "ssh") : nullptr;
+    enum status st = status_ok;
+    if (!yyjson_is_obj(root) || (apps != nullptr && !yyjson_is_obj(apps)) || (ssh != nullptr && !yyjson_is_arr(ssh))) {
+        error_set(&c->err, "the token's apps aren't an object with an ssh list");
+        st = auth_device_refuse(c, 403, "invalid_token");
+    } else if (ssh == nullptr) {
+        buf_put(out, STR("[]"));
+    } else {
+        auth_json_write_value(out, ssh);
+    }
+    yyjson_doc_free(doc);
+    buf_drop(&json);
+    return st;
+}
+
+STATUS static enum status device_grants_mirror(struct auth_device_call *c, str subject, str owner, str jwt,
+                                               struct buf *apps) {
+    // The account's apps as a new one's (auth_device_machine_record), its ssh the cloud's.
+    struct buf whole;
+    buf_init(&whole, alloc_heap());
+    buf_put(&whole, STR("{\"fzt\":{\"owner_sub\":"));
+    auth_json_string(&whole, owner);
+    buf_put(&whole, STR("},\"ssh\":"));
+    enum status st = device_cloud_ssh(c, jwt, &whole);
+    buf_put_byte(&whole, '}');
+    yyjson_doc *doc = nullptr;
+    if (st == status_ok) {
+        yyjson_alc alc;
+        auth_yyjson_alc(&alc);
+        doc = yyjson_read_opts((char *)whole.ptr, whole.len, YYJSON_READ_NOFLAG, &alc, nullptr);
+        // Checked as an administrator's would be: each grant one the certificate route would issue.
+        st = device_grants_apps(c, subject, yyjson_doc_get_root(doc), apps);
+    }
+    struct auth_rec_user machine = {};
+    uint64_t version = 0;
+    if (st == status_ok) {
+        st = device_grants_machine(c, subject, &machine, &version);
+    }
+    if (st == status_ok && !str_eq(machine.apps, buf_str(apps))) {
+        st = device_grants_write(c, subject, buf_str(apps), &machine, version);
+        if (st == status_ok) {
+            auth_device_log(c, logline_level_info, "machine grants mirrored", "subject", subject);
+        }
+    }
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &machine);
+    yyjson_doc_free(doc);
+    buf_drop(&whole);
+    return st;
+}
+
+STATUS static enum status device_grants_from_cloud(struct auth_device_call *c) {
+    yyjson_doc *doc = nullptr;
+    enum status st = auth_device_body(c, &doc);
+    yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
+    yyjson_val *token_val = body != nullptr ? yyjson_obj_get(body, "token") : nullptr;
+    if (st == status_ok && !yyjson_is_str(token_val)) {
+        error_set(&c->err, "token must be a string");
+        st = auth_device_refuse(c, 400, "invalid_request");
+    }
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    str owner = {};
+    str name = {};
+    if (st == status_ok) {
+        st = device_vouched_machine(c, auth_device_json_str(token_val), &token, &owner, &name);
+    }
+    struct auth_device_identity m = {};
+    if (st == status_ok) {
+        buf_put(&c->device, name);
+        st = auth_device_identity_of(c, owner, name, &m);
+    }
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    if (st == status_ok) {
+        buf_put(&c->subject, buf_str(&m.id));
+        st = device_grants_mirror(c, buf_str(&m.id), owner, auth_device_json_str(token_val), &apps);
+    }
+    if (st == status_ok) {
+        struct auth_json j;
+        auth_json_begin(&j, &c->out->body);
+        auth_json_str(&j, "subject", buf_str(&m.id));
+        auth_json_raw(&j, "apps", buf_str(&apps));
+        auth_json_end(&j);
+    }
+    if (m.id.a != nullptr) {
+        auth_device_identity_drop(&m);
+    }
+    buf_drop(&apps);
+    auth_token_drop(&token);
+    yyjson_doc_free(doc);
+    return st;
+}
+
 void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, const struct auth_server_request *req,
                          struct auth_server_answer *out) {
     static const char *const actions[] = {[auth_device_enroll] = "enroll",
@@ -1629,6 +1781,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
                                           [auth_device_grants] = "grants",
                                           [auth_device_adopt] = "adopt",
                                           [auth_device_user_adopt] = "user_adopt",
+                                          [auth_device_grants_mirror] = "grants_mirror",
                                           [auth_device_azure_request] = "request",
                                           [auth_device_azure_status] = "status",
                                           [auth_device_break_glass_request] = "request",
@@ -1653,6 +1806,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
                      : route == auth_device_token  ? device_token(&c)
                      : route == auth_device_adopt  ? device_adopt(&c)
                      : route == auth_device_user_adopt ? device_user_adopt(&c)
+                     : route == auth_device_grants_mirror ? device_grants_from_cloud(&c)
                      : route == auth_device_grants ? device_grants(&c)
                                                    : auth_device_approval(&c, route);
     if (st != status_ok) {

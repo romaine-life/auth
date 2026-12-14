@@ -402,6 +402,15 @@ the cloud's: a new record takes the cloud's role, a record already here is lower
 cloud's is lower and is never raised, and a role here that is neither (a disabled account) stays.
 It answers `subject` and `role`. Interim, as adopt: the cloud's C cutover removes it.
 
+An adopted machine's SSH grants (`apps.ssh`) are the cloud's, never its own (AUT-21 Ruling 5):
+adopt copies them from the machine token it vouches for, and `POST /api/auth/device/grants` with
+`{token}`, the machine's current token from auth.romaine.life vouched for `device-adopt`, writes
+them over the machine's here, removals included. converge's device step sends it every run. It
+needs no assertion, since replayed it only writes what the cloud says, and it reads the grants from
+the token's own payload. Each grant is checked as an administrator's would be. Grants are edited in
+one place, the cloud, and no administrator sets them here. It answers `subject` and `apps`.
+Interim, as adopt.
+
 Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
 never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is
 then a change to the trust file on both sides.

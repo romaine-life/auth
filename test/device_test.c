@@ -1718,3 +1718,155 @@ TEST(without_a_trust_file_no_user_is_adopted) {
     buf_drop(&jwt);
     adopt_close(&a);
 }
+
+// ---- the cloud's grants, mirrored (AUT-21 10e, Ruling 5): adopt copies the vouched machine
+// token's SSH grants, and POST /api/auth/device/grants makes them the cloud's again each run.
+
+// cloud_token's, carrying apps (a JSON object) as the cloud's machine token does.
+static void cloud_token_apps(struct auth_signer *s, const char *owner, const char *name, const char *apps,
+                             struct buf *out) {
+    struct buf sub;
+    buf_init(&sub, alloc_heap());
+    buf_format(&sub, "device:%s/%s", owner, name);
+    struct auth_pair claims[] = {
+        {STR("purpose"), STR("machine")}, {STR("device"), str_from(name)}, {STR("role"), STR("service")}};
+    struct auth_pair json[] = {{STR("apps"), str_from(apps)}};
+    buf_init(out, alloc_heap());
+    int64_t exp = 0;
+    struct error err;
+    (void)auth_signer_sign_json(s, buf_str(&sub), cloud_iss, 900, claims, sizeof claims / sizeof claims[0], json, 1,
+                                out, &exp, &err);
+    buf_drop(&sub);
+}
+
+static void home_apps(struct world *w, const char *subject, struct buf *out) {
+    struct auth_rec_user u = {};
+    uint64_t version = 0;
+    bool found = false;
+    struct error err;
+    buf_clear(out);
+    if (auth_store_get(w->store, auth_record_user, str_from(subject), &u, &version, &found, &err) == status_ok &&
+        found) {
+        buf_put(out, u.apps);
+    }
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
+}
+
+static void mirror(struct world *w, str token, struct reply *r) {
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    buf_format(&body, "{\"token\":\"%.*s\"}", (int)token.len, token.ptr);
+    call(w, auth_device_grants_mirror, STR(""), buf_str(&body), r);
+    buf_drop(&body);
+}
+
+TEST(an_adopted_machines_ssh_grants_are_the_clouds_removals_included) {
+    struct adopt_world a;
+    adopt_open(&a, "grants-mirror", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwt;
+    cloud_token_apps(a.cloud, "u1", "nelsonpc",
+                     "{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[{\"target\":\"upstairspc\",\"user\":\"nelson\"}]}", &jwt);
+    struct reply r;
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    // Adopt copied them.
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    home_apps(&a.w, "device:u1/nelsonpc", &apps);
+    CHECK_STR_EQ(buf_str(&apps),
+                 STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[{\"target\":\"upstairspc\",\"user\":\"nelson\"}]}"));
+    buf_drop(&jwt);
+
+    // The cloud grants another: mirrored, both.
+    cloud_token_apps(a.cloud, "u1", "nelsonpc",
+                     "{\"ssh\":[{\"target\":\"upstairspc\",\"user\":\"nelson\"},{\"target\":\"treadmill\",\"user\":"
+                     "\"nelson\"}]}",
+                     &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    home_apps(&a.w, "device:u1/nelsonpc", &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[{\"target\":\"upstairspc\",\"user\":"
+                                     "\"nelson\"},{\"target\":\"treadmill\",\"user\":\"nelson\"}]}"));
+    // Sent again (a replay, or the next run): the same.
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+
+    // The cloud takes them all away: so does home. The owner here stays the token's.
+    cloud_token_apps(a.cloud, "u1", "nelsonpc", "{\"fzt\":{\"owner_sub\":\"someone-else\"}}", &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    home_apps(&a.w, "device:u1/nelsonpc", &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[]}"));
+    buf_drop(&jwt);
+
+    // A grant the certificate route wouldn't issue is refused, and nothing changes.
+    cloud_token_apps(a.cloud, "u1", "nelsonpc", "{\"ssh\":[{\"target\":\"UPSTAIRS PC\",\"user\":\"nelson\"}]}", &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 400U);
+    buf_drop(&r.body);
+    home_apps(&a.w, "device:u1/nelsonpc", &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[]}"));
+    buf_drop(&jwt);
+
+    buf_drop(&apps);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(grants_mirror_refuses_a_forged_token_a_machine_not_adopted_and_an_agent) {
+    struct adopt_world a;
+    adopt_open(&a, "grants-mirror-refused", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf id;
+    adopt_pc(&a, &k, "u1", &id);
+    const char *grant = "{\"ssh\":[{\"target\":\"upstairspc\",\"user\":\"nelson\"}]}";
+    struct reply r;
+    // Signed by a key the trust file doesn't name.
+    struct auth_signer *forger = nullptr;
+    struct error err;
+    (void)auth_signer_generate(cloud_iss, 2048, &forger, &err);
+    auth_signer_set_clock(forger, test_clock, nullptr);
+    struct buf jwt;
+    cloud_token_apps(forger, "u1", "nelsonpc", grant, &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    // A machine the cloud knows but this instance never adopted.
+    cloud_token_apps(a.cloud, "u1", "treadmill", grant, &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 404U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    // Another owner's machine of the same name.
+    cloud_token_apps(a.cloud, "u2", "nelsonpc", grant, &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 404U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    // An agent's device is never adopted, nor mirrored.
+    cloud_token_apps(a.cloud, "u1", "agent-x", grant, &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 403U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    // None of these touched nelsonpc's.
+    struct buf apps;
+    buf_init(&apps, alloc_heap());
+    home_apps(&a.w, "device:u1/nelsonpc", &apps);
+    CHECK_STR_EQ(buf_str(&apps), STR("{\"fzt\":{\"owner_sub\":\"u1\"},\"ssh\":[]}"));
+    buf_drop(&apps);
+    auth_signer_free(forger);
+    buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
