@@ -337,7 +337,8 @@ tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in onc
 At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
 own: the program routes the name `auth` to `auth_run`, and the release tool deploys it to both PCs
 with the rest. It serves on upstairspc at the root of its own listener, port 9420, with the issuer
-`https://ix.romaine.life/auth` and the public URL `http://upstairspc:9420` (AUT-21). The issuer is
+`https://ix.romaine.life/auth` and the public URL `http://upstairspc.taileb0dfc.ts.net:9420`,
+upstairspc's name on the tailnet (AUT-21). The issuer is
 the tokens' `iss` alone: an identifier, never fetched or resolved. Every address auth gives a
 browser or client (discovery's endpoints, sign-in's redirect_uri, `/cli`, the approval pages'
 links, the assertions' URLs, the session cookie's Secure) comes from `public_url`. Started by
@@ -352,7 +353,7 @@ declared for upstairspc only:
   in the house program's home. It was `D:\auth` until v0.1.19, but D:'s top level is Nelson's (kb
   pc-drive-layout). converge's roles carried its signer key and store over;
 - `D:\Programs\anvil\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
-  "http://upstairspc:9420", "bind": "0.0.0.0", "port": 9420, "signer_key":
+  "http://upstairspc.taileb0dfc.ts.net:9420", "bind": "0.0.0.0", "port": 9420, "signer_key":
   "D:\Programs\anvil\auth\signer.pem", "store": "D:\Programs\anvil\auth\store",
   "trust": "D:\Programs\anvil\auth\trust.json"}`. It names no `log`: in the house program auth's
   lines go to the program's log (kb world-owns-every-log), and a role's config that names one is
@@ -372,9 +373,12 @@ declared for upstairspc only:
 
 Nothing outside the house calls it: its clients are the PCs, sessions, SSH certificates and
 source's tokens, and it works with no internet (kb auth-one-c-program-two-deployments). So it is
-not behind ix.romaine.life's front door. Clients reach it at its configured address on upstairspc,
-port 9420, never through public DNS. Its issuer, `https://ix.romaine.life/auth`, is an identifier
-only.
+not behind ix.romaine.life's front door. Clients reach it at upstairspc's tailnet name, never the bare
+LAN name: the adopts below carry cloud bearer tokens, good at auth.romaine.life too, which the LAN
+would carry in clear and the tailnet's WireGuard encrypts (hub ruling 2026-12-14, kb
+auth-home-tokens-tailnet-only); ix/auth-client refuses a home URL that is neither https nor on the
+tailnet. Port 9420, never through public DNS. Its issuer, `https://ix.romaine.life/auth`, is an
+identifier only.
 
 A PC gets its home device with no person, by `POST /api/auth/device/adopt` (AUT-21 10c): `token`,
 its current machine token from auth.romaine.life, which the trust file must let vouch for
