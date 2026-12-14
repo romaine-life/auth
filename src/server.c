@@ -1080,8 +1080,11 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
     struct buf url;
     buf_init(&url, alloc_heap());
     serve_url(&s->http, &url);
+    // url is where it listens (the bind address); public_url where clients are told to reach it
+    // (its config's public_url, or the issuer), the one a check after a release compares.
     const struct logline_field fields[] = {{STR("issuer"), auth_signer_issuer(s->signer)},
                                            {STR("url"), buf_str(&url)},
+                                           {STR("public_url"), server_public(s)},
                                            {STR("kid"), auth_signer_kid(s->signer)}};
     server_log(s, logline_level_info, STR("serving"), fields, sizeof fields / sizeof fields[0]);
     buf_drop(&url);

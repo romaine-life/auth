@@ -450,6 +450,8 @@ TEST(a_request_over_http_is_answered_counted_and_logged) {
     buf_init(&lines, alloc_heap());
     CHECK_EQ(platform_file_read(buf_str(&log), &lines, &err), status_ok);
     CHECK(str_find(buf_str(&lines), STR(" serving issuer=https://auth.example ")) < lines.len);
+    // Where clients are told to reach it, beside where it listens: this config names no public_url.
+    CHECK(str_find(buf_str(&lines), STR(" public_url=https://auth.example ")) < lines.len);
     CHECK(str_find(buf_str(&lines), STR(" request method=GET path=/health status=200 ms=")) < lines.len);
     CHECK(str_find(buf_str(&lines), STR("secret")) == lines.len);
 
