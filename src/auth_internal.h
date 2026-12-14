@@ -531,8 +531,10 @@ enum auth_record : uint8_t {
     auth_record_oauth_code,
     auth_record_oauth_access,
     auth_record_oauth_refresh,
+    // The cloud's vouch for a device owner (AUT-21 Ruling 7; device.c).
+    auth_record_owner_vouch,
 };
-#define AUTH_RECORD_COUNT 16U
+#define AUTH_RECORD_COUNT 17U
 
 // A record type's name on the log ("auth.user"), and its message's descriptor.
 str auth_record_type(enum auth_record r);

@@ -411,6 +411,15 @@ the token's own payload. Each grant is checked as an administrator's would be. G
 one place, the cloud, and no administrator sets them here. It answers `subject` and `apps`.
 Interim, as adopt.
 
+An adopted machine's owner needs no record here for the machine exchange (AUT-21 Ruling 7). The
+cloud mints a machine token only for an approved owner, so adopt and each grants re-sync record its
+vouch for that owner (`auth.owner-vouch`, as of the token's `iat`). The exchange then passes on an
+approved person here (admin or user) or, with no record of them, a vouch under an hour old. A
+record here with any other role (disabled) refuses whatever the cloud vouched. With no record and no
+fresh vouch, home doesn't know and says so: 409 `owner_unvouched`, which auth-client takes as home
+out of reach and asks the cloud, which refuses a disabled owner itself. The vouch makes no one a
+person here: enroll, sign-in, personal tokens and sponsorship still need a record. Interim, as adopt.
+
 Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
 never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is
 then a change to the trust file on both sides.

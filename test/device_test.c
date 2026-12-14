@@ -1386,7 +1386,7 @@ static void adopt(struct world *w, str token, const struct machine_key *key, con
     buf_drop(&assertion);
 }
 
-TEST(a_pc_the_other_instance_vouches_for_adopts_its_device_which_gives_no_access_by_itself) {
+TEST(a_pc_the_other_instance_vouches_for_adopts_its_device_and_its_owner_is_vouched_for) {
     struct adopt_world a;
     adopt_open(&a, "adopt", true);
     struct machine_key k;
@@ -1409,12 +1409,12 @@ TEST(a_pc_the_other_instance_vouches_for_adopts_its_device_which_gives_no_access
     CHECK_STR_EQ(buf_str(&v), STR("device:u1/nelsonpc"));
     buf_drop(&r.body);
 
-    // The record alone gives nothing: its owner isn't a user here yet.
+    // The owner isn't a user here, but the cloud's token vouched for them (Ruling 7): the device's
+    // key gets this instance's machine tokens while that vouch is fresh.
     token(&a.w, &k, buf_str(&id), "machine", &fresh, &r);
-    CHECK_EQ(r.status, 403U);
-    CHECK(says(&r, "account_not_approved"));
+    CHECK_EQ(r.status, 200U);
     buf_drop(&r.body);
-    // Once the owner is, the device's key gets this instance's tokens.
+    // An owner approved here needs no vouch.
     put_user(&a.w, "u1", "admin", "{}");
     token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "j2"}, &r);
     CHECK_EQ(r.status, 200U);
@@ -1867,6 +1867,110 @@ TEST(grants_mirror_refuses_a_forged_token_a_machine_not_adopted_and_an_agent) {
     buf_drop(&apps);
     auth_signer_free(forger);
     buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+static void drop_vouch(struct world *w, const char *owner) {
+    struct auth_rec_owner_vouch v = {};
+    uint64_t version = 0;
+    bool found = false;
+    struct error err;
+    CHECK(auth_store_get(w->store, auth_record_owner_vouch, str_from(owner), &v, &version, &found, &err) == status_ok);
+    CHECK(found);
+    struct auth_store_put put = {.record = auth_record_owner_vouch, .key = str_from(owner), .version = version};
+    enum house_result result;
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    CHECK(auth_store_change(w->store, &put, 1, &result, &why, &err) == status_ok);
+    buf_drop(&why);
+}
+
+// The cloud's vouch for an owner (AUT-21 Ruling 7): fresh, the owner's adopted device gets machine
+// tokens; lapsed, or none at all, home says it doesn't know (409 owner_unvouched, which the client
+// takes to the cloud), never account_not_approved; each run's grants re-sync freshens it; and an
+// owner disabled here is refused whatever the cloud vouched.
+TEST(the_clouds_vouch_for_an_owner_lets_its_devices_have_tokens_while_fresh) {
+    struct adopt_world a;
+    adopt_open(&a, "owner-vouch", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwt;
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    struct reply r;
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf id;
+    buf_init(&id, alloc_heap());
+    member(&r, "device_id", &id);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    token(&a.w, &k, buf_str(&id), "ssh", &(struct assertion){.life = 60, .jti = "v1"}, &r);
+    CHECK(r.status != 409U && r.status != 403U);
+    buf_drop(&r.body);
+
+    // An hour on with no run: lapsed. Unknown, not refused.
+    test_now += 60 * 60 + 1;
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "v2"}, &r);
+    CHECK_EQ(r.status, 409U);
+    CHECK(says(&r, "owner_unvouched"));
+    buf_drop(&r.body);
+
+    // The next run's grants re-sync vouches again.
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "v3"}, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+
+    // No vouch and no record: unknown too.
+    drop_vouch(&a.w, "u1");
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "v4"}, &r);
+    CHECK_EQ(r.status, 409U);
+    CHECK(says(&r, "owner_unvouched"));
+    buf_drop(&r.body);
+
+    // Disabled here: refused, fresh vouch or not.
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    mirror(&a.w, buf_str(&jwt), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    put_user(&a.w, "u1", "disabled", "{}");
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "v5"}, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "account_not_approved"));
+    buf_drop(&r.body);
+
+    buf_drop(&id);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+// The vouch counts for the machine exchange alone: enrolling a device still needs the person
+// approved here.
+TEST(a_vouched_owner_is_no_person_here) {
+    struct adopt_world a;
+    adopt_open(&a, "owner-vouch-enroll", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwt;
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    struct reply r;
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    struct auth_rec_user u = {};
+    uint64_t version = 0;
+    bool found = true;
+    struct error err;
+    CHECK(auth_store_get(a.w.store, auth_record_user, STR("u1"), &u, &version, &found, &err) == status_ok);
+    EXPECT(!found);
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
     machine_key_drop(&k);
     adopt_close(&a);
 }

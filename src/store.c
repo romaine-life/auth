@@ -36,6 +36,7 @@ static const struct {
     [auth_record_oauth_code] = {"auth.oauth-code", &auth_rec_oauth_code_desc},
     [auth_record_oauth_access] = {"auth.oauth-access", &auth_rec_oauth_access_desc},
     [auth_record_oauth_refresh] = {"auth.oauth-refresh", &auth_rec_oauth_refresh_desc},
+    [auth_record_owner_vouch] = {"auth.owner-vouch", &auth_rec_owner_vouch_desc},
 };
 
 str auth_record_type(enum auth_record r) {
