@@ -25,6 +25,20 @@ struct auth_settings {
 int auth_run(const str *args, size_t count);
 int auth_run_with(const struct auth_settings *settings, const str *args, size_t count);
 
+// ---- auth's server in this process, as `romaine-auth serve <args>` runs it: the house program's
+// auth role. No exit, no signal handler and no Windows service on this path (those stay with
+// `serve`); its log lines go to platform_log_fields. It may be started again after it ends.
+struct auth_role;
+// Reads args as `serve` takes them, without the word "serve" (--config FILE), reads the config and
+// starts serving. On failure nothing is left running and err says why.
+STATUS enum status auth_role_start(const str *args, size_t count, struct auth_role **out, struct error *err);
+// Waits until it has stopped: auth_role_stop, or its own end. Its exit code: 0 for a clean stop.
+int auth_role_wait(struct auth_role *r);
+// From any thread, at most once, before or during wait: makes auth_role_wait return soon.
+void auth_role_stop(struct auth_role *r);
+// After wait has returned: frees it, finishing the open requests. nullptr is ignored.
+void auth_role_free(struct auth_role *r);
+
 // ---- Calls for an app in the one process (ORD-442's Q1): what approve, deny and give do, as
 // records, printing nothing. An app reads these, never romaine-auth's text (ORD-684).
 

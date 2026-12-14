@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <logline.h>
+#include <platform.h>
 #include <serve.h>
 
 #include "auth_internal.h"
@@ -59,6 +60,12 @@ struct auth_server {
     struct serve_server pc_http; // PC sign-in's port, when the config names it
     bool pc_serving;
     struct logline_logger log; // the config's log file, when it names one
+    // What ends server_wait: auth_cancel() for `auth serve` (SIGINT, SIGTERM, the service's stop),
+    // or the role's own, which no signal reaches (auth_role_stop).
+    struct netclient_cancel *stop;
+    // In the house program's one process (auth_role_start): each line goes to platform_log_fields,
+    // which the root writes to its log, never to the config's file or standard output.
+    bool platform_log;
     atomic_uint_fast64_t answered[SERVER_CLASSES];
 };
 
@@ -586,6 +593,18 @@ void auth_server_free(struct auth_server *s) {
 // One logline line: to the config's file, or standard output.
 static void server_log(struct auth_server *s, enum logline_level level, str msg, const struct logline_field *fields,
                        size_t count) {
+    if (s->platform_log) {
+        struct platform_log_field few[16];
+        struct platform_log_field *pf = count <= 16 ? few : ALLOC(alloc_heap(), struct platform_log_field, count);
+        for (size_t i = 0; i < count; i++) {
+            pf[i] = (struct platform_log_field){.key = fields[i].key, .value = fields[i].value, .present = true};
+        }
+        platform_log_fields(level, msg, pf, count);
+        if (pf != few) {
+            ALLOC_DROP(alloc_heap(), pf, count);
+        }
+        return;
+    }
     if (logline_path(&s->log).len > 0) {
         logline_log(&s->log, level, msg, fields, count);
         return;
@@ -1121,24 +1140,31 @@ static void server_sweep(struct auth_server *s) {
     server_sweep_one(s, "OAuth code and token", st, removed, &err);
 }
 
-// serve's work: expired sessions swept, now and hourly, until it is stopped; then the open
-// requests are finished.
-static int server_service_main(void *ctx) {
-    struct auth_server *s = ctx;
+// The server's work: expired sessions swept, now and hourly, until s->stop ends; then the open
+// requests are finished (auth_server_free).
+static int server_wait(struct auth_server *s) {
     do {
         server_sweep(s);
-    } while (netclient_cancel_sleep(auth_cancel(), SERVER_SWEEP_MS) == netclient_ended_not);
+    } while (netclient_cancel_sleep(s->stop, SERVER_SWEEP_MS) == netclient_ended_not);
     server_log(s, logline_level_info, STR("stopping"), nullptr, 0);
     return 0;
 }
 
-// The service's stop: ends server_service_main's wait, as SIGTERM does.
-static void server_service_stop(void *ctx) {
-    (void)ctx;
-    netclient_cancel_cancel(auth_cancel());
+static int server_service_main(void *ctx) {
+    return server_wait(ctx);
 }
 
-STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
+// The service's stop: ends server_wait, as SIGTERM does.
+static void server_service_stop(void *ctx) {
+    struct auth_server *s = ctx;
+    netclient_cancel_cancel(s->stop);
+}
+
+// `serve`'s args (--config FILE) read, the server made and serving, ending when stop does; in the
+// one process (platform_log), its lines go to platform_log_fields. On failure nothing is left.
+static enum status server_open(const str *args, size_t count, struct netclient_cancel *stop, bool platform_log,
+                               struct auth_server **out, struct error *err) {
+    *out = nullptr;
     if (count != 2 || !str_eq(args[0], STR("--config"))) {
         error_set(err, "serve --config FILE");
         return status_failed;
@@ -1155,18 +1181,68 @@ STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *e
         return status_failed;
     }
     struct auth_server *s = nullptr;
-    st = auth_server_new(&config, &s, err);
-    if (st == status_ok) {
-        st = auth_server_start(s, err);
+    if (auth_server_new(&config, &s, err) != status_ok) {
+        return status_failed;
     }
-    if (st == status_ok) {
-        // As the Windows service "auth" when the Service Control Manager started it (at home, on
-        // upstairspc), until its stop; otherwise until SIGINT or SIGTERM (a pod's stop, Ctrl+C).
-        int code = 0;
-        if (!platform_service_run(STR("auth"), server_service_main, server_service_stop, s, &code)) {
-            server_service_main(s);
-        }
+    s->stop = stop;
+    s->platform_log = platform_log;
+    if (auth_server_start(s, err) != status_ok) {
+        auth_server_free(s);
+        return status_failed;
+    }
+    *out = s;
+    return status_ok;
+}
+
+STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
+    struct auth_server *s = nullptr;
+    if (server_open(args, count, auth_cancel(), false, &s, err) != status_ok) {
+        return status_failed;
+    }
+    // As the Windows service "auth" when the Service Control Manager started it (at home, on
+    // upstairspc), until its stop; otherwise until SIGINT or SIGTERM (a pod's stop, Ctrl+C).
+    int code = 0;
+    if (!platform_service_run(STR("auth"), server_service_main, server_service_stop, s, &code)) {
+        server_wait(s);
     }
     auth_server_free(s);
-    return st;
+    return status_ok;
+}
+
+// --- The house program's auth role (include/auth.h) ---------------------------------------------
+
+struct auth_role {
+    struct auth_server *server;
+    // Its own: no signal handler, no service; only auth_role_stop ends it.
+    struct netclient_cancel *stop;
+};
+
+STATUS enum status auth_role_start(const str *args, size_t count, struct auth_role **out, struct error *err) {
+    *out = nullptr;
+    struct auth_role *r = ALLOC(alloc_heap(), struct auth_role, 1);
+    *r = (struct auth_role){.stop = netclient_cancel_new()};
+    if (server_open(args, count, r->stop, true, &r->server, err) != status_ok) {
+        netclient_cancel_unref(r->stop);
+        ALLOC_DROP(alloc_heap(), r, 1);
+        return status_failed;
+    }
+    *out = r;
+    return status_ok;
+}
+
+int auth_role_wait(struct auth_role *r) {
+    return server_wait(r->server);
+}
+
+void auth_role_stop(struct auth_role *r) {
+    netclient_cancel_cancel(r->stop);
+}
+
+void auth_role_free(struct auth_role *r) {
+    if (r == nullptr) {
+        return;
+    }
+    auth_server_free(r->server);
+    netclient_cancel_unref(r->stop);
+    ALLOC_DROP(alloc_heap(), r, 1);
 }
