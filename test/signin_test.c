@@ -886,11 +886,19 @@ TEST(a_sign_in_lands_only_on_a_page_auth_trusts) {
     CHECK_EQ(a.status, 302);
     struct buf v;
     buf_init(&v, alloc_heap());
-    // Google's: no prompt unless asked, and include_granted_scopes.
+    // Google's: our client at auth.romaine.life's registered callback (the one the shared Google
+    // client lists, which auth-next takes over at cutover), no prompt unless asked, and
+    // include_granted_scopes.
     CHECK(str_starts_with(buf_str(&f.location), STR("https://accounts.google.com/o/oauth2/v2/auth?")));
     CHECK(!param(&f, "prompt", &v));
     CHECK(param(&f, "include_granted_scopes", &v) && str_eq(buf_str(&v), STR("true")));
     CHECK(param(&f, "scope", &v) && str_eq(buf_str(&v), STR("email profile openid")));
+    CHECK(param(&f, "response_type", &v) && str_eq(buf_str(&v), STR("code")));
+    CHECK(param(&f, "client_id", &v) && str_eq(buf_str(&v), google_client));
+    CHECK(param(&f, "redirect_uri", &v) &&
+          str_eq(buf_str(&v), STR("https://auth.romaine.life/api/auth/callback/google")));
+    CHECK(param(&f, "code_challenge_method", &v) && str_eq(buf_str(&v), STR("S256")));
+    CHECK(param(&f, "nonce", &v) && v.len > 0);
     struct buf token;
     const struct auth_pair claims[] = {{STR("email"), STR("ada@example.com")}};
     const struct auth_pair verified[] = {{STR("email_verified"), STR("true")}};
