@@ -79,8 +79,8 @@ romaine-auth version
 
 `romaine-auth` is C since ORD-369, ported from its Rust (AUT-18, itself carried over from the
 Go): `src/cmd.c` is the command line (each command's flags read by decl and worded as Go's
-`flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` and
-`tailnet.c` and `tailscaled.c` its calls, `sshwire.c` and `pc_cert.c` the SSH and certificate formats, and `os.c`
+`flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` (over ix/auth-client's ssh-host calls, AUT-21) and
+`tailnet.c` and `tailscaled.c` its calls, `sshwire.c` the SSH formats, and `os.c`
 what it asks of the system itself. Ammon builds it and runs `test/auth_test.c`; the C suite
 also runs clang-tidy and the house checker. The differences from the Rust are listed on
 ORD-369. One difference from the Go: a `grant` file's string escapes are sent as Go escapes
@@ -108,7 +108,7 @@ Redirect policy is each client's own: auth, OpenBao and OpenProject calls never 
 Enrollment uses a recent browser sign-in only to authorize the public-key registration.
 Re-enrollment changes the key registration while keeping the machine account stable.
 `grant MACHINE-SUBJECT APPS-JSON-FILE` needs a recent personal administrator sign-in.
-An administrator installs host trust with `ssh-host --user USER --principals FILE`;
+ix/auth-client's ssh-host calls do this work, for home-sync too (AUT-21). An administrator installs host trust with `ssh-host --user USER --principals FILE`;
 the principals are target-qualified machine identities, one per line, as returned
 by the SSH exchange. A home PC's file may also hold the one line that lets a release job's
 certificate run at-update ([A release job's certificate](#a-release-jobs-certificate-aht-231)),
@@ -224,7 +224,7 @@ never logged or kept.
 ### PC sign-in (`src/pc_sign_in.c`)
 
 A home PC its owner is signed in to signs that owner's browser in, with no prompt. The browser
-presents the PC's sign-in certificate (over its TPM device key, `pc_cert.c`) to the PC host, whose
+presents the PC's sign-in certificate (over its TPM device key, made and read by ix/auth-client's `authclient_pc_cert_*`) to the PC host, whose
 gateway forwards it in `X-Forwarded-Client-Cert`. That header is read only on the config's
 `pc_sign_in` port (`{"port": 8081}`), which only the gateway's PC listener reaches and which
 answers `GET /api/auth/pc/code` and nothing else; the main port answers that path 404, whatever the

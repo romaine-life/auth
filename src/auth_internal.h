@@ -343,30 +343,6 @@ void auth_git_config_with_helper(str original, struct buf *out);
 // That section written into this account's .gitconfig, unless it is there already.
 STATUS enum status auth_git_credential_register(struct error *err);
 
-// ssh_host.rs's checks, for the tests.
-bool auth_valid_login(str user);
-bool auth_domain_login(str user);
-STATUS enum status auth_without_trust_block(str original, struct buf *out, struct error *err);
-STATUS enum status auth_ssh_config(str original, str root, struct buf *out, struct error *err);
-STATUS enum status auth_validate_principals(str user, const str *principals, size_t count, str hostname,
-                                            const str *names, size_t name_count, struct error *err);
-void auth_release_principal_line(struct buf *out);
-// Go's validateReleaseLine: the release principal only as auth_release_principal_line writes it.
-STATUS enum status auth_validate_release_line(str line, struct error *err);
-// Go's PrincipalLines, their strings in storage's lines, pointing into data.
-void auth_principal_lines(str data, struct decl_strs *lines, struct allocator *a);
-STATUS enum status auth_validate_host_principals(str user, const str *lines, size_t count, str hostname,
-                                                 const str *names, size_t name_count, struct error *err);
-void auth_principals_path_on(str os, str root, str user, struct buf *out);
-STATUS enum status auth_ssh_authorized_keys(str original, const uint8_t key[32], const str *principals, size_t count,
-                                            struct buf *out, struct error *err);
-STATUS enum status auth_fetch_ssh_ca(uint8_t key[32], struct error *err);
-// The logins with installed trust under root, appended to logins' storage.
-STATUS enum status auth_installed_logins(str root, struct buf *names, struct decl_strs *logins, struct error *err);
-// The removal's steps with the sshd_config apply given (remove_host_trust).
-typedef enum status auth_apply_fn(void *ctx, str path, str original, str config, struct error *err);
-STATUS enum status auth_remove_host_trust(str root, str user, auth_apply_fn *apply, void *ctx, struct error *err);
-
 // --- Tailnet -----------------------------------------------------------------------------------
 
 STATUS enum status auth_join_tailnet(str tag, bool force, struct buf *message, struct error *err);
@@ -391,35 +367,6 @@ STATUS enum status auth_tailscaled_state(str socket, struct netclient_cancel *ca
 STATUS enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, str tag,
                                       bool force, bool have_node_key, struct error *err);
 
-// --- The PC sign-in certificate (pc_cert.rs) ---------------------------------------------------
-
-#define AUTH_PC_CERT_NAME "romaine.life PC sign-in"
-
-struct auth_p256 {
-    uint8_t x[32];
-    uint8_t y[32];
-};
-
-STATUS enum status auth_jwk_public_key(const struct authclient_fields *jwk, struct auth_p256 *out,
-                                       struct error *err);
-// The TBS certificate Go's CreateCertificate writes for serial (16 bytes, big-endian), the key and
-// now (Unix seconds).
-void auth_tbs_certificate(struct buf *out, const uint8_t serial[16], const struct auth_p256 *key, int64_t now);
-// The whole certificate: tbs signed by sig (r and s, 32 bytes each).
-void auth_signed_certificate(struct buf *out, str tbs, const uint8_t sig[64]);
-STATUS enum status auth_new_pc_cert(struct authclient_key *key, const struct auth_p256 *pub, int64_t now,
-                                    struct buf *out, struct error *err);
-// What a stored certificate says, as far as the check reads it.
-struct auth_installed {
-    struct buf common_name;
-    bool has_key;
-    struct auth_p256 key;
-    int64_t not_after;
-};
-bool auth_read_certificate(str der, struct auth_installed *out);
-void auth_installed_drop(struct auth_installed *c);
-bool auth_pc_cert_current(const struct auth_installed *c, const struct auth_p256 *pub, int64_t now);
-
 // --- The command line (cmd.c) -------------------------------------------------------------------
 
 // Go's opPath: Git Bash's C:/Program Files/Git/api/v3/x back to /api/v3/x, appended to out.
@@ -430,23 +377,6 @@ void auth_op_path(str arg, struct buf *out);
 bool auth_os_windows(void);
 // Go's exec.LookPath, failing in Go's words; the path in out.
 STATUS enum status auth_os_look_path(str name, struct buf *out, struct error *err);
-
-// Go's InstallPCCert: "current" or "installed" appended to state.
-STATUS enum status auth_os_install_pc_cert(struct buf *state, struct error *err);
-// Go's requireHostAdmin.
-STATUS enum status auth_os_require_host_admin(struct error *err);
-// Go's protectHostPath: SYSTEM and Administrators alone on Windows; 0755 or 0644 elsewhere.
-STATUS enum status auth_os_protect_host_path(str path, bool directory, struct error *err);
-// os.Chmod, failing in Go's words.
-STATUS enum status auth_os_chmod(str path, uint32_t mode, struct error *err);
-// Go's reloadSSH on Windows (sshd stopped and started within 15 seconds) and macOS (nothing); on
-// Linux *systemd is set, for the caller's systemctl reload.
-STATUS enum status auth_os_reload_sshd(struct netclient_cancel *cancel, bool *systemd, struct error *err);
-// Windows' ProgramData folder, appended to out.
-STATUS enum status auth_os_program_data(struct buf *out, struct error *err);
-// Whether path is a real directory, not a link (lstat), and whether a regular file.
-bool auth_os_is_real_dir(str path);
-bool auth_os_lstat_regular(str path, bool *exists);
 
 // --- The outside programs (kb c-world-outside-doors) --------------------------------------------
 

@@ -152,7 +152,7 @@ static void remove_user(struct world *w, const char *id) {
 
 // A key of the test's own: x is 1..32, y 33..64 plus seed (the certificate's key isn't checked to
 // be on the curve; only matched with a device's).
-static void key_of(uint8_t seed, struct auth_p256 *k) {
+static void key_of(uint8_t seed, struct authclient_p256 *k) {
     for (size_t i = 0; i < 32; i++) {
         k->x[i] = (uint8_t)(i + 1 + seed);
         k->y[i] = (uint8_t)(i + 33 + seed);
@@ -160,7 +160,7 @@ static void key_of(uint8_t seed, struct auth_p256 *k) {
 }
 
 // A device's JWK for k: its coordinates base64url, as an enrolling PC sends them.
-static void jwk_of(const struct auth_p256 *k, struct buf *out) {
+static void jwk_of(const struct authclient_p256 *k, struct buf *out) {
     buf_init(out, alloc_heap());
     buf_put(out, STR("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\""));
     auth_base64(out, k->x, 32, true);
@@ -181,15 +181,15 @@ static void put_device(struct world *w, const char *id, const char *user, const 
 
 // The X-Forwarded-Client-Cert the gateway writes for a PC certificate over k: its PEM, percent-
 // encoded, quoted, among the element's other pairs.
-static void xfcc_of(const struct auth_p256 *k, struct buf *out) {
+static void xfcc_of(const struct authclient_p256 *k, struct buf *out) {
     uint8_t serial[16] = {1, 2, 3};
     uint8_t sig[64] = {};
     struct buf tbs;
     buf_init(&tbs, alloc_heap());
-    auth_tbs_certificate(&tbs, serial, k, 1790000000);
+    authclient_pc_cert_tbs(&tbs, serial, k, 1790000000);
     struct buf der;
     buf_init(&der, alloc_heap());
-    auth_signed_certificate(&der, buf_str(&tbs), sig);
+    authclient_pc_cert_signed(&der, buf_str(&tbs), sig);
     struct buf b64;
     buf_init(&b64, alloc_heap());
     auth_base64(&b64, (const uint8_t *)der.ptr, der.len, false);
@@ -298,7 +298,7 @@ TEST(a_pc_signs_its_owners_browser_in_once) {
     struct world w;
     world_open(&w, "once");
     put_user(&w, "u1", "user");
-    struct auth_p256 k;
+    struct authclient_p256 k;
     key_of(0, &k);
     struct buf jwk, xfcc;
     jwk_of(&k, &jwk);
@@ -381,7 +381,7 @@ TEST(a_code_is_given_only_to_auths_page_for_a_live_approved_devices_key) {
     world_open(&w, "code");
     put_user(&w, "u1", "admin");
     put_user(&w, "u2", "pending");
-    struct auth_p256 k1, k2, k3, k4, k5, other;
+    struct authclient_p256 k1, k2, k3, k4, k5, other;
     key_of(0, &k1);
     key_of(1, &k2);
     key_of(2, &k3);
@@ -503,7 +503,7 @@ TEST(a_code_is_redeemed_only_by_auths_page_while_its_device_and_person_still_may
     world_open(&w, "redeem");
     put_user(&w, "u1", "user");
     put_user(&w, "u2", "admin");
-    struct auth_p256 k;
+    struct authclient_p256 k;
     key_of(0, &k);
     struct buf jwk, xfcc, c, body;
     jwk_of(&k, &jwk);
@@ -595,7 +595,7 @@ TEST(the_sweep_deletes_only_expired_codes) {
     struct world w;
     world_open(&w, "sweep");
     put_user(&w, "u1", "user");
-    struct auth_p256 k;
+    struct authclient_p256 k;
     key_of(0, &k);
     struct buf jwk, xfcc;
     jwk_of(&k, &jwk);

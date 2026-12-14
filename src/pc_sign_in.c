@@ -196,7 +196,7 @@ bool auth_pc_xfcc_certificate(str header, struct buf *pem) {
 }
 
 // The P-256 key of the first certificate in pem, into key; false when it has none.
-static bool pc_certificate_key(str pem, struct auth_p256 *key) {
+static bool pc_certificate_key(str pem, struct authclient_p256 *key) {
     static const str begin = STR("-----BEGIN CERTIFICATE-----");
     static const str end = STR("-----END CERTIFICATE-----");
     size_t at = str_find(pem, begin);
@@ -220,13 +220,13 @@ static bool pc_certificate_key(str pem, struct auth_p256 *key) {
     buf_init(&der, alloc_heap());
     bool ok = auth_base64_decode(buf_str(&b64), false, &der);
     if (ok) {
-        // auth_read_certificate starts its out whatever it finds.
-        struct auth_installed cert;
-        ok = auth_read_certificate(buf_str(&der), &cert) && cert.has_key;
+        // authclient_pc_cert_parse starts its out whatever it finds.
+        struct authclient_pc_cert_read cert;
+        ok = authclient_pc_cert_parse(buf_str(&der), &cert) && cert.has_key;
         if (ok) {
             *key = cert.key;
         }
-        auth_installed_drop(&cert);
+        authclient_pc_cert_read_drop(&cert);
     }
     buf_drop(&der);
     buf_drop(&b64);
@@ -262,7 +262,7 @@ static bool pc_coordinate(yyjson_val *v, uint8_t out[32]) {
 }
 
 // The P-256 key of a device's JWK, into key; false for any other key.
-static bool pc_device_key(str jwk, struct auth_p256 *key) {
+static bool pc_device_key(str jwk, struct authclient_p256 *key) {
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
     yyjson_doc *doc = yyjson_read_opts((char *)jwk.ptr, jwk.len, YYJSON_READ_NOFLAG, &alc, nullptr);
@@ -277,7 +277,7 @@ static bool pc_device_key(str jwk, struct auth_p256 *key) {
 // ---- the PC port: a code
 
 struct pc_device_find {
-    struct auth_p256 key;
+    struct authclient_p256 key;
     struct buf id;
     struct buf user;
     struct buf name;
@@ -288,7 +288,7 @@ static bool pc_device_each(void *ctx, str key, uint64_t version, const void *msg
     (void)version;
     struct pc_device_find *f = ctx;
     const struct auth_rec_device *d = msg;
-    struct auth_p256 k;
+    struct authclient_p256 k;
     if (d->revoked_ms == 0 && !pc_agent(d->name) && pc_device_key(d->public_key_jwk, &k) &&
         memcmp(k.x, f->key.x, 32) == 0 && memcmp(k.y, f->key.y, 32) == 0) {
         buf_put(&f->id, key);

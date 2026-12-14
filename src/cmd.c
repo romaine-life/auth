@@ -120,14 +120,13 @@ STATUS static enum status cmd_pc_cert(size_t count, struct error *err) {
         error_set(err, "pc-cert takes no arguments");
         return status_failed;
     }
-    struct buf state;
-    buf_init(&state, alloc_heap());
-    enum status st = auth_os_install_pc_cert(&state, err);
-    if (st == status_ok) {
-        auth_println(buf_str(&state));
+    bool installed = false;
+    struct authclient_error e;
+    if (authclient_pc_cert_install(&installed, &e) != status_ok) {
+        return auth_from_client(&e, err);
     }
-    buf_drop(&state);
-    return st;
+    auth_println(installed ? STR("installed") : STR("current"));
+    return status_ok;
 }
 
 STATUS static enum status cmd_whoami(const str *args, size_t count, struct error *err) {
