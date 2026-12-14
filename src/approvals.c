@@ -1930,6 +1930,7 @@ STATUS enum status auth_device_approval(struct auth_device_call *c, enum auth_de
     case auth_device_enroll:
     case auth_device_token:
     case auth_device_grants:
+    case auth_device_adopt:
         break;
     }
     error_set(&c->err, "no such approval route");

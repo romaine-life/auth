@@ -70,6 +70,7 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
     *d = (struct auth_devices){.store = o->store,
                                .signer = o->signer,
                                .users = o->users,
+                               .peers = o->peers,
                                .sessions = o->sessions,
                                .ssh_ca = o->ssh_ca,
                                .now = device_system_now,
@@ -80,6 +81,9 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
     buf_init(&d->token_url, alloc_heap());
     buf_put(&d->token_url, buf_str(&d->public_url));
     buf_put(&d->token_url, STR("/api/auth/device/token"));
+    buf_init(&d->adopt_url, alloc_heap());
+    buf_put(&d->adopt_url, buf_str(&d->public_url));
+    buf_put(&d->adopt_url, STR("/api/auth/device/adopt"));
     buf_init(&d->tailscale_audience, alloc_heap());
     buf_put(&d->tailscale_audience, o->tailscale_audience);
     buf_init(&d->decide_url, alloc_heap());
@@ -118,6 +122,7 @@ void auth_devices_free(struct auth_devices *d) {
     buf_drop(&d->give_url);
     buf_drop(&d->decide_url);
     buf_drop(&d->tailscale_audience);
+    buf_drop(&d->adopt_url);
     buf_drop(&d->token_url);
     buf_drop(&d->public_url);
     ALLOC_DROP(alloc_heap(), d, 1);
@@ -672,6 +677,9 @@ STATUS static enum status device_request_hash(struct auth_device_call *c, yyjson
     return st;
 }
 
+STATUS static enum status device_assertion_by_key(struct auth_device_call *c, str a, str kid, str jwk, str audience,
+                                                  str request_hash);
+
 // The device the assertion is from, checked: registered, not revoked, its key's signature, iss and
 // sub its id, aud the URL given (the token URL, or an approval route's), at most five minutes
 // long, its request_hash the request's when request_hash isn't empty, and its jti new.
@@ -728,10 +736,19 @@ STATUS enum status auth_device_check_assertion(struct auth_device_call *c, yyjso
         return auth_device_refuse(c, 401, "device_revoked");
     }
     buf_put(&c->device, dev->name);
+    return device_assertion_by_key(c, a, buf_str(dev_id), dev->public_key_jwk, audience, request_hash);
+}
 
-    // The device's key as a key set of one, under its id, for the token library's check.
-    yyjson_doc *kdoc = yyjson_read_opts((char *)dev->public_key_jwk.ptr, dev->public_key_jwk.len, YYJSON_READ_NOFLAG,
-                                        &alc, nullptr);
+// An assertion a's check by one key, jwk (an EC P-256 JWK as JSON), under kid, which is also its
+// iss and sub: its signature, audience, lifetime, request_hash when one is asked for, and its jti,
+// spent here.
+STATUS static enum status device_assertion_by_key(struct auth_device_call *c, str a, str kid, str jwk, str audience,
+                                                  str request_hash) {
+    enum status st = status_ok;
+    yyjson_alc alc;
+    auth_yyjson_alc(&alc);
+    // The key as a key set of one, under kid, for the token library's check.
+    yyjson_doc *kdoc = yyjson_read_opts((char *)jwk.ptr, jwk.len, YYJSON_READ_NOFLAG, &alc, nullptr);
     yyjson_val *k = kdoc != nullptr ? yyjson_doc_get_root(kdoc) : nullptr;
     struct buf jwks;
     buf_init(&jwks, alloc_heap());
@@ -742,14 +759,14 @@ STATUS enum status auth_device_check_assertion(struct auth_device_call *c, yyjso
     auth_json_str(&j, "crv", STR("P-256"));
     auth_json_str(&j, "x", auth_device_json_str(yyjson_obj_get(k, "x")));
     auth_json_str(&j, "y", auth_device_json_str(yyjson_obj_get(k, "y")));
-    auth_json_str(&j, "kid", buf_str(dev_id));
+    auth_json_str(&j, "kid", kid);
     auth_json_end(&j);
     buf_put(&jwks, STR("]}"));
     yyjson_doc_free(kdoc);
     str keys = buf_str(&jwks);
     struct auth_trust *trust = auth_trust_new(device_keys, &keys);
     auth_trust_set_clock(trust, device_clock, c->d);
-    auth_trust_issuer(trust, buf_str(dev_id), audience, STR("device"));
+    auth_trust_issuer(trust, kid, audience, STR("device"));
     struct auth_token t;
     auth_token_init(&t, alloc_heap());
     struct error why;
@@ -762,7 +779,7 @@ STATUS enum status auth_device_check_assertion(struct auth_device_call *c, yyjso
     int64_t iat = 0;
     int64_t exp = 0;
     int64_t nbf = 0;
-    if (st == status_ok && (!auth_token_claim(&t, STR("sub"), &sub) || !str_eq(sub, buf_str(dev_id)))) {
+    if (st == status_ok && (!auth_token_claim(&t, STR("sub"), &sub) || !str_eq(sub, kid))) {
         error_set(&c->err, "assertion rejected: its sub isn't the device");
         st = auth_device_refuse(c, 401, "invalid_assertion");
     }
@@ -1134,6 +1151,108 @@ STATUS static enum status device_token(struct auth_device_call *c) {
     return st;
 }
 
+// ---- adopt: POST /api/auth/device/adopt (AUT-21 10c)
+//
+// A PC the other instance (auth.romaine.life) already knows takes a device record here with no
+// person: its machine token from there, which the trust file must let vouch for "device-adopt", and
+// an assertion signed by the key it registers here. The name and owner are the token's (its device
+// claim, and its sub device:<owner>/<name>; a token for nelsonpc adopts only nelsonpc); the key is the assertion's, which
+// proves the PC holds it. The assertion's kid, iss and sub are the token's sub (device:<owner>/<name>),
+// its aud this route's URL. It writes one device record and the machine's account (as enroll does,
+// revoking a live device of the owner's with that name): it gives no access, since a token from it
+// still needs the owner approved here and the machine's grants. An agent device isn't adopted.
+//
+// Interim: the PCs hold two registrations until the cloud's C cutover (AUT-21 #22447), which
+// removes this route along with the cloud one.
+STATUS static enum status device_adopt(struct auth_device_call *c) {
+    yyjson_doc *doc = nullptr;
+    enum status st = auth_device_body(c, &doc);
+    yyjson_val *body = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;
+    yyjson_val *token_val = body != nullptr ? yyjson_obj_get(body, "token") : nullptr;
+    yyjson_val *assertion = body != nullptr ? yyjson_obj_get(body, "assertion") : nullptr;
+    if (st == status_ok && (!yyjson_is_str(token_val) || !yyjson_is_str(assertion))) {
+        error_set(&c->err, "token and assertion must be strings");
+        st = auth_device_refuse(c, 400, "invalid_request");
+    }
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct error why;
+    if (st == status_ok &&
+        auth_peers_vouch(c->d->peers, auth_device_json_str(token_val), STR("device-adopt"), &token, &why) !=
+            status_ok) {
+        error_set(&c->err, "token rejected: %s", why.text);
+        st = auth_device_refuse(c, 401, "invalid_token");
+    }
+    str sub = {};
+    str name = {};
+    if (st == status_ok && (!auth_token_claim(&token, STR("sub"), &sub) ||
+                            !auth_token_claim(&token, STR("device"), &name) || !device_name_ok(name))) {
+        error_set(&c->err, "the token names no device");
+        st = auth_device_refuse(c, 403, "invalid_token");
+    }
+    // The owner is the subject's middle, device:<owner>/<name>: the machine token carries no
+    // owner_sub (auth-service machineTokenInput; only its source token does).
+    str owner = {};
+    if (st == status_ok) {
+        str tail = str_slice(sub, sub.len > name.len ? sub.len - name.len - 1 : 0, SIZE_MAX);
+        bool shaped = str_starts_with(sub, STR("device:")) && sub.len > 7 + 1 + name.len && tail.ptr[0] == '/' &&
+                      str_eq(str_slice(tail, 1, SIZE_MAX), name);
+        owner = shaped ? str_slice(sub, 7, sub.len - 7 - 1 - name.len) : (str){};
+        if (owner.len == 0 || str_find(owner, STR("/")) != owner.len) {
+            error_set(&c->err, "the token's subject isn't its device's");
+            st = auth_device_refuse(c, 403, "invalid_token");
+        }
+    }
+    if (st == status_ok && str_starts_with(name, STR("agent-"))) {
+        error_set(&c->err, "an agent device isn't adopted: it is enrolled on an administrator's approval");
+        st = auth_device_refuse(c, 403, "invalid_request");
+    }
+    struct buf jwk;
+    buf_init(&jwk, alloc_heap());
+    if (st == status_ok) {
+        buf_put(&c->device, name);
+        st = auth_device_enroll_key(c, yyjson_obj_get(body, "public_key_jwk"), &jwk);
+    }
+    if (st == status_ok) {
+        st = device_assertion_by_key(c, auth_device_json_str(assertion), sub, buf_str(&jwk),
+                                     buf_str(&c->d->adopt_url), STR(""));
+    }
+    struct buf id;
+    buf_init(&id, alloc_heap());
+    uint8_t random[DEVICE_ID_BYTES];
+    if (st == status_ok && auth_random(random, sizeof random, &c->err) != status_ok) {
+        st = auth_device_internal(c);
+    }
+    struct auth_device_identity m = {};
+    if (st == status_ok) {
+        buf_put(&id, STR("dev_"));
+        auth_base64_put(&id, (str){(const char *)random, sizeof random}, true);
+        st = auth_device_identity_of(c, owner, name, &m);
+    }
+    if (st == status_ok) {
+        buf_put(&c->subject, buf_str(&m.id));
+        st = device_enroll_write(c, owner, name, buf_str(&id), buf_str(&jwk), &m);
+    }
+    if (st == status_ok) {
+        auth_device_log(c, logline_level_info, "device adopted", "id", buf_str(&id));
+        struct auth_json j;
+        auth_json_begin(&j, &c->out->body);
+        auth_json_str(&j, "device_id", buf_str(&id));
+        auth_json_str(&j, "name", name);
+        auth_json_str(&j, "token_url", buf_str(&c->d->token_url));
+        auth_json_str(&j, "machine_subject", buf_str(&m.id));
+        auth_json_end(&j);
+    }
+    if (m.id.a != nullptr) {
+        auth_device_identity_drop(&m);
+    }
+    buf_drop(&id);
+    buf_drop(&jwk);
+    auth_token_drop(&token);
+    yyjson_doc_free(doc);
+    return st;
+}
+
 // ---- grants: POST /api/admin/machines/grants
 
 static const char device_admin_sign_in[] = "recent personal administrator sign-in required";
@@ -1377,6 +1496,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
     static const char *const actions[] = {[auth_device_enroll] = "enroll",
                                           [auth_device_token] = "token",
                                           [auth_device_grants] = "grants",
+                                          [auth_device_adopt] = "adopt",
                                           [auth_device_azure_request] = "request",
                                           [auth_device_azure_status] = "status",
                                           [auth_device_break_glass_request] = "request",
@@ -1399,6 +1519,7 @@ void auth_devices_answer(struct auth_devices *d, enum auth_device_route route, c
     buf_clear(&out->body);
     enum status st = route == auth_device_enroll   ? device_enroll(&c)
                      : route == auth_device_token  ? device_token(&c)
+                     : route == auth_device_adopt  ? device_adopt(&c)
                      : route == auth_device_grants ? device_grants(&c)
                                                    : auth_device_approval(&c, route);
     if (st != status_ok) {

@@ -6,5 +6,13 @@
       "keys": {"keys":[{"alg":"RS256","kty":"RSA","n":"lG1XlSGrYvccamnfHIYc6LFBaJwgfk3VrFnTYi0onHjN_d35zM7xHAsJfAd_6F7ZYTHnuPslKSClGFdaq3qh3EGOPrNFbCKSr54sE63sJTky_KB-bn9zYsORxUvDAE4bXGXJBIvlHwR4PnBcNjDoih4hgcjzBAGipuxFs5kM9fkzxLhIjzLZmA261DpGSy1mxRGTRVUBH7LC1GdKJwMHfSeQzRKgqB1N_WINxIssjl2_hYNDf3eiVfqwUPEtiBNWLGTJ58nZfSueNiE3Cn1I3ZyiO9-mhGTbzbQQ_HKS-Fnpkeq3oOpd3bdlEQ9NOBiXOPcWPxgkcKqBUTezdAsM6w","e":"AQAB","kid":"we3X1pLsLSYJnUQ9zKTaYiUFagj8MViS"}]}
     }
   ],
-  "grants": []
+  "grants": [
+    {
+      "name": "home-pcs",
+      "iss": "https://auth.romaine.life",
+      "claims": {"purpose": "machine"},
+      "vouches": ["device-adopt"],
+      "access": "read"
+    }
+  ]
 }

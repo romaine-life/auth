@@ -694,6 +694,7 @@ struct auth_devices_options {
     const struct auth_signer *signer; // its issuer is the machine token's aud
     str public_url;                   // where devices and browsers reach it: assertions' URLs ("": issuer)
     struct auth_trust *users;         // the server's own tokens, for enroll's bearer and a machine's
+    struct auth_peers *peers;         // the other instance, by the trust file: adopt's vouch (nullptr: none)
     struct auth_sessions *sessions;   // a browser's, for the approval pages
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
@@ -709,6 +710,7 @@ enum auth_device_route : uint8_t {
     auth_device_enroll, // POST /api/auth/device/enroll
     auth_device_token,  // POST /api/auth/device/token
     auth_device_grants, // POST /api/admin/machines/grants
+    auth_device_adopt,  // POST /api/auth/device/adopt (AUT-21 10c; removed with the cloud cutover)
     // The approvals (approvals.c, piece 7): a machine's requests and their status, held open with
     // ?wait=N, the id after the path's last slash; its active grants; an approver device's decision
     // and Nelson's give.

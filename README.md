@@ -362,7 +362,8 @@ declared for upstairspc only:
 - the trust file, written whole each release by `romaine-auth trust --write FILE` from the one built
   into the program (`release/trust.json`), as `source access --write` writes source's: nobody edits
   it by hand. It names auth.romaine.life's issuer, its public keys inline (its JWKS as it stands),
-  and what its tokens may vouch for here; its grants come with the consumer moves (10c to 10f). When
+  and what its tokens may vouch for here. Its one grant so far, `home-pcs` (10c), lets a cloud
+  machine token (`purpose: machine`) vouch for `device-adopt`; the moves 10d to 10f add theirs. When
   the cloud's key changes, a new release carries its new key set;
 - the signer key `D:\Programs\anvil\auth\signer.pem`, made once and never again: a new key would leave every
   holder of a token from the old one unable to check it;
@@ -374,6 +375,18 @@ source's tokens, and it works with no internet (kb auth-one-c-program-two-deploy
 not behind ix.romaine.life's front door. Clients reach it at its configured address on upstairspc,
 port 9420, never through public DNS. Its issuer, `https://ix.romaine.life/auth`, is an identifier
 only.
+
+A PC gets its home device with no person, by `POST /api/auth/device/adopt` (AUT-21 10c): `token`,
+its current machine token from auth.romaine.life, which the trust file must let vouch for
+`device-adopt`; `public_key_jwk`, its device key's public half; and `assertion`, an ES256 JWT that
+key signs, whose `kid`, `iss` and `sub` are the token's `sub` (`device:<owner>/<name>`) and whose
+`aud` is this instance's `<public_url>/api/auth/device/adopt`, at most five minutes long, its `jti`
+used once. The device's name and owner are the token's, so a token for nelsonpc adopts only
+nelsonpc; an agent device isn't adopted. It answers as enroll does (`device_id`, `name`,
+`token_url`, `machine_subject`), revoking a live device of that owner with that name. It writes one
+device record and the machine's account and gives no access: a token for it still needs its owner
+to be an approved user here. The route is interim: the PCs hold a registration at each instance
+until the cloud's C cutover (AUT-21 #22447), which removes it.
 
 Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
 never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is

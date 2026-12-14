@@ -455,6 +455,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                  .signer = s->signer,
                                                                  .public_url = server_public(s),
                                                                  .users = s->users,
+                                                                 .peers = s->peers,
                                                                  .sessions = s->sessions,
                                                                  .ssh_ca = s->ssh_ca,
                                                                  .tailscale_audience =
@@ -722,6 +723,7 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         enum auth_device_route route;
     } device_routes[] = {{"/api/auth/device/enroll", auth_device_enroll},
                          {"/api/auth/device/token", auth_device_token},
+                         {"/api/auth/device/adopt", auth_device_adopt},
                          {"/api/admin/machines/grants", auth_device_grants}};
     size_t device_route = sizeof device_routes / sizeof device_routes[0];
     for (size_t i = 0; i < sizeof device_routes / sizeof device_routes[0]; i++) {

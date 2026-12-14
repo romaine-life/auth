@@ -1292,3 +1292,226 @@ TEST(grants_go_only_to_a_machine_and_each_is_one_it_may_hold) {
     buf_drop(&bearer);
     world_close(&w);
 }
+
+// ---- adopt (AUT-21 10c): a PC the other instance knows takes a device record here by its machine
+// token from there, which the trust file lets vouch for device-adopt, and an assertion by its key.
+
+static const str cloud_iss = STR("https://cloud.example");
+
+struct adopt_world {
+    struct world w;
+    struct auth_signer *cloud;
+    struct buf trust_path;
+    struct auth_peers *peers;
+};
+
+static void adopt_open(struct adopt_world *a, const char *name, bool trusted) {
+    world_open(&a->w, name, STR(""));
+    struct error err;
+    a->cloud = nullptr;
+    (void)auth_signer_generate(cloud_iss, 2048, &a->cloud, &err);
+    auth_signer_set_clock(a->cloud, test_clock, nullptr);
+    buf_init(&a->trust_path, alloc_heap());
+    buf_format(&a->trust_path, "%.*s.trust.json", (int)a->w.dir.len, a->w.dir.ptr);
+    struct buf jwks, file;
+    buf_init(&jwks, alloc_heap());
+    buf_init(&file, alloc_heap());
+    auth_signer_jwks(a->cloud, &jwks);
+    buf_format(&file,
+               "{\"issuers\":[{\"iss\":\"https://cloud.example\",\"audience\":\"https://cloud.example\",\"keys\":%.*s}],"
+               "\"grants\":[{\"name\":\"home-pcs\",\"iss\":\"https://cloud.example\","
+               "\"claims\":{\"purpose\":\"machine\"},\"vouches\":[\"device-adopt\"],\"access\":\"read\"}]}",
+               (int)jwks.len, jwks.ptr);
+    a->peers = nullptr;
+    if (trusted && (platform_file_write(buf_str(&a->trust_path), buf_str(&file), &err) != status_ok ||
+                    auth_peers_load(buf_str(&a->trust_path), &a->peers, &err) != status_ok)) {
+        (void)fprintf(stderr, "no trust file: %s\n", err.text);
+    }
+    auth_peers_set_clock(a->peers, test_clock, nullptr);
+    buf_drop(&file);
+    buf_drop(&jwks);
+    auth_devices_free(a->w.devices);
+    a->w.devices = auth_devices_new(&(struct auth_devices_options){
+        .store = a->w.store, .signer = a->w.signer, .users = a->w.users, .peers = a->peers, .log = quiet});
+    auth_devices_set_clock(a->w.devices, test_clock, nullptr);
+}
+
+static void adopt_close(struct adopt_world *a) {
+    world_close(&a->w);
+    auth_peers_free(a->peers);
+    auth_signer_free(a->cloud);
+    struct error err;
+    (void)platform_file_remove(buf_str(&a->trust_path), &err);
+    buf_drop(&a->trust_path);
+}
+
+// A machine token as the other instance signs one (auth-service machineTokenInput): sub
+// device:<owner>/<name>, its aud the issuer, and no owner_sub.
+static void cloud_token(struct auth_signer *s, const char *purpose, const char *owner, const char *name,
+                        struct buf *out) {
+    struct buf sub;
+    buf_init(&sub, alloc_heap());
+    buf_format(&sub, "device:%s/%s", owner, name);
+    struct auth_pair claims[] = {
+        {STR("purpose"), str_from(purpose)}, {STR("device"), str_from(name)}, {STR("role"), STR("service")}};
+    buf_init(out, alloc_heap());
+    int64_t exp = 0;
+    struct error err;
+    (void)auth_signer_sign_json(s, buf_str(&sub), cloud_iss, 900, claims, sizeof claims / sizeof claims[0], nullptr,
+                                0, out, &exp, &err);
+    buf_drop(&sub);
+}
+
+static const struct assertion adopt_assertion = {
+    .aud = "https://auth.example/api/auth/device/adopt", .life = 60, .jti = "adopt-1"};
+
+// Adopts with token, the assertion signed by signer under kid, and key's public half in the body.
+static void adopt(struct world *w, str token, const struct machine_key *key, const struct machine_key *signer,
+                  const char *kid, struct reply *r) {
+    struct buf assertion;
+    assertion_make(signer, str_from(kid), &adopt_assertion, &assertion);
+    struct buf body;
+    buf_init(&body, alloc_heap());
+    buf_format(&body,
+               "{\"token\":\"%.*s\",\"assertion\":\"%.*s\",\"public_key_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\","
+               "\"x\":\"%.*s\",\"y\":\"%.*s\"}}",
+               (int)token.len, token.ptr, (int)assertion.len, assertion.ptr, (int)key->x.len, key->x.ptr,
+               (int)key->y.len, key->y.ptr);
+    call(w, auth_device_adopt, STR(""), buf_str(&body), r);
+    buf_drop(&body);
+    buf_drop(&assertion);
+}
+
+TEST(a_pc_the_other_instance_vouches_for_adopts_its_device_which_gives_no_access_by_itself) {
+    struct adopt_world a;
+    adopt_open(&a, "adopt", true);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwt;
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    struct reply r;
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf id, v;
+    buf_init(&id, alloc_heap());
+    buf_init(&v, alloc_heap());
+    member(&r, "device_id", &id);
+    CHECK(str_starts_with(buf_str(&id), STR("dev_")));
+    member(&r, "name", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("nelsonpc"));
+    member(&r, "token_url", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("https://auth.example/api/auth/device/token"));
+    member(&r, "machine_subject", &v);
+    CHECK_STR_EQ(buf_str(&v), STR("device:u1/nelsonpc"));
+    buf_drop(&r.body);
+
+    // The record alone gives nothing: its owner isn't a user here yet.
+    token(&a.w, &k, buf_str(&id), "machine", &fresh, &r);
+    CHECK_EQ(r.status, 403U);
+    CHECK(says(&r, "account_not_approved"));
+    buf_drop(&r.body);
+    // Once the owner is, the device's key gets this instance's tokens.
+    put_user(&a.w, "u1", "admin", "{}");
+    token(&a.w, &k, buf_str(&id), "machine", &(struct assertion){.life = 60, .jti = "j2"}, &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+
+    // The same assertion again is spent.
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "assertion_replayed"));
+    buf_drop(&r.body);
+
+    buf_drop(&v);
+    buf_drop(&id);
+    buf_drop(&jwt);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(adopt_refuses_a_forged_token_a_wrong_purpose_and_another_key) {
+    struct adopt_world a;
+    adopt_open(&a, "adopt-refused", true);
+    struct machine_key k, other;
+    machine_key_new(&k);
+    machine_key_new(&other);
+    struct reply r;
+
+    // Forged: the other instance's issuer, signed by a key the trust file doesn't name.
+    struct auth_signer *forger = nullptr;
+    struct error err;
+    CHECK_EQ(auth_signer_generate(cloud_iss, 2048, &forger, &err), status_ok);
+    auth_signer_set_clock(forger, test_clock, nullptr);
+    struct buf jwt;
+    cloud_token(forger, "machine", "u1", "nelsonpc", &jwt);
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    auth_signer_free(forger);
+
+    // The wrong purpose: a person's token from there vouches for nothing here.
+    cloud_token(a.cloud, "user", "u1", "nelsonpc", &jwt);
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    // The assertion signed by a key other than the one registered.
+    adopt(&a.w, buf_str(&jwt), &k, &other, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_assertion"));
+    buf_drop(&r.body);
+    // An assertion that isn't for the token's machine.
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/treadmill", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_assertion"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+
+    // A token whose subject isn't its device's names no owner here.
+    {
+        struct auth_pair claims[] = {{STR("purpose"), STR("machine")}, {STR("device"), STR("nelsonpc")}};
+        int64_t exp = 0;
+        buf_init(&jwt, alloc_heap());
+        CHECK_EQ(auth_signer_sign_json(a.cloud, STR("device:u1/treadmill"), cloud_iss, 900, claims, 2, nullptr, 0,
+                                       &jwt, &exp, &err),
+                 status_ok);
+        adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/treadmill", &r);
+        CHECK_EQ(r.status, 403U);
+        CHECK(says(&r, "invalid_token"));
+        buf_drop(&r.body);
+        buf_drop(&jwt);
+    }
+
+    // An agent device isn't adopted.
+    cloud_token(a.cloud, "machine", "u1", "agent-one", &jwt);
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/agent-one", &r);
+    CHECK_EQ(r.status, 403U);
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+
+    machine_key_drop(&other);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
+
+TEST(without_a_trust_file_nothing_is_adopted) {
+    struct adopt_world a;
+    adopt_open(&a, "adopt-untrusted", false);
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf jwt;
+    cloud_token(a.cloud, "machine", "u1", "nelsonpc", &jwt);
+    struct reply r;
+    adopt(&a.w, buf_str(&jwt), &k, &k, "device:u1/nelsonpc", &r);
+    CHECK_EQ(r.status, 401U);
+    CHECK(says(&r, "invalid_token"));
+    buf_drop(&r.body);
+    buf_drop(&jwt);
+    machine_key_drop(&k);
+    adopt_close(&a);
+}
