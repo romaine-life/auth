@@ -282,3 +282,13 @@ message OauthRefresh {
   // When it was used or revoked; 0 while it's live.
   int64 revoked_ms = 9;
 }
+
+// auth.owner-vouch, keyed by a user's id: when the other instance (auth.romaine.life) last vouched
+// that this person's devices may have machine tokens (AUT-21 Ruling 7). Written by each
+// device-adopt vouched call (a PC's adopt, and its grants re-sync every run), from a machine token
+// the cloud mints only for an approved owner. It counts for the machine exchange alone, and only
+// while fresh: it makes no one a person here. Interim: removed with adopt at the cloud's C cutover.
+message OwnerVouch {
+  // The vouching token's iat.
+  int64 vouched_ms = 1;
+}

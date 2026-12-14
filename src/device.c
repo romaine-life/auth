@@ -822,6 +822,82 @@ STATUS static enum status device_assertion_by_key(struct auth_device_call *c, st
     return st;
 }
 
+// ---- the cloud's vouch for a device owner (AUT-21 Ruling 7)
+//
+// How long home acts on the cloud's last vouch for an owner (auth.owner-vouch). The PCs re-vouch on
+// every converge run (about every 40 minutes, and at boot); past this it lapses, and home answers
+// owner_unvouched, which the client takes as home unable to answer and asks the cloud.
+#define DEVICE_OWNER_VOUCH_MS (60LL * 60 * 1000)
+
+// The machine exchange's check of a device's owner: an approved person here (admin or user), as
+// enroll needs; or, with no record of them here, the cloud's vouch, while fresh. A record here with
+// another role (disabled) refuses whatever the vouch says: home's own disable is never undone by the
+// cloud. No record and no fresh vouch is no refusal: home doesn't know, and says so (409
+// owner_unvouched), so the client asks the cloud, which refuses a disabled owner itself.
+STATUS static enum status device_owner_approved(struct auth_device_call *c, str owner) {
+    struct auth_rec_user u = {};
+    uint64_t version = 0;
+    bool found = false;
+    if (auth_store_get(c->d->store, auth_record_user, owner, &u, &version, &found, &c->err) != status_ok) {
+        return auth_device_internal(c);
+    }
+    bool approved = found && (str_eq(u.role, STR("admin")) || str_eq(u.role, STR("user")));
+    lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
+    if (approved) {
+        return status_ok;
+    }
+    if (found) {
+        error_set(&c->err, "the account this device belongs to isn't approved");
+        return auth_device_refuse(c, 403, "account_not_approved");
+    }
+    struct auth_rec_owner_vouch v = {};
+    if (auth_store_get(c->d->store, auth_record_owner_vouch, owner, &v, &version, &found, &c->err) != status_ok) {
+        return auth_device_internal(c);
+    }
+    if (found && c->now * 1000 - v.vouched_ms < DEVICE_OWNER_VOUCH_MS) {
+        return status_ok;
+    }
+    error_set(&c->err, found ? "the cloud's vouch for this device's owner has lapsed"
+                             : "this device's owner is not known here");
+    return auth_device_refuse(c, 409, "owner_unvouched");
+}
+
+// Records the cloud's vouch for owner, as of the vouching machine token jwt's iat (now if it has
+// none): only ever moved later.
+STATUS static enum status device_owner_vouch(struct auth_device_call *c, str owner, str jwt) {
+    yyjson_doc *claims = device_signed_claims(jwt);
+    yyjson_val *iat = claims != nullptr ? yyjson_obj_get(yyjson_doc_get_root(claims), "iat") : nullptr;
+    int64_t at = yyjson_is_int(iat) ? yyjson_get_sint(iat) * 1000 : c->now * 1000;
+    yyjson_doc_free(claims);
+    if (at > c->now * 1000) {
+        at = c->now * 1000;
+    }
+    enum status st = status_ok;
+    for (size_t attempt = 0; attempt < AUTH_DEVICE_TRIES; attempt++) {
+        struct auth_rec_owner_vouch v = {};
+        uint64_t version = 0;
+        bool found = false;
+        if (auth_store_get(c->d->store, auth_record_owner_vouch, owner, &v, &version, &found, &c->err) != status_ok) {
+            return auth_device_internal(c);
+        }
+        if (found && v.vouched_ms >= at) {
+            return status_ok;
+        }
+        struct auth_rec_owner_vouch fresh = {.vouched_ms = at};
+        struct auth_store_put put = {.record = auth_record_owner_vouch, .key = owner, .version = version, .msg = &fresh};
+        bool stale = false;
+        st = auth_device_change(c, &put, 1, &stale);
+        if (st != status_ok) {
+            return c->status != 0 ? st : auth_device_internal(c);
+        }
+        if (!stale) {
+            return status_ok;
+        }
+    }
+    error_set(&c->err, "the owner's vouch kept changing under the write");
+    return auth_device_internal(c);
+}
+
 // The machine's account, made on its first token and read on every one, so a demotion or a
 // disabled account holds at the next. Its apps, the grants, into apps.
 STATUS static enum status device_machine(struct auth_device_call *c, const struct auth_device_identity *m, str owner,
@@ -1117,9 +1193,9 @@ STATUS static enum status device_token(struct auth_device_call *c) {
             st = auth_device_refuse(c, 403, "audience_not_allowed");
         }
     }
-    struct auth_rec_user owner = {};
+    // The owner approved here, or vouched for by the cloud while fresh (AUT-21 Ruling 7).
     if (st == status_ok) {
-        st = auth_device_approved_user(c, dev.user, &owner);
+        st = device_owner_approved(c, dev.user);
     }
     struct auth_device_identity m = {};
     if (st == status_ok) {
@@ -1143,7 +1219,6 @@ STATUS static enum status device_token(struct auth_device_call *c) {
     if (m.id.a != nullptr) {
         auth_device_identity_drop(&m);
     }
-    lang_clear(alloc_heap(), &auth_rec_user_desc, &owner);
     buf_drop(&dev_id);
     buf_drop(&request_hash);
     lang_clear(alloc_heap(), &auth_rec_device_desc, &dev);
@@ -1197,8 +1272,8 @@ STATUS static enum status device_grants_mirror(struct auth_device_call *c, str s
 // claim, and its sub device:<owner>/<name>; a token for nelsonpc adopts only nelsonpc); the key is the assertion's, which
 // proves the PC holds it. The assertion's kid, iss and sub are the token's sub (device:<owner>/<name>),
 // its aud this route's URL. It writes one device record and the machine's account (as enroll does,
-// revoking a live device of the owner's with that name): it gives no access, since a token from it
-// still needs the owner approved here and the machine's grants. An agent device isn't adopted.
+// revoking a live device of the owner's with that name), and the cloud's vouch for its owner (AUT-21
+// Ruling 7), which lets the device have machine tokens while fresh; its grants are the cloud's. An agent device isn't adopted.
 //
 // Interim: the PCs hold two registrations until the cloud's C cutover (AUT-21 #22447), which
 // removes this route along with the cloud one.
@@ -1724,6 +1799,11 @@ STATUS static enum status device_grants_mirror(struct auth_device_call *c, str s
         if (st == status_ok) {
             auth_device_log(c, logline_level_info, "machine grants mirrored", "subject", subject);
         }
+    }
+    // The cloud minted this machine token only for an approved owner: its vouch, kept for the
+    // machine exchange (AUT-21 Ruling 7). Only for a machine adopted here (device_grants_machine).
+    if (st == status_ok) {
+        st = device_owner_vouch(c, owner, jwt);
     }
     lang_clear(alloc_heap(), &auth_rec_user_desc, &machine);
     yyjson_doc_free(doc);
