@@ -3,9 +3,11 @@
 #include <ammon_test.h>
 
 #include "../src/auth_internal.h"
+#include "auth.h"
 
 #include <netclient.h>
 #include <platform.h>
+#include <string.h>
 
 // A file of its own in the folder the tests run in.
 static void test_file(const char *leaf, struct buf *path) {
@@ -852,5 +854,50 @@ TEST(the_oidc_provider_s_routes) {
     auth_server_answer_drop(&a);
     (void)platform_file_remove(buf_str(&key), &err);
     remove_store(buf_str(&key));
+    buf_drop(&key);
+}
+
+// In the house program (auth_role_start) every line goes to the program's log: a config that names
+// a log file is refused, and one that doesn't starts, serves and stops.
+TEST(the_role_refuses_a_config_log_and_runs_without_one) {
+    struct buf key, file, k, d, json;
+    test_file("role.pem", &key);
+    test_file("role.json", &file);
+    buf_init(&k, alloc_heap());
+    buf_init(&d, alloc_heap());
+    buf_init(&json, alloc_heap());
+    auth_json_string(&k, buf_str(&key));
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    buf_format(&dir, "%.*s.store", (int)key.len, key.ptr);
+    auth_json_string(&d, buf_str(&dir));
+    struct error err;
+    const char *base = "{\"issuer\":\"https://auth.example\",\"bind\":\"127.0.0.1\",\"port\":0,\"signer_key\":%.*s,"
+                       "\"signer_key_generate\":true,\"store\":%.*s%s}";
+
+    buf_format(&json, base, (int)k.len, k.ptr, (int)d.len, d.ptr, ",\"log\":\"role.log\"");
+    CHECK_EQ(platform_file_write(buf_str(&file), buf_str(&json), &err), status_ok);
+    const str args[] = {STR("--config"), buf_str(&file)};
+    struct auth_role *r = nullptr;
+    CHECK_EQ(auth_role_start(args, 2, &r, &err), status_failed);
+    CHECK(r == nullptr);
+    CHECK(str_find(str_from(err.text), STR("leave \"log\" out")) < strlen(err.text));
+
+    buf_clear(&json);
+    buf_format(&json, base, (int)k.len, k.ptr, (int)d.len, d.ptr, "");
+    CHECK_EQ(platform_file_write(buf_str(&file), buf_str(&json), &err), status_ok);
+    CHECK_EQ(auth_role_start(args, 2, &r, &err), status_ok);
+    auth_role_stop(r);
+    CHECK_EQ(auth_role_wait(r), 0);
+    auth_role_free(r);
+
+    (void)platform_file_remove(buf_str(&file), &err);
+    (void)platform_file_remove(buf_str(&key), &err);
+    remove_store(buf_str(&key));
+    buf_drop(&dir);
+    buf_drop(&json);
+    buf_drop(&d);
+    buf_drop(&k);
+    buf_drop(&file);
     buf_drop(&key);
 }

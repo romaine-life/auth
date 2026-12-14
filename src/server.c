@@ -1162,8 +1162,8 @@ static void server_service_stop(void *ctx) {
 
 // `serve`'s args (--config FILE) read, the server made and serving, ending when stop does; in the
 // one process (platform_log), its lines go to platform_log_fields. On failure nothing is left.
-static enum status server_open(const str *args, size_t count, struct netclient_cancel *stop, bool platform_log,
-                               struct auth_server **out, struct error *err) {
+STATUS static enum status server_open(const str *args, size_t count, struct netclient_cancel *stop, bool platform_log,
+                                      struct auth_server **out, struct error *err) {
     *out = nullptr;
     if (count != 2 || !str_eq(args[0], STR("--config"))) {
         error_set(err, "serve --config FILE");
@@ -1178,6 +1178,15 @@ static enum status server_open(const str *args, size_t count, struct netclient_c
     }
     buf_drop(&json);
     if (st != status_ok) {
+        return status_failed;
+    }
+    // In the one process every line goes to the host's log (platform_log_fields). A log file in
+    // the config would be opened and never written, so it's refused rather than left empty (the
+    // home instance's log, AUT-21).
+    if (platform_log && config.log.len > 0) {
+        auth_server_config_drop(&config);
+        error_set(err, "the config names a log, but in the house program auth's lines go to the program's log: "
+                       "leave \"log\" out");
         return status_failed;
     }
     struct auth_server *s = nullptr;

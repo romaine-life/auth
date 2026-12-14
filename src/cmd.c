@@ -13,7 +13,7 @@
     "[--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID "    \
     "--minutes N, approve|deny --kind break-glass|azure-access|agent-device ID, agent-device "                        \
     "key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], git-credential "      \
-    "get|store|erase|register, serve --config FILE, or version"
+    "get|store|erase|register, serve --config FILE, trust --write FILE, or version"
 
 void auth_op_path(str arg, struct buf *out) {
     bool drive = arg.len >= 3 &&
@@ -369,6 +369,25 @@ STATUS static enum status cmd_bao(const str *args, size_t count, struct error *e
     return st;
 }
 
+// `trust --write FILE`: the trust file this release declares (release/trust.json), written whole over
+// the last one, as `source access --write` writes source's. converge's roles runs it each release for
+// the home instance (AUT-21); nobody edits the file by hand.
+STATUS static enum status cmd_trust(const str *args, size_t count, struct error *err) {
+    if (count != 2 || !str_eq(args[0], STR("--write"))) {
+        error_set(err, "trust --write FILE");
+        return status_failed;
+    }
+    struct buf next;
+    buf_init(&next, alloc_heap());
+    buf_format(&next, "%.*s.new", (int)args[1].len, args[1].ptr);
+    enum status st = platform_file_write(buf_str(&next), auth_trust_declared(), err);
+    if (st == status_ok) {
+        st = platform_file_rename(buf_str(&next), args[1], err);
+    }
+    buf_drop(&next);
+    return st;
+}
+
 STATUS static enum status cmd_run(const struct auth_settings *settings, const str *args, size_t count,
                                   struct error *err) {
     if (count == 0) {
@@ -452,6 +471,9 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     }
     if (str_eq(name, STR("make-key"))) {
         return auth_cmd_make_key(&args[1], count - 1, err);
+    }
+    if (str_eq(name, STR("trust"))) {
+        return cmd_trust(&args[1], count - 1, err);
     }
     error_set(err, "unknown command");
     return status_failed;

@@ -495,6 +495,10 @@ void auth_server_free(struct auth_server *s);
 //                "vouches": ["azure-federation"], "access": "read"}]}
 struct auth_peers;
 
+// The home instance's trust file as this release declares it (release/trust.json, built in): what
+// `trust --write FILE` writes whole, each release, for the house program's auth role (AUT-21).
+str auth_trust_declared(void);
+
 // The trust file at path; an issuer whose keys are a URL in place of a key set is refused.
 STATUS enum status auth_peers_load(str path, struct auth_peers **out, struct error *err);
 void auth_peers_free(struct auth_peers *p);

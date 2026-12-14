@@ -132,3 +132,24 @@ TEST(a_token_of_the_other_instance_vouches_only_for_what_the_trust_file_grants) 
     buf_drop(&path);
     buf_drop(&temp);
 }
+
+// The trust file this release declares (release/trust.json) loads as a trust file: auth.romaine.life's
+// keys inline, never a URL, and no public targets.
+TEST(the_declared_trust_file_loads) {
+    struct error err = {};
+    struct buf temp, path, leaf;
+    buf_init(&temp, alloc_heap());
+    buf_init(&path, alloc_heap());
+    buf_init(&leaf, alloc_heap());
+    platform_temp_dir(&temp);
+    buf_format(&leaf, "auth-declared-trust-%u.json", (unsigned)platform_process_id());
+    platform_path_join(&path, buf_str(&temp), buf_str(&leaf));
+    CHECK_EQ(platform_file_write(buf_str(&path), auth_trust_declared(), &err), status_ok);
+    struct auth_peers *p = nullptr;
+    CHECK_EQ(auth_peers_load(buf_str(&path), &p, &err), status_ok);
+    auth_peers_free(p);
+    (void)platform_file_remove(buf_str(&path), &err);
+    buf_drop(&leaf);
+    buf_drop(&path);
+    buf_drop(&temp);
+}

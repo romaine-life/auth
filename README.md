@@ -353,14 +353,18 @@ declared for upstairspc only:
   pc-drive-layout). converge's roles carried its signer key and store over;
 - `D:\Programs\anvil\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
   "http://upstairspc:9420", "bind": "0.0.0.0", "port": 9420, "signer_key":
-  "D:\Programs\anvil\auth\signer.pem", "store": "D:\Programs\anvil\auth\store", "log": "<log>",
-  "trust": "D:\Programs\anvil\auth\trust.json"}`. The log is
-  ix/platform's `platform_app_log_path` for "auth" (kb world-owns-every-log). The store is the
+  "D:\Programs\anvil\auth\signer.pem", "store": "D:\Programs\anvil\auth\store",
+  "trust": "D:\Programs\anvil\auth\trust.json"}`. It names no `log`: in the house program auth's
+  lines go to the program's log (kb world-owns-every-log), and a role's config that names one is
+  refused, since the file would be opened and never written. The store is the
   house's records layer over that folder (`house_host` of one member) until the house's one log is
-  born. The trust file names auth.romaine.life's issuer, its public keys inline (its JWKS as it
-  stands), and what its tokens may vouch for here; its grants come with the consumer moves (10c to
-  10f);
-- the signer key `D:\auth\signer.pem`, made once and never again: a new key would leave every
+  born;
+- the trust file, written whole each release by `romaine-auth trust --write FILE` from the one built
+  into the program (`release/trust.json`), as `source access --write` writes source's: nobody edits
+  it by hand. It names auth.romaine.life's issuer, its public keys inline (its JWKS as it stands),
+  and what its tokens may vouch for here; its grants come with the consumer moves (10c to 10f). When
+  the cloud's key changes, a new release carries its new key set;
+- the signer key `D:\Programs\anvil\auth\signer.pem`, made once and never again: a new key would leave every
   holder of a token from the old one unable to check it;
 - the firewall rule `ix auth`: TCP 9420 from the house's PCs alone: the LAN, 192.168.50.0/24, and
   the PCs' own tailnet addresses; never the AKS front door's connector.
