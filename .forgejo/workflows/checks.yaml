@@ -2,8 +2,8 @@ name: Checks
 
 # The check no suite runs here: this repository's file conventions (a trailing newline,
 # .yaml rather than .yml, no underscores in names but where a format expects them). It reads
-# every tracked file, so it runs on every change. The C, web-app, release and tofu suites
-# run the rest (pipeline-templates fleet.json).
+# every tracked file, so it runs on every change. The C suite runs the rest
+# (infra-bootstrap tofu/forgejo-repositories.tf, ci-c).
 
 on:
   pull_request:

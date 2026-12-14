@@ -330,13 +330,16 @@ record was read at; a stale one is refused, and the caller reads again.
 The signing key isn't a record: it stays in `signer_key`, which no other app reads. Providers'
 tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
 
-## Stack
+## Where it runs
 
-- **Hono** on Node 22 (Web Standards request/response, portable to Bun / edge if we want it)
-- **Better Auth** for the OAuth/OIDC flow, session storage, custom user fields, and JWT issuance
-- **Drizzle** (postgres-js driver) against a **CloudNativePG** Postgres cluster running in this app's namespace
-- All secrets injected via env: DB creds come from CNPG's auto-managed `auth-db-app` Secret; OAuth client secrets and `BETTER_AUTH_SECRET` arrive via an ExternalSecret synced from the auth-owned `ng6-auth` Key Vault. The pod itself has no direct Azure dependencies
-- **Logs**: the estate's one log line ([ordos/logline](https://forgejo.romaine.life/ix/logline), `@ordos/logline` from Forgejo's npm registry, read through `.npmrc`) on stdout, through `src/log.ts`: a fixed message and `key=value` fields, one `request` line per answered request (method, path without its query, status, ms). A token, code, cookie, certificate or Authorization value is never passed to the log; error text, upstream bodies and caller-supplied values go through `outside`/`errorText`, which mask credentials
+This repository is the C program, a world component, and nothing more. It holds no image,
+chart or tofu stack: a world member ships no deployed service (kb world-members-no-cluster-images).
+The cloud deployment is [romaine-life/auth-service](https://forgejo.romaine.life/romaine-life/auth-service),
+auth's split (AUT-19). That repository builds this program's Linux image from ix/auth at the
+version the world's list names, and holds the chart, the tofu and the TypeScript service the
+program replaces (AUT-21, ORD-1174). At home the program is the house program's `auth` role
+(AUT-21 10b). Sections here that name a `.ts` file, a `k8s/` path or a Postgres table describe that
+TypeScript service, whose code and chart are in auth-service.
 
 ## Endpoints
 
@@ -1055,56 +1058,3 @@ and run `npx @better-auth/cli generate` to regenerate the schema, then
 
 Per-app data heavier than a few KV-style preferences belongs in the app's own
 database keyed by `user.id`, not in `apps`.
-
-## Local development
-
-```sh
-npm install
-docker run -d --name auth-pg -p 5432:5432 \
-  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=auth \
-  postgres:17
-export DATABASE_URL=postgres://postgres:postgres@localhost:5432/auth
-export BETTER_AUTH_SECRET=$(openssl rand -hex 32)
-export MICROSOFT_CLIENT_ID=...      # see Key Vault `microsoft-oauth-client-id`
-export MICROSOFT_CLIENT_SECRET=...
-export GOOGLE_CLIENT_ID=...
-export GOOGLE_CLIENT_SECRET=...
-export BASE_URL=http://localhost:3000
-npm run db:push
-npm run dev
-```
-
-## Deployment
-
-ArgoCD renders the Helm chart in [k8s/](k8s/) (Application manifest lives in
-`infra-bootstrap/k8s/apps/auth.yaml`). The pipeline is:
-
-1. CI comes from pipeline-templates' suites (its `fleet.json` entry). A merge that changes the server or `romaine-auth` releases v0.1.N: the crate's tag, which ordos links as its romaine-auth role, and the image, self-tested and pushed to `romainecr`; the release opens a checked PR updating `k8s/values.yaml`.
-2. After that image pin merges, ArgoCD rolls the Deployment.
-3. CNPG manages the Postgres cluster lifecycle alongside
-
-Cluster credentials come from CNPG's auto-generated `auth-db-app` Secret;
-OAuth client secrets and `BETTER_AUTH_SECRET` come from the auth-owned
-`ng6-auth` Key Vault via an ExternalSecret in
-[k8s/externalsecret.yaml](k8s/externalsecret.yaml).
-
-## Bootstrap dance
-
-After the first `tofu apply` against this repo (which writes `auth-better-auth-secret` to Key Vault) and the first ArgoCD sync (which brings up the Postgres cluster and the auth pod):
-
-1. **Once-only** — push the Drizzle schema into the empty `auth` database. `drizzle-kit` isn't shipped in the production image (devDep only), so do it from your laptop via a port-forward:
-
-   ```sh
-   kubectl -n auth port-forward svc/auth-db-rw 5432:5432 &
-   export DATABASE_URL="$(kubectl -n auth get secret auth-db-app -o jsonpath='{.data.uri}' | base64 -d | sed 's/auth-db-rw\.auth\.svc\.cluster\.local/localhost/')"
-   npm run db:push
-   ```
-
-   The pod will crash-loop until this is done (Better Auth queries tables that don't exist yet). Once pushed, the next pod start succeeds.
-2. The tofu lockfile for this repo is created by running the `Update Tofu Lockfile` workflow once via `workflow_dispatch`. After that, the `Check Tofu Lockfile` check on PRs will pass.
-
-## Follow-ups (separate PRs)
-
-- **infra-bootstrap**: add `https://auth.romaine.life/api/auth/callback/microsoft` to the `azuread_application.microsoft_login` redirect URIs and drop the per-app SPA redirects
-- **infra-bootstrap**: add `k8s/apps/auth.yaml` ArgoCD Application pointing at this repo
-- **per-app PRs** (kill-me, plant-agent, investing, house-hunt, fzt-frontend): replace `microsoft-routes.js` + shared-secret JWT with JWKS verification; replace MSAL frontend with the redirect snippet above
