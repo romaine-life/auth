@@ -101,7 +101,7 @@ struct auth_pages *auth_pages_new(const struct auth_pages_options *o) {
     buf_init(&p->code_url, alloc_heap());
     if (o->pc) {
         // https://auth.romaine.life's PC host is https://pc.auth.romaine.life.
-        str origin = auth_origin_of(o->issuer);
+        str origin = auth_origin_of(o->public_url.len > 0 ? o->public_url : o->issuer);
         size_t scheme = str_find(origin, STR("://"));
         if (scheme < origin.len) {
             buf_put(&p->code_url, str_slice(origin, 0, scheme + 3));

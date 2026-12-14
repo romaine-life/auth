@@ -24,6 +24,7 @@ struct auth_devices {
     const struct auth_sshca *ssh_ca;
     struct auth_trust *users; // the server's own tokens: enroll's bearer, and a machine's token
     struct auth_sessions *sessions; // a browser's, for the approval pages' administrator
+    struct buf public_url; // where devices and browsers reach it (its public_url, or its issuer)
     struct buf token_url;
     struct buf tailscale_audience;
     auth_clock_fn *now;

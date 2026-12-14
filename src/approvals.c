@@ -571,7 +571,7 @@ STATUS static enum status approval_grant_request(struct auth_device_call *c, enu
         buf_drop(&redacted);
         struct buf url;
         buf_init(&url, alloc_heap());
-        buf_put(&url, auth_signer_issuer(c->d->signer));
+        buf_put(&url, buf_str(&c->d->public_url));
         buf_put(&url, azure ? STR("/azure-access/") : STR("/break-glass/"));
         buf_put(&url, buf_str(&id));
         struct auth_json j;
@@ -905,7 +905,7 @@ STATUS static enum status approval_agent_request(struct auth_device_call *c) {
         approval_log(c, logline_level_info, "agent device requested", fields, sizeof fields / sizeof fields[0]);
         struct buf url;
         buf_init(&url, alloc_heap());
-        buf_put(&url, auth_signer_issuer(c->d->signer));
+        buf_put(&url, buf_str(&c->d->public_url));
         buf_put(&url, STR("/agent-device/"));
         buf_put(&url, buf_str(&id));
         struct auth_json j;

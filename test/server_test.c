@@ -51,6 +51,12 @@ TEST(the_config_is_read_and_checked) {
 
     CHECK_EQ(read_config("{\"signer_key\":\"k.pem\"}", &why), status_failed);
     CHECK_STR_EQ(buf_str(&why), STR("the config's issuer isn't an http(s) URL"));
+    CHECK_EQ(read_config("{\"issuer\":\"https://auth.example/auth\",\"public_url\":\"http://pc:9420/auth\","
+                         "\"signer_key\":\"k.pem\",\"store\":\"s\"}",
+                         &why),
+             status_failed);
+    CHECK_STR_EQ(buf_str(&why), STR("the config's public_url isn't scheme://host[:port], http or https: auth is "
+                                    "served at its listener's root"));
     CHECK_EQ(read_config("{\"issuer\":\"https://auth.example\",\"port\":70000,\"signer_key\":\"k.pem\"}", &why),
              status_failed);
     CHECK_STR_EQ(buf_str(&why), STR("the config's port isn't 0 to 65535"));
@@ -824,6 +830,24 @@ TEST(the_oidc_provider_s_routes) {
                        &a);
     CHECK_EQ(a.status, 401U);
     CHECK(str_find(buf_str(&a.body), STR("\"invalid_client\"")) < a.body.len);
+    auth_server_free(s);
+
+    // With a public_url (at home), the addresses are its and the issuer is only the tokens' iss.
+    remove_store(buf_str(&key));
+    s = server_with(buf_str(&key), STR(",\"public_url\":\"http://upstairspc:9420\""), &err);
+    CHECK(s != nullptr);
+    answer(s, "GET", "/.well-known/openid-configuration", &a);
+    CHECK(str_find(buf_str(&a.body), STR("\"issuer\":\"https://auth.example\"")) < a.body.len);
+    CHECK(str_find(buf_str(&a.body),
+                   STR("\"authorization_endpoint\":\"http://upstairspc:9420/api/auth/oauth2/authorize\"")) <
+          a.body.len);
+    auth_server_answer(s,
+                       &(struct auth_server_request){.method = STR("GET"),
+                                                     .path = STR("/api/auth/oauth2/authorize"),
+                                                     .query = STR("client_id=nobody&response_type=code")},
+                       &a);
+    CHECK(str_find(buf_str(&a.fields), STR("Location: http://upstairspc:9420/api/auth/error?error=invalid_client&")) <
+          a.fields.len);
     auth_server_free(s);
     auth_server_answer_drop(&a);
     (void)platform_file_remove(buf_str(&key), &err);

@@ -147,7 +147,7 @@ tokens until their original 24-hour expiry.
 
 `include/auth_token.h` is the C side's token library, moved here from ix/source (ORD-1173) so that
 auth and source share one copy. It checks JWTs (RS256 and ES256) against the issuers a program
-trusts (`auth_trust`: an issuer's JWKS read through the host's fetch, re-read only for a key it lacks),
+trusts (`auth_trust`: an issuer's JWKS read through the host's fetch, re-read only for a key it lacks, or given inline),
 says what a checked token may do (`auth_rules`: grants by issuer, claim patterns and targets, plus
 targets anyone may read), and signs RS256 tokens as an issuer of its own (`auth_signer`: its JWKS and
 OpenID discovery document, its key kept as PEM). It is the first piece of one auth program in C, run
@@ -163,7 +163,9 @@ the world and in the cloud. Its config is JSON:
  "signer_key": "/data/signer.pem", "store": "/data/store", "log": ""}
 ```
 
-`issuer` is its tokens' `iss` and the base of its discovery document; `bind` is `""` for loopback or
+`issuer` is its tokens' `iss` and the base of its discovery document; `public_url`, when set, is
+where browsers and clients reach it in the issuer's place, `scheme://host[:port]` with no path (it is
+served at its listener's root), and every address it gives out starts there; `bind` is `""` for loopback or
 `"0.0.0.0"` behind a gateway; `signer_key` is the RS256 key's PEM file. In the cloud that file is
 Key Vault's `auth-jwt-signing-key`, mounted read-only, and a missing one stops the server rather
 than make a new key, which would leave every app holding tokens it can no longer check;
@@ -329,6 +331,46 @@ record was read at; a stale one is refused, and the caller reads again.
 
 The signing key isn't a record: it stays in `signer_key`, which no other app reads. Providers'
 tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
+
+### At home: the house program's `auth` role (AUT-21 10b)
+
+At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
+own: the program routes the name `auth` to `auth_run`, and the release tool deploys it to both PCs
+with the rest. It serves on upstairspc at the root of its own listener, port 9420, with the issuer
+`https://ix.romaine.life/auth` and the public URL `http://upstairspc:9420` (AUT-21). The issuer is
+the tokens' `iss` alone: an identifier, never fetched or resolved. Every address auth gives a
+browser or client (discovery's endpoints, sign-in's redirect_uri, `/cli`, the approval pages'
+links, the assertions' URLs, the session cookie's Secure) comes from `public_url`. Started by
+Windows' Service Control Manager, `serve` runs as the service `auth` until its stop (ix/platform's
+`platform_service_run`); otherwise it runs until SIGINT or SIGTERM.
+
+What the house program's home-sync steps set up on upstairspc (house-program-shell, ORD-1198),
+declared for upstairspc only:
+
+- the service `auth`: `auth.exe serve --config D:\auth\config.json` from the program's folder, as
+  `NT SERVICE\auth`, with `D:\auth` and the log's folder granted to that account;
+- `D:\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
+  "http://upstairspc:9420", "bind": "0.0.0.0", "port": 9420, "signer_key": "D:\auth\signer.pem",
+  "store": "D:\auth\store", "log": "<log>", "trust": "D:\auth\trust.json"}`. The log is
+  ix/platform's `platform_app_log_path` for "auth" (kb world-owns-every-log). The store is the
+  house's records layer over that folder (`house_host` of one member) until the house's one log is
+  born. The trust file names auth.romaine.life's issuer, its public keys inline (its JWKS as it
+  stands), and what its tokens may vouch for here; its grants come with the consumer moves (10c to
+  10f);
+- the signer key `D:\auth\signer.pem`, made once and never again: a new key would leave every
+  holder of a token from the old one unable to check it;
+- the firewall rule `ix auth`: TCP 9420 from the house's PCs alone: the LAN, 192.168.50.0/24, and
+  the PCs' own tailnet addresses; never the AKS front door's connector.
+
+Nothing outside the house calls it: its clients are the PCs, sessions, SSH certificates and
+source's tokens, and it works with no internet (kb auth-one-c-program-two-deployments). So it is
+not behind ix.romaine.life's front door. Clients reach it at its configured address on upstairspc,
+port 9420, never through public DNS. Its issuer, `https://ix.romaine.life/auth`, is an identifier
+only.
+
+Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
+never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is
+then a change to the trust file on both sides.
 
 ## Where it runs
 

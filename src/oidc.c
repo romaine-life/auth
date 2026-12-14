@@ -54,7 +54,8 @@ struct auth_oidc {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_signer *signer;
-    struct buf issuer;
+    struct buf issuer;     // the iss
+    struct buf public_url; // where it is reached
     auth_clock_fn *now;
     void *now_ctx;
     auth_devices_log_fn *log;
@@ -80,6 +81,12 @@ struct auth_oidc *auth_oidc_new(const struct auth_oidc_options *o) {
         issuer.len--;
     }
     buf_put(&p->issuer, issuer);
+    buf_init(&p->public_url, alloc_heap());
+    str public_url = o->public_url.len > 0 ? o->public_url : issuer;
+    while (public_url.len > 0 && public_url.ptr[public_url.len - 1] == '/') {
+        public_url.len--;
+    }
+    buf_put(&p->public_url, public_url);
     return p;
 }
 
@@ -88,6 +95,7 @@ void auth_oidc_free(struct auth_oidc *p) {
         return;
     }
     buf_drop(&p->issuer);
+    buf_drop(&p->public_url);
     ALLOC_DROP(alloc_heap(), p, 1);
 }
 
@@ -111,7 +119,7 @@ static void oidc_endpoint(struct buf *out, const struct auth_oidc *p, const char
     buf_put(out, STR(",\""));
     buf_put(out, str_from(key));
     buf_put(out, STR("\":\""));
-    buf_put(out, buf_str(&p->issuer));
+    buf_put(out, buf_str(&p->public_url));
     buf_put(out, str_from(path));
     buf_put_byte(out, '"');
 }
@@ -304,7 +312,7 @@ static void oidc_error_page(struct auth_oidc *p, struct auth_server_answer *out,
                             const char *description) {
     struct buf location;
     buf_init(&location, alloc_heap());
-    buf_put(&location, buf_str(&p->issuer));
+    buf_put(&location, buf_str(&p->public_url));
     buf_put(&location, STR("/api/auth/error?error="));
     auth_query_escape(&location, str_from(error));
     buf_put(&location, STR("&error_description="));

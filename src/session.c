@@ -59,7 +59,7 @@ static const char *const session_service_domains[] = {
 struct auth_sessions {
     struct auth_store *store;
     const struct auth_signer *signer;
-    struct buf issuer_origin;
+    struct buf own_origin;
     struct buf *trusted;
     size_t trusted_count;
     struct buf cookie_domain;
@@ -163,10 +163,11 @@ struct auth_sessions *auth_sessions_new(const struct auth_sessions_options *o) {
                                 .now = session_system_now,
                                 .log = o->log,
                                 .log_ctx = o->log_ctx};
-    str issuer = auth_signer_issuer(o->signer);
-    s->secure = str_starts_with(issuer, STR("https://"));
-    buf_init(&s->issuer_origin, alloc_heap());
-    buf_put(&s->issuer_origin, auth_origin_of(issuer));
+    // Where browsers reach it (its public_url, or its issuer): the cookie's Secure, its own origin.
+    str reached = o->public_url.len > 0 ? o->public_url : auth_signer_issuer(o->signer);
+    s->secure = str_starts_with(reached, STR("https://"));
+    buf_init(&s->own_origin, alloc_heap());
+    buf_put(&s->own_origin, auth_origin_of(reached));
     buf_init(&s->cookie_domain, alloc_heap());
     buf_put(&s->cookie_domain, o->cookie_domain);
     if (o->trusted_count > 0) {
@@ -190,7 +191,7 @@ void auth_sessions_free(struct auth_sessions *s) {
         ALLOC_DROP(alloc_heap(), s->trusted, s->trusted_count);
     }
     buf_drop(&s->cookie_domain);
-    buf_drop(&s->issuer_origin);
+    buf_drop(&s->own_origin);
     ALLOC_DROP(alloc_heap(), s, 1);
 }
 
@@ -282,7 +283,7 @@ bool auth_sessions_origin_trusted(struct auth_sessions *s, str origin) {
     if (origin.len == 0) {
         return false;
     }
-    if (str_eq(origin, buf_str(&s->issuer_origin))) {
+    if (str_eq(origin, buf_str(&s->own_origin))) {
         return true;
     }
     for (size_t i = 0; i < s->trusted_count; i++) {

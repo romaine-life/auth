@@ -196,12 +196,35 @@ STATUS static enum status access_read(struct auth_access_file *f, const struct a
         str keys_url;
         if (access_only(v, "an issuer", issuer_keys, 3, nullptr, 0, err) != status_ok ||
             access_need(v, "an issuer", "iss", &iss, err) != status_ok ||
-            access_need(v, "an issuer", "audience", &audience, err) != status_ok ||
-            access_need(v, "an issuer", "keys", &keys_url, err) != status_ok) {
+            access_need(v, "an issuer", "audience", &audience, err) != status_ok) {
+            return status_failed;
+        }
+        // Its keys inline, a key set ({"keys": [JWK, ...]}), never fetched: the issuer needn't be
+        // reachable from here. Otherwise the URL of its key set.
+        yyjson_val *inline_keys = yyjson_obj_get(v, "keys");
+        if (yyjson_is_obj(inline_keys)) {
+            yyjson_alc alc;
+            auth_yyjson_alc(&alc);
+            size_t len = 0;
+            char *jwks = yyjson_val_write_opts(inline_keys, YYJSON_WRITE_NOFLAG, &alc, &len, nullptr);
+            if (jwks == nullptr) {
+                fault("auth: a key set read as JSON can't be written back");
+            }
+            enum status st = auth_trust_issuer_jwks(trust, iss, audience, (str){jwks, len}, err);
+            alc.free(alc.ctx, jwks);
+            if (st != status_ok) {
+                struct error why = *err;
+                error_set(err, "issuer %.*s's keys: %s", (int)iss.len, iss.ptr, why.text);
+                return status_failed;
+            }
+            continue;
+        }
+        if (access_need(v, "an issuer", "keys", &keys_url, err) != status_ok) {
             return status_failed;
         }
         if (!can_fetch) {
-            error_set(err, "issuer %.*s's keys can't be read here", (int)iss.len, iss.ptr);
+            error_set(err, "issuer %.*s's keys can't be read here: give them inline, {\"keys\": [...]}",
+                      (int)iss.len, iss.ptr);
             return status_failed;
         }
         auth_trust_issuer(trust, iss, audience, keys_url);
@@ -262,8 +285,7 @@ struct auth_peers {
 
 static const struct auth_access_shape peers_shape = {.what = "the trust file", .targets = "vouches"};
 
-enum status auth_peers_load(str path, auth_fetch_fn *fetch, void *fetch_ctx, struct auth_peers **out,
-                            struct error *err) {
+enum status auth_peers_load(str path, struct auth_peers **out, struct error *err) {
     *out = nullptr;
     struct buf json;
     buf_init(&json, alloc_heap());
@@ -272,8 +294,8 @@ enum status auth_peers_load(str path, auth_fetch_fn *fetch, void *fetch_ctx, str
         return status_failed;
     }
     struct auth_peers *p = ALLOC_ZEROED(alloc_heap(), struct auth_peers, 1);
-    p->trust = auth_trust_new(fetch, fetch_ctx);
-    enum status st = auth_access_file_load(buf_str(&json), &peers_shape, p->trust, fetch != nullptr, &p->file, err);
+    p->trust = auth_trust_new(nullptr, nullptr); // its issuers' keys are inline, never fetched
+    enum status st = auth_access_file_load(buf_str(&json), &peers_shape, p->trust, false, &p->file, err);
     buf_drop(&json);
     if (st == status_ok && auth_access_file_rules(p->file)->public_count > 0) {
         error_set(err, "the trust file's targets are vouched for by a grant, never public");

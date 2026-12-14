@@ -75,16 +75,18 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
                                .now = device_system_now,
                                .log = o->log,
                                .log_ctx = o->log_ctx};
+    buf_init(&d->public_url, alloc_heap());
+    buf_put(&d->public_url, o->public_url.len > 0 ? o->public_url : auth_signer_issuer(o->signer));
     buf_init(&d->token_url, alloc_heap());
-    buf_put(&d->token_url, auth_signer_issuer(o->signer));
+    buf_put(&d->token_url, buf_str(&d->public_url));
     buf_put(&d->token_url, STR("/api/auth/device/token"));
     buf_init(&d->tailscale_audience, alloc_heap());
     buf_put(&d->tailscale_audience, o->tailscale_audience);
     buf_init(&d->decide_url, alloc_heap());
-    buf_put(&d->decide_url, auth_signer_issuer(o->signer));
+    buf_put(&d->decide_url, buf_str(&d->public_url));
     buf_put(&d->decide_url, STR("/api/approvals/decide"));
     buf_init(&d->give_url, alloc_heap());
-    buf_put(&d->give_url, auth_signer_issuer(o->signer));
+    buf_put(&d->give_url, buf_str(&d->public_url));
     buf_put(&d->give_url, STR("/api/approvals/give"));
     buf_init(&d->approvers, alloc_heap());
     for (size_t i = 0; i < o->approver_count; i++) {
@@ -117,6 +119,7 @@ void auth_devices_free(struct auth_devices *d) {
     buf_drop(&d->decide_url);
     buf_drop(&d->tailscale_audience);
     buf_drop(&d->token_url);
+    buf_drop(&d->public_url);
     ALLOC_DROP(alloc_heap(), d, 1);
 }
 

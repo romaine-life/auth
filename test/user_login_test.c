@@ -76,7 +76,7 @@ static void world_open(struct world *w, const char *name) {
     w->ul = auth_user_login_new(&(struct auth_user_login_options){.store = w->store,
                                                                   .sessions = w->sessions,
                                                                   .signer = w->signer,
-                                                                  .issuer = issuer,
+                                                                  .public_url = issuer,
                                                                   .log = record_log,
                                                                   .log_ctx = w});
     auth_user_login_set_clock(w->ul, test_clock, nullptr);

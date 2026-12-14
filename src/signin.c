@@ -40,7 +40,7 @@ struct auth_signin {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_trust *trust;
-    struct buf issuer;
+    struct buf public_url;
     bool secure;
     struct auth_signin_provider providers[AUTH_SIGNIN_PROVIDERS];
     struct buf strings[AUTH_SIGNIN_PROVIDERS][7]; // each provider's strings, copied
@@ -78,8 +78,8 @@ struct auth_signin *auth_signin_new(const struct auth_signin_options *o) {
                               .now = signin_system_now,
                               .log = o->log,
                               .log_ctx = o->log_ctx};
-    str issuer = signin_copy(&s->issuer, o->issuer);
-    s->secure = str_starts_with(issuer, STR("https://"));
+    str public_url = signin_copy(&s->public_url, o->public_url);
+    s->secure = str_starts_with(public_url, STR("https://"));
     for (size_t i = 0; i < o->provider_count; i++) {
         const struct auth_signin_provider *p = &o->providers[i];
         struct buf *b = s->strings[i];
@@ -110,7 +110,7 @@ void auth_signin_free(struct auth_signin *s) {
             buf_drop(&s->strings[i][j]);
         }
     }
-    buf_drop(&s->issuer);
+    buf_drop(&s->public_url);
     ALLOC_DROP(alloc_heap(), s, 1);
 }
 
@@ -212,7 +212,7 @@ static void signin_param(struct buf *url, const char *name, str value) {
 }
 
 static void signin_redirect_uri(const struct auth_signin *s, str provider, struct buf *out) {
-    buf_put(out, buf_str(&s->issuer));
+    buf_put(out, buf_str(&s->public_url));
     buf_put(out, STR("/api/auth/callback/"));
     buf_put(out, provider);
 }
@@ -322,7 +322,7 @@ static void signin_fail(struct auth_signin *s, struct auth_server_answer *out, s
     }
     struct buf url;
     buf_init(&url, alloc_heap());
-    buf_put(&url, buf_str(&s->issuer));
+    buf_put(&url, buf_str(&s->public_url));
     buf_put(&url, STR("/api/auth/error"));
     signin_param(&url, "error", code);
     signin_redirect(out, buf_str(&url));

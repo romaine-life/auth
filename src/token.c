@@ -259,6 +259,7 @@ struct token_issuer {
     bool per_tenant;
     const struct auth_signer *signer; // its key is the signer's, and keys stays empty
     struct token_keyset keys;          // under the trust's lock
+    bool fixed;                         // keys were given, not read: never read again
     bool read;                          // the keys were read once
     bool read_failed;                   // the last read of them failed
     int64_t next_read;                  // when they may be read again (the trust's clock)
@@ -419,6 +420,24 @@ void auth_trust_issuer(struct auth_trust *t, str iss, str audience, str keys_url
     buf_put(&i->keys_url, keys_url);
 }
 
+enum status auth_trust_issuer_jwks(struct auth_trust *t, str iss, str audience, str jwks, struct error *err) {
+    struct token_keyset keys = {};
+    if (token_keyset_read(jwks, &keys, err) != status_ok) {
+        token_keyset_drop(&keys);
+        return status_failed;
+    }
+    if (keys.len == 0) {
+        error_set(err, "the key set holds no RS256 or ES256 signing key");
+        token_keyset_drop(&keys);
+        return status_failed;
+    }
+    struct token_issuer *i = token_trust_add(t, iss, audience);
+    i->keys = keys;
+    i->fixed = true;
+    i->read = true;
+    return status_ok;
+}
+
 void auth_trust_tenant_issuer(struct auth_trust *t, str iss, str audience, str keys_url) {
     if (str_find(iss, STR("{tid}")) == iss.len) {
         fault("auth: a per-tenant issuer must name {tid}");
@@ -471,7 +490,8 @@ STATUS static enum status token_trust_key(struct auth_trust *t, struct token_iss
             return status_ok;
         }
         int64_t now = t->now(t->now_ctx);
-        bool may_read = round == 0 && t->fetch != nullptr && (!issuer->read || now >= issuer->next_read);
+        bool may_read = round == 0 && !issuer->fixed && t->fetch != nullptr &&
+                        (!issuer->read || now >= issuer->next_read);
         if (may_read) {
             issuer->read = true;
             issuer->next_read = now + auth_keys_refresh_s;

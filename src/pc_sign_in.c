@@ -55,7 +55,7 @@ struct auth_pc *auth_pc_new(const struct auth_pc_options *o) {
                           .log = o->log,
                           .log_ctx = o->log_ctx};
     buf_init(&p->origin, alloc_heap());
-    buf_put(&p->origin, auth_origin_of(o->issuer));
+    buf_put(&p->origin, auth_origin_of(o->public_url));
     return p;
 }
 

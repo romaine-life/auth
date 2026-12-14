@@ -153,7 +153,7 @@ static void world_open(struct world *w, const char *name) {
     w->signin = auth_signin_new(&(struct auth_signin_options){.store = w->store,
                                                               .sessions = w->sessions,
                                                               .trust = w->providers,
-                                                              .issuer = issuer,
+                                                              .public_url = issuer,
                                                               .providers = providers,
                                                               .provider_count = 2,
                                                               .post = post,

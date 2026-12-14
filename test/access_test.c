@@ -58,18 +58,8 @@ TEST(an_access_file_is_read_in_its_programs_shape_and_a_typo_is_refused) {
     CHECK(refused("[]", "isn't an object"));
 }
 
-// The home instance: its key set served through fetch.
+// The home instance, whose key set the trust file holds.
 static struct auth_signer *home = nullptr;
-
-STATUS static enum status home_keys(void *ctx, str url, struct buf *out, struct error *err) {
-    (void)ctx;
-    if (!str_eq(url, STR("https://home.example/auth/jwks"))) {
-        error_set(err, "connection refused");
-        return status_failed;
-    }
-    auth_signer_jwks(home, out);
-    return status_ok;
-}
 
 static void home_token(str purpose, struct buf *out) {
     struct error err;
@@ -90,17 +80,20 @@ TEST(a_token_of_the_other_instance_vouches_only_for_what_the_trust_file_grants) 
     buf_init(&leaf, alloc_heap());
     buf_format(&leaf, "auth-trust-%u.json", (unsigned)platform_process_id());
     platform_path_join(&path, buf_str(&temp), buf_str(&leaf));
-    CHECK_EQ(platform_file_write(buf_str(&path),
-                                 STR("{\"issuers\":[{\"iss\":\"https://home.example/auth\","
-                                     "\"audience\":\"https://cloud.example\","
-                                     "\"keys\":\"https://home.example/auth/jwks\"}],"
-                                     "\"grants\":[{\"name\":\"home-pcs\",\"iss\":\"https://home.example/auth\","
-                                     "\"claims\":{\"purpose\":\"machine\"},\"vouches\":[\"azure-federation\"],"
-                                     "\"access\":\"read\"}]}"),
-                                 &err),
-             status_ok);
+    // Home's key set inline, as its /api/auth/jwks gives it.
+    struct buf jwks, file;
+    buf_init(&jwks, alloc_heap());
+    buf_init(&file, alloc_heap());
+    auth_signer_jwks(home, &jwks);
+    buf_format(&file,
+               "{\"issuers\":[{\"iss\":\"https://home.example/auth\",\"audience\":\"https://cloud.example\","
+               "\"keys\":%.*s}],"
+               "\"grants\":[{\"name\":\"home-pcs\",\"iss\":\"https://home.example/auth\","
+               "\"claims\":{\"purpose\":\"machine\"},\"vouches\":[\"azure-federation\"],\"access\":\"read\"}]}",
+               (int)jwks.len, jwks.ptr);
+    CHECK_EQ(platform_file_write(buf_str(&path), buf_str(&file), &err), status_ok);
     struct auth_peers *p = nullptr;
-    CHECK_EQ(auth_peers_load(buf_str(&path), home_keys, nullptr, &p, &err), status_ok);
+    CHECK_EQ(auth_peers_load(buf_str(&path), &p, &err), status_ok);
     struct auth_token t;
     auth_token_init(&t, alloc_heap());
 
@@ -116,12 +109,22 @@ TEST(a_token_of_the_other_instance_vouches_only_for_what_the_trust_file_grants) 
     CHECK_EQ(auth_peers_vouch(nullptr, buf_str(&jwt), STR("azure-federation"), &t, &err), status_failed);
     auth_peers_free(p);
 
-    // A trust file has no public targets.
+    // A trust file has no public targets, and never sends for the other's keys.
     CHECK_EQ(platform_file_write(buf_str(&path), STR("{\"public\":[\"*\"]}"), &err), status_ok);
-    CHECK_EQ(auth_peers_load(buf_str(&path), home_keys, nullptr, &p, &err), status_failed);
+    CHECK_EQ(auth_peers_load(buf_str(&path), &p, &err), status_failed);
+    CHECK(p == nullptr);
+    CHECK_EQ(platform_file_write(buf_str(&path),
+                                 STR("{\"issuers\":[{\"iss\":\"https://home.example/auth\","
+                                     "\"audience\":\"https://cloud.example\","
+                                     "\"keys\":\"https://home.example/jwks\"}]}"),
+                                 &err),
+             status_ok);
+    CHECK_EQ(auth_peers_load(buf_str(&path), &p, &err), status_failed);
     CHECK(p == nullptr);
 
     (void)platform_file_remove(buf_str(&path), &err);
+    buf_drop(&file);
+    buf_drop(&jwks);
     auth_token_drop(&t);
     auth_signer_free(home);
     buf_drop(&leaf);

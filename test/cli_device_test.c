@@ -56,7 +56,7 @@ static void world_open(struct world *w, const char *name) {
                                                                     .cookie_domain = STR("romaine.life")});
     auth_sessions_set_clock(w->sessions, test_clock, nullptr);
     w->cli = auth_cli_device_new(&(struct auth_cli_device_options){
-        .store = w->store, .sessions = w->sessions, .signer = w->signer, .users = w->users, .issuer = issuer});
+        .store = w->store, .sessions = w->sessions, .signer = w->signer, .users = w->users, .public_url = issuer});
     auth_cli_device_set_clock(w->cli, test_clock, nullptr);
 }
 

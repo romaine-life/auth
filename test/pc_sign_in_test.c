@@ -72,7 +72,7 @@ static void world_open(struct world *w, const char *name) {
                                                                     .log_ctx = w});
     auth_sessions_set_clock(w->sessions, test_clock, nullptr);
     w->pc = auth_pc_new(&(struct auth_pc_options){
-        .store = w->store, .sessions = w->sessions, .issuer = issuer, .log = record_log, .log_ctx = w});
+        .store = w->store, .sessions = w->sessions, .public_url = issuer, .log = record_log, .log_ctx = w});
     auth_pc_set_clock(w->pc, test_clock, nullptr);
 }
 

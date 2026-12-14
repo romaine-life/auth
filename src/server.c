@@ -71,6 +71,8 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
     const char *why = nullptr;
     if (!str_starts_with(issuer, STR("https://")) && !str_starts_with(issuer, STR("http://"))) {
         why = "issuer isn't an http(s) URL";
+    } else if (out->public_url.len > 0 && auth_origin_of(buf_str(&out->public_url)).len != out->public_url.len) {
+        why = "public_url isn't scheme://host[:port], http or https: auth is served at its listener's root";
     } else if (out->port < 0 || out->port > 65535) {
         why = "port isn't 0 to 65535";
     } else if (out->pc_sign_in.some && (out->pc_sign_in.value.port < 0 || out->pc_sign_in.value.port > 65535)) {
@@ -317,6 +319,13 @@ STATUS static enum status server_tank_post(void *ctx, str url, str bearer, str j
     return st;
 }
 
+// Where browsers and clients reach this instance, at its listener's root: the config's public_url,
+// or its issuer when it names none (the cloud, where they are the same). The issuer is the tokens'
+// iss alone; every address this instance gives out starts here (AUT-21).
+static str server_public(const struct auth_server *s) {
+    return s->config.public_url.len > 0 ? buf_str(&s->config.public_url) : buf_str(&s->config.issuer);
+}
+
 // The providers the config names, their secrets read from their files, trusted in s->providers and
 // signed in with through s->signin.
 STATUS static enum status server_signin(struct auth_server *s, struct error *err) {
@@ -387,7 +396,7 @@ STATUS static enum status server_signin(struct auth_server *s, struct error *err
         s->signin = auth_signin_new(&(struct auth_signin_options){.store = s->store,
                                                                   .sessions = s->sessions,
                                                                   .trust = s->providers,
-                                                                  .issuer = buf_str(&s->config.issuer),
+                                                                  .public_url = server_public(s),
                                                                   .providers = providers,
                                                                   .provider_count = count,
                                                                   .post = server_post,
@@ -417,8 +426,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
         server_jwks(s, err) != status_ok ||
         auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok ||
         server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok ||
-        (s->config.trust.len > 0 &&
-         auth_peers_load(buf_str(&s->config.trust), server_fetch, s, &s->peers, err) != status_ok)) {
+        (s->config.trust.len > 0 && auth_peers_load(buf_str(&s->config.trust), &s->peers, err) != status_ok)) {
         auth_server_free(s);
         return status_failed;
     }
@@ -430,6 +438,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     auth_trust_set_jose_time(s->users, 0);
     s->sessions = auth_sessions_new(&(struct auth_sessions_options){.store = s->store,
                                                                     .signer = s->signer,
+                                                                    .public_url = server_public(s),
                                                                     .trusted = s->config.trusted_origins.items,
                                                                     .trusted_count = s->config.trusted_origins.len,
                                                                     .cookie_domain = buf_str(&s->config.cookie_domain),
@@ -437,6 +446,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                     .log_ctx = s});
     s->devices = auth_devices_new(&(struct auth_devices_options){.store = s->store,
                                                                  .signer = s->signer,
+                                                                 .public_url = server_public(s),
                                                                  .users = s->users,
                                                                  .sessions = s->sessions,
                                                                  .ssh_ca = s->ssh_ca,
@@ -454,20 +464,20 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     }
     s->pc = auth_pc_new(&(struct auth_pc_options){.store = s->store,
                                                   .sessions = s->sessions,
-                                                  .issuer = buf_str(&s->config.issuer),
+                                                  .public_url = server_public(s),
                                                   .log = server_log_for,
                                                   .log_ctx = s});
     s->user_login = auth_user_login_new(&(struct auth_user_login_options){.store = s->store,
                                                                           .sessions = s->sessions,
                                                                           .signer = s->signer,
-                                                                          .issuer = buf_str(&s->config.issuer),
+                                                                          .public_url = server_public(s),
                                                                           .log = server_log_for,
                                                                           .log_ctx = s});
     s->cli = auth_cli_device_new(&(struct auth_cli_device_options){.store = s->store,
                                                                   .sessions = s->sessions,
                                                                   .signer = s->signer,
                                                                   .users = s->users,
-                                                                  .issuer = buf_str(&s->config.issuer),
+                                                                  .public_url = server_public(s),
                                                                   .log = server_log_for,
                                                                   .log_ctx = s});
     s->tank = netclient_client_new(&(struct netclient_options){.dial_ms = 5'000,
@@ -480,6 +490,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                            .users = s->users,
                                                            .sessions = s->sessions,
                                                            .issuer = buf_str(&s->config.issuer),
+                                                           .public_url = server_public(s),
                                                            .pc = s->config.pc_sign_in.some,
                                                            .log = server_log_for,
                                                            .log_ctx = s});
@@ -495,6 +506,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                         .sessions = s->sessions,
                                                         .signer = s->signer,
                                                         .issuer = buf_str(&s->config.issuer),
+                                                        .public_url = server_public(s),
                                                         .log = server_log_for,
                                                         .log_ctx = s});
     if (server_signin(s, err) != status_ok) {
@@ -1109,6 +1121,23 @@ static void server_sweep(struct auth_server *s) {
     server_sweep_one(s, "OAuth code and token", st, removed, &err);
 }
 
+// serve's work: expired sessions swept, now and hourly, until it is stopped; then the open
+// requests are finished.
+static int server_service_main(void *ctx) {
+    struct auth_server *s = ctx;
+    do {
+        server_sweep(s);
+    } while (netclient_cancel_sleep(auth_cancel(), SERVER_SWEEP_MS) == netclient_ended_not);
+    server_log(s, logline_level_info, STR("stopping"), nullptr, 0);
+    return 0;
+}
+
+// The service's stop: ends server_service_main's wait, as SIGTERM does.
+static void server_service_stop(void *ctx) {
+    (void)ctx;
+    netclient_cancel_cancel(auth_cancel());
+}
+
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
     if (count != 2 || !str_eq(args[0], STR("--config"))) {
         error_set(err, "serve --config FILE");
@@ -1131,12 +1160,12 @@ STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *e
         st = auth_server_start(s, err);
     }
     if (st == status_ok) {
-        // Until SIGINT or SIGTERM (a pod's stop), then the open requests are finished; meanwhile
-        // expired sessions are swept, now and hourly.
-        do {
-            server_sweep(s);
-        } while (netclient_cancel_sleep(auth_cancel(), SERVER_SWEEP_MS) == netclient_ended_not);
-        server_log(s, logline_level_info, STR("stopping"), nullptr, 0);
+        // As the Windows service "auth" when the Service Control Manager started it (at home, on
+        // upstairspc), until its stop; otherwise until SIGINT or SIGTERM (a pod's stop, Ctrl+C).
+        int code = 0;
+        if (!platform_service_run(STR("auth"), server_service_main, server_service_stop, s, &code)) {
+            server_service_main(s);
+        }
     }
     auth_server_free(s);
     return st;

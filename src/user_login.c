@@ -35,7 +35,7 @@ struct auth_user_login {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_signer *signer;
-    struct buf issuer; // where user-login is, for the way back from signing in
+    struct buf public_url; // where user-login is, for the way back from signing in
     auth_clock_fn *now;
     void *now_ctx;
     auth_devices_log_fn *log;
@@ -55,12 +55,12 @@ struct auth_user_login *auth_user_login_new(const struct auth_user_login_options
                                   .now = user_login_system_now,
                                   .log = o->log,
                                   .log_ctx = o->log_ctx};
-    buf_init(&u->issuer, alloc_heap());
-    str issuer = o->issuer;
-    while (issuer.len > 0 && issuer.ptr[issuer.len - 1] == '/') {
-        issuer.len--;
+    buf_init(&u->public_url, alloc_heap());
+    str public_url = o->public_url;
+    while (public_url.len > 0 && public_url.ptr[public_url.len - 1] == '/') {
+        public_url.len--;
     }
-    buf_put(&u->issuer, issuer);
+    buf_put(&u->public_url, public_url);
     return u;
 }
 
@@ -68,7 +68,7 @@ void auth_user_login_free(struct auth_user_login *u) {
     if (u == nullptr) {
         return;
     }
-    buf_drop(&u->issuer);
+    buf_drop(&u->public_url);
     ALLOC_DROP(alloc_heap(), u, 1);
 }
 
@@ -211,7 +211,7 @@ static void user_login_sign_in_first(struct auth_user_login *u, str redirect_uri
     struct buf self, location;
     buf_init(&self, alloc_heap());
     buf_init(&location, alloc_heap());
-    buf_put(&self, buf_str(&u->issuer));
+    buf_put(&self, buf_str(&u->public_url));
     buf_put(&self, STR(USER_LOGIN_PATH "?redirect_uri="));
     auth_query_escape(&self, redirect_uri);
     buf_put(&self, STR("&code_challenge="));

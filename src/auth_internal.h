@@ -465,9 +465,10 @@ STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct 
 
 // --- The server (server.c, ORD-1174) -----------------------------------------------------------
 
-// `serve --config FILE`'s config, JSON: the issuer's URL (its tokens' iss, and where its discovery
-// document says its keys are), the address and port to listen at ("" for loopback, "0.0.0.0" behind
-// a gateway; port 0 for one the OS picks), the signer's PEM key file (made when it isn't there
+// `serve --config FILE`'s config, JSON: the issuer (its tokens' iss: an identifier, never fetched or
+// resolved), its public URL (where browsers and clients reach it, served at the root: every address
+// it gives them; "" for the issuer, as in the cloud), the address and port to listen at ("" for
+// loopback, "0.0.0.0" behind a gateway; port 0 for one the OS picks), the signer's PEM key file (made when it isn't there
 // yet), and a log file ("" for standard output, a pod's log).
 // A key auth signed with before, published beside its own until the tokens it signed have
 // expired: an RSA public key as a JWK, its kid as the JWKS named it.
@@ -511,6 +512,7 @@ DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
 
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
+    X(string, public_url, "public_url")                                                                                \
     X(string, bind, "bind")                                                                                            \
     X(i64, port, "port")                                                                                               \
     X(string, signer_key, "signer_key")                                                                                \
@@ -553,15 +555,18 @@ void auth_server_free(struct auth_server *s);
 // config's trust file names the other's issuer and exactly what its tokens may vouch for here: an
 // access file (auth_token.h) whose grants' targets are under "vouches", with no public targets.
 //
+// The other's public keys are in the file itself, a key set (the other's /api/auth/jwks, as it was
+// when the file was written), never fetched: neither instance needs the other up, and the cloud
+// never reaches into the house. Rotating a key is a change to the trust file on both sides (AUT-21).
+//
 //   {"issuers": [{"iss": "https://ix.romaine.life/auth", "audience": "https://auth.romaine.life",
-//                 "keys": "https://ix.romaine.life/auth/api/auth/jwks"}],
+//                 "keys": {"keys": [{"kty": "RSA", "kid": "...", "n": "...", "e": "AQAB"}]}}],
 //    "grants": [{"name": "home-pcs", "iss": "https://ix.romaine.life/auth", "claims": {"purpose": "machine"},
 //                "vouches": ["azure-federation"], "access": "read"}]}
 struct auth_peers;
 
-// The trust file at path, its issuers' keys read through fetch.
-STATUS enum status auth_peers_load(str path, auth_fetch_fn *fetch, void *fetch_ctx, struct auth_peers **out,
-                                   struct error *err);
+// The trust file at path; an issuer whose keys are a URL in place of a key set is refused.
+STATUS enum status auth_peers_load(str path, struct auth_peers **out, struct error *err);
 void auth_peers_free(struct auth_peers *p);
 void auth_peers_set_clock(struct auth_peers *p, auth_clock_fn *now, void *ctx);
 // jwt, checked as one of the other instance's tokens, into out when a grant lets it vouch for target.
@@ -752,7 +757,8 @@ void auth_forgejo_answer(struct auth_forgejo *f, const struct auth_server_reques
 
 struct auth_devices_options {
     struct auth_store *store;
-    const struct auth_signer *signer; // its issuer is the token URL's origin, and the machine token's aud
+    const struct auth_signer *signer; // its issuer is the machine token's aud
+    str public_url;                   // where devices and browsers reach it: assertions' URLs ("": issuer)
     struct auth_trust *users;         // the server's own tokens, for enroll's bearer and a machine's
     struct auth_sessions *sessions;   // a browser's, for the approval pages
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
@@ -817,7 +823,8 @@ const char *auth_sessions_domain_problem(str domain);
 
 struct auth_sessions_options {
     struct auth_store *store;
-    const struct auth_signer *signer; // its issuer: the cookie's Secure, a token's iss and aud
+    const struct auth_signer *signer; // its issuer: a token's iss and aud
+    str public_url;                   // where browsers reach it: Secure, own origin ("": issuer)
     const struct buf *trusted;        // the config's trusted_origins
     size_t trusted_count;
     str cookie_domain;
@@ -918,7 +925,7 @@ struct auth_signin_options {
     struct auth_store *store;
     struct auth_sessions *sessions; // the session a sign-in ends in, and the pages it may land on
     struct auth_trust *trust;       // the providers' issuers, each with its client id as audience
-    str issuer;                     // auth's own: its redirect_uri and error page
+    str public_url;                 // where browsers reach auth: its redirect_uri and error page
     const struct auth_signin_provider *providers;
     size_t provider_count;
     auth_post_fn *post;
@@ -948,7 +955,7 @@ STATUS enum status auth_signin_sweep(struct auth_signin *s, uint32_t *removed, s
 struct auth_pc_options {
     struct auth_store *store;
     struct auth_sessions *sessions; // the session a redeemed code starts, and the pages it may land on
-    str issuer;                     // its origin is the one page origin that takes and redeems codes
+    str public_url;                 // its origin is the one page origin that takes and redeems codes
     auth_devices_log_fn *log;
     void *log_ctx;
 };
@@ -976,7 +983,7 @@ struct auth_user_login_options {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_signer *signer;
-    str issuer;
+    str public_url; // where browsers reach auth: the way back from signing in
     auth_devices_log_fn *log;
     void *log_ctx;
 };
@@ -1009,7 +1016,7 @@ struct auth_cli_device_options {
     struct auth_sessions *sessions;
     struct auth_signer *signer;
     struct auth_trust *users; // the server's own tokens: an approver's admin token
-    str issuer;
+    str public_url; // where browsers reach auth: <public_url>/cli for the approver
     auth_devices_log_fn *log;
     void *log_ctx;
 };
@@ -1100,7 +1107,8 @@ struct auth_oidc_options {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_signer *signer;
-    str issuer;
+    str issuer;     // the tokens' iss, discovery's issuer and a redirect's iss
+    str public_url; // where browsers and clients reach it: its endpoints, its error page ("": the issuer)
     auth_devices_log_fn *log;
     void *log_ctx;
 };
@@ -1191,7 +1199,8 @@ struct auth_pages_options {
     struct auth_store *store;
     struct auth_sessions *sessions;
     struct auth_trust *users;
-    str issuer; // the claims' iss; PC sign-in's host is pc.<its host>
+    str issuer;     // the claims' iss
+    str public_url; // where browsers reach it ("": the issuer); PC sign-in's host is pc.<its host>
     bool pc;    // whether PC sign-in's port is served
     auth_devices_log_fn *log;
     void *log_ctx;

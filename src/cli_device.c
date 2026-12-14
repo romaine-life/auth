@@ -50,7 +50,7 @@ struct auth_cli_device {
     struct auth_sessions *sessions;
     struct auth_signer *signer;
     struct auth_trust *users;
-    struct buf issuer; // where the approver goes: <issuer>/cli
+    struct buf public_url; // where the approver goes: <public_url>/cli
     auth_clock_fn *now;
     void *now_ctx;
     auth_devices_log_fn *log;
@@ -71,12 +71,12 @@ struct auth_cli_device *auth_cli_device_new(const struct auth_cli_device_options
                                   .now = cli_system_now,
                                   .log = o->log,
                                   .log_ctx = o->log_ctx};
-    buf_init(&d->issuer, alloc_heap());
-    str issuer = o->issuer;
-    while (issuer.len > 0 && issuer.ptr[issuer.len - 1] == '/') {
-        issuer.len--;
+    buf_init(&d->public_url, alloc_heap());
+    str public_url = o->public_url;
+    while (public_url.len > 0 && public_url.ptr[public_url.len - 1] == '/') {
+        public_url.len--;
     }
-    buf_put(&d->issuer, issuer);
+    buf_put(&d->public_url, public_url);
     return d;
 }
 
@@ -84,7 +84,7 @@ void auth_cli_device_free(struct auth_cli_device *d) {
     if (d == nullptr) {
         return;
     }
-    buf_drop(&d->issuer);
+    buf_drop(&d->public_url);
     ALLOC_DROP(alloc_heap(), d, 1);
 }
 
@@ -868,7 +868,7 @@ static void cli_device(struct auth_cli_device *d, const struct auth_server_reque
                     buf_str(&m.misc));
             struct buf uri;
             buf_init(&uri, alloc_heap());
-            buf_put(&uri, buf_str(&d->issuer));
+            buf_put(&uri, buf_str(&d->public_url));
             buf_put(&uri, STR("/cli"));
             struct buf complete;
             buf_init(&complete, alloc_heap());
