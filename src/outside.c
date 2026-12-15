@@ -44,8 +44,20 @@ static void outside_forward_stdin(void *arg) {
     platform_child_input_free(input);
 }
 
+// How long the run waits, once the program has exited, for its output to end: what it wrote last is
+// still kept, and a process it left behind holding the output (a grandchild with the inherited pipe)
+// is then ended with its job rather than holding the run open.
+#define OUTSIDE_DRAIN_MS 2000
+
 enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                               enum auth_output where, struct buf *captured, struct error *err) {
+    int code = 0;
+    return auth_outsider_run_code(spawn, cancel, where, captured, &code, err);
+}
+
+enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                   enum auth_output where, struct buf *captured, int *code, struct error *err) {
+    *code = -1;
     if (auth_ended(cancel, err)) {
         return status_failed;
     }
@@ -78,9 +90,22 @@ enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclie
     struct platform_exit_status exit = {platform_exit_code, 0};
     bool ended = false;
     bool exited = false;
+    bool cleared = false;
     while (!(ended && exited)) {
         struct platform_input in;
-        if (!platform_queue_recv(q, &in)) {
+        // Exited: what is still coming, for a little while (OUTSIDE_DRAIN_MS). Past that, whatever it
+        // left in its job holding the output is ended, and the output with it.
+        if (exited && !cleared) {
+            enum platform_recv got = platform_queue_recv_ms(q, &in, OUTSIDE_DRAIN_MS);
+            if (got == platform_recv_timeout) {
+                platform_job_kill(started.job);
+                cleared = true;
+                continue;
+            }
+            if (got != platform_recv_got) {
+                break;
+            }
+        } else if (!platform_queue_recv(q, &in)) {
             break;
         }
         if (in.kind == platform_input_job_output) {
@@ -123,6 +148,7 @@ enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclie
     platform_queue_unref(q);
     switch (exit.kind) {
     case platform_exit_code:
+        *code = exited ? (int)exit.code : -1;
         if (exit.code != 0) {
             error_set(err, "exit status %d", (int)exit.code);
             return status_failed;
