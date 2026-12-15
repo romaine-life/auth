@@ -723,6 +723,41 @@ void auth_answer_field(struct auth_server_answer *out, str name, str value) {
     buf_put_byte(&out->fields, '\n');
 }
 
+// Whether ix's auth has anything at path. In ix nobody signs in with a browser: no provider is set up, and
+// its callers are the PCs, which sign in with their device keys. So it has the calls that prove their caller
+// (a machine's signed assertion, or a token auth signed) and /health, which says only that it is up; the
+// pages, the metrics, discovery and the keys are the cloud's alone, whose visitors are strangers until
+// they have signed in (kb ix-takes-no-anonymous-calls). Source and the PCs have ix's public keys in their
+// own builds.
+static bool server_in_ix(str path) {
+    static const char *const calls[] = {
+        "/health",
+        "/api/auth/device/enroll", // each device route by the token or assertion it carries (device.c)
+        "/api/auth/device/token",
+        "/api/auth/device/adopt",
+        "/api/auth/user/adopt",
+        "/api/auth/device/grants",
+        "/api/admin/machines/grants",
+        "/api/break-glass/active", // and each approval by the machine's token or the person's (approvals.c)
+        "/api/approvals/decide",
+        "/api/approvals/give",
+    };
+    static const char *const requests[] = {"/api/azure-access/requests", "/api/break-glass/requests",
+                                           "/api/agent-devices/requests"};
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        if (str_eq(path, str_from(calls[i]))) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof requests / sizeof requests[0]; i++) {
+        str base = str_from(requests[i]);
+        if (str_starts_with(path, base) && (path.len == base.len || path.ptr[base.len] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void server_route(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     static const str text = STR("text/plain; charset=utf-8");
     str method = req->method;
@@ -810,6 +845,12 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         if (str_eq(path, str_from(oidc_routes[i].path))) {
             oidc_route = i;
         }
+    }
+    if (s->part != nullptr && !server_in_ix(path)) {
+        out->status = 404;
+        out->content_type = text;
+        buf_put(&out->body, STR("not found\n"));
+        return;
     }
     if (str_eq(path, STR(AUTH_PC_CODE_PATH))) {
         // Never here, whatever the Host: a request on this port can come from anything that

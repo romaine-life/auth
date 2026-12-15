@@ -174,12 +174,11 @@ static struct platform_stream asked(uint16_t port) {
     struct platform_stream s;
     struct error err;
     EXPECT(platform_tcp_connect(port, &s, &err) == status_ok);
-    EXPECT(platform_stream_write_all(s, STR("GET /api/auth/jwks HTTP/1.1\r\n"), &err) == status_ok);
+    EXPECT(platform_stream_write_all(s, STR("GET /health HTTP/1.1\r\n"), &err) == status_ok);
     return s;
 }
 
-// The rest of it; whether it was answered as auth answers it at that port (the keys, or PC sign-in's
-// 404).
+// The rest of it; whether it was answered as auth answers it at that port (200, or PC sign-in's 404).
 static bool answered(struct platform_stream *s, const char *status) {
     struct error err;
     EXPECT(platform_stream_write_all(*s, STR("\r\n"), &err) == status_ok);
@@ -198,8 +197,8 @@ static bool answered(struct platform_stream *s, const char *status) {
 static bool answers(const struct one *o) {
     struct platform_stream main = asked(o->ports[0]);
     struct platform_stream pc = asked(o->ports[1]);
-    bool keys = answered(&main, "HTTP/1.1 200 ");
-    return answered(&pc, "HTTP/1.1 404 ") && keys;
+    bool up = answered(&main, "HTTP/1.1 200 ");
+    return answered(&pc, "HTTP/1.1 404 ") && up;
 }
 
 // The last two saves' bytes, as each message encodes.
@@ -413,6 +412,55 @@ static void the_ports_go_to_the_next_build_and_come_back_when_refused(void) {
     buf_drop(&dir);
 }
 
+// The status auth answers a request with at port, its first line's.
+static bool says(uint16_t port, const char *request, const char *status) {
+    struct platform_stream s;
+    struct error err;
+    EXPECT(platform_tcp_connect(port, &s, &err) == status_ok);
+    EXPECT(platform_stream_write_all(s, str_from(request), &err) == status_ok);
+    return answered(&s, status);
+}
+
+// In ix, whoever hasn't proven who it is is told that auth is up and nothing else: every page, document
+// and number the cloud's has for a stranger isn't there, and what signs a PC in refuses one with no proof.
+static void a_stranger_is_told_only_that_it_is_up(void) {
+    static const char *const closed[] = {"/", "/metrics", "/ready", "/.well-known/openid-configuration",
+                                         "/api/auth/.well-known/openid-configuration", "/.well-known/jwks.json",
+                                         "/api/auth/jwks", "/api/ssh/ca", "/pc-sign-in", "/admin", "/cli",
+                                         "/sign-in/microsoft", "/api/auth/callback/google", "/api/auth/error",
+                                         "/api/auth/get-session", "/api/auth/token", "/api/auth/cli/user-login",
+                                         "/api/auth/oauth2/authorize", "/api/cli/requester-guidance",
+                                         "/break-glass/1", "/api/auth/device/token/x"};
+    static const char *const calls[] = {"/api/auth/device/enroll", "/api/auth/device/token", "/api/auth/device/adopt",
+                                        "/api/auth/user/adopt", "/api/auth/device/grants",
+                                        "/api/admin/machines/grants", "/api/approvals/decide", "/api/approvals/give",
+                                        "/api/azure-access/requests", "/api/break-glass/requests",
+                                        "/api/agent-devices/requests"};
+    struct buf dir;
+    fresh_folder(&dir, "stranger");
+    uint16_t ports[2] = {free_port(), free_port()};
+    struct one o;
+    one_at(&o, buf_str(&dir), ports);
+    one_config(&o);
+    struct auth_role *role = nullptr;
+    struct error err;
+    EXPECT(one_start(&o, &role, &err) == status_ok);
+    char request[256];
+    for (size_t i = 0; i < sizeof closed / sizeof closed[0]; i++) {
+        (void)snprintf(request, sizeof request, "GET %s HTTP/1.1\r\n", closed[i]);
+        EXPECT(says(ports[0], request, "HTTP/1.1 404 "));
+    }
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        (void)snprintf(request, sizeof request, "POST %s HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", calls[i]);
+        EXPECT(says(ports[0], request, "HTTP/1.1 4"));
+    }
+    EXPECT(says(ports[0], "GET /health HTTP/1.1\r\n", "HTTP/1.1 200 "));
+    one_stop(role);
+    one_drop(&o);
+    EXPECT(platform_dir_remove_all(buf_str(&dir), &err) == status_ok);
+    buf_drop(&dir);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++) {
         if (str_eq(str_from(argv[i]), STR("--upgrade"))) {
@@ -426,5 +474,6 @@ int main(int argc, char **argv) {
     the_save_keeps_everything();
     a_pause_finishes_what_is_in_hand_and_carries_on();
     the_ports_go_to_the_next_build_and_come_back_when_refused();
+    a_stranger_is_told_only_that_it_is_up();
     return failed == 0 ? 0 : 1;
 }
