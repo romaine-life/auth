@@ -78,8 +78,10 @@ void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, 
 }
 
 // OpenSSH's ssh, started through the outsider door with this program's terminal streams piped
-// through (ORD-369), its failure as Go's.
-STATUS static enum status auth_ssh_openssh(str binary, const str *argv, size_t count, bool stdin_given,
+// through (ORD-369), its failure as Go's. Handed no stdin, it writes to output (a file in the run's
+// folder), passed on as it grows: Windows' OpenSSH 9.5.6.5 never exits after writing to a pipe
+// (upstairspc, AUT-21 v0.1.31: its ssh.exe run alone printed and stayed, to a file it ended).
+STATUS static enum status auth_ssh_openssh(str binary, const str *argv, size_t count, bool stdin_given, str output,
                                           struct error *err) {
     struct platform_spawn spawn = {
         .run = platform_run_outsider,
@@ -89,8 +91,24 @@ STATUS static enum status auth_ssh_openssh(str binary, const str *argv, size_t c
     };
     // romaine-auth ends as ssh did: its exit code, the remote command's or ssh's own 255.
     int code = 0;
-    enum status st = auth_outsider_run_code(
-        &spawn, auth_cancel(), stdin_given ? auth_output_attached : auth_output_stdout, nullptr, &code, err);
+    enum status st;
+    if (stdin_given) {
+        st = auth_outsider_run_code(&spawn, auth_cancel(), auth_output_attached, nullptr, &code, err);
+    } else {
+        struct platform_file written;
+        if (platform_file_open(output, platform_open_private, &written, err) != status_ok) {
+            return status_failed;
+        }
+        struct platform_file tail;
+        if (platform_file_open(output, platform_open_read, &tail, err) != status_ok) {
+            platform_file_close(&written);
+            return status_failed;
+        }
+        spawn.log = &written;
+        st = auth_outsider_run_tail(&spawn, auth_cancel(), tail, &code, err);
+        platform_file_close(&tail);
+        platform_file_close(&written);
+    }
     if (st != status_ok && code > 0) {
         auth_attached_exit_code = code;
     }
@@ -293,7 +311,11 @@ STATUS static enum status ssh_run(str target, str user, bool tty, bool pipe_stdi
     auth_ssh_argv(buf_str(&key_path), buf_str(&cert_path), user, target, tty, stdin_given, args, count, &storage,
                   &argv, alloc_heap());
     struct error run_err;
-    st = auth_ssh_openssh(buf_str(&binary), argv.items, argv.len, stdin_given, &run_err);
+    struct buf output;
+    buf_init(&output, alloc_heap());
+    platform_path_join(&output, buf_str(&dir), STR("output"));
+    st = auth_ssh_openssh(buf_str(&binary), argv.items, argv.len, stdin_given, buf_str(&output), &run_err);
+    buf_drop(&output);
     buf_drop(&binary);
     if (st != status_ok) {
         error_set(err, "SSH: %s", run_err.text);

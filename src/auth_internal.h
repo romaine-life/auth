@@ -400,6 +400,11 @@ STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct 
 STATUS enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                                           enum auth_output where, struct buf *captured, int *code,
                                           struct error *err);
+// As auth_outsider_run_code for a spawn whose output goes to a file (its log, stdin the null device):
+// tail, that file opened to read, is passed on to this program's stdout as it grows, the rest once
+// the program has exited.
+STATUS enum status auth_outsider_run_tail(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                          struct platform_file tail, int *code, struct error *err);
 // The exit code romaine-auth ends with when a command ran a program attached (ssh) and it failed with
 // one: its code, not 1. 0 when none; set by the command, read by auth_run_with.
 extern int auth_attached_exit_code;

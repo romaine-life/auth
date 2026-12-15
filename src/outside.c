@@ -49,14 +49,42 @@ static void outside_forward_stdin(void *arg) {
 // is then ended with its job rather than holding the run open.
 #define OUTSIDE_DRAIN_MS 2000
 
+// How often a run whose program writes to a file (auth_outsider_run_tail) passes on what is new.
+#define OUTSIDE_TAIL_MS 50
+
+// What the file has past where it was last read, onto this program's stdout.
+static void outside_tail_pump(struct platform_file tail) {
+    char bytes[8192];
+    size_t got = 0;
+    struct error err;
+    while (platform_file_read_some(tail, bytes, sizeof bytes, &got, &err) == status_ok && got > 0) {
+        (void)platform_stdout_write((str){bytes, got}, &err);
+    }
+}
+
+STATUS static enum status outside_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                      enum auth_output where, struct buf *captured, const struct platform_file *tail,
+                                      int *code, struct error *err);
+
 enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                               enum auth_output where, struct buf *captured, struct error *err) {
     int code = 0;
-    return auth_outsider_run_code(spawn, cancel, where, captured, &code, err);
+    return outside_run(spawn, cancel, where, captured, nullptr, &code, err);
 }
 
 enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                                    enum auth_output where, struct buf *captured, int *code, struct error *err) {
+    return outside_run(spawn, cancel, where, captured, nullptr, code, err);
+}
+
+enum status auth_outsider_run_tail(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                   struct platform_file tail, int *code, struct error *err) {
+    return outside_run(spawn, cancel, auth_output_stdout, nullptr, &tail, code, err);
+}
+
+static enum status outside_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                               enum auth_output where, struct buf *captured, const struct platform_file *tail,
+                               int *code, struct error *err) {
     *code = -1;
     if (auth_ended(cancel, err)) {
         return status_failed;
@@ -88,14 +116,24 @@ enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct ne
     struct error terr;
     bool watching = platform_thread_start(outside_watch_run, watch, 0, "auth-watch", &watcher, &terr) == status_ok;
     struct platform_exit_status exit = {platform_exit_code, 0};
-    bool ended = false;
+    // A program writing to a file (tail) has no output to end: it is passed on as it grows.
+    bool ended = tail != nullptr;
     bool exited = false;
     bool cleared = false;
     while (!(ended && exited)) {
         struct platform_input in;
-        // Exited: what is still coming, for a little while (OUTSIDE_DRAIN_MS). Past that, whatever it
-        // left in its job holding the output is ended, and the output with it.
-        if (exited && !cleared) {
+        if (tail != nullptr) {
+            outside_tail_pump(*tail);
+            enum platform_recv got = platform_queue_recv_ms(q, &in, OUTSIDE_TAIL_MS);
+            if (got == platform_recv_timeout) {
+                continue;
+            }
+            if (got != platform_recv_got) {
+                break;
+            }
+        } else if (exited && !cleared) {
+            // Exited: what is still coming, for a little while (OUTSIDE_DRAIN_MS). Past that, whatever
+            // it left in its job holding the output is ended, and the output with it.
             enum platform_recv got = platform_queue_recv_ms(q, &in, OUTSIDE_DRAIN_MS);
             if (got == platform_recv_timeout) {
                 platform_job_kill(started.job);
@@ -132,6 +170,9 @@ enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct ne
             exited = true;
         }
         platform_input_free(&in);
+    }
+    if (tail != nullptr) {
+        outside_tail_pump(*tail);
     }
     atomic_store(&watch->exited, true);
     netclient_cancel_cancel(watch->cancel);
