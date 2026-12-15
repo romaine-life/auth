@@ -1,7 +1,7 @@
 // make-key (src/keyvault.c, ORD-1174): signs in as the workload identity, refuses a secret already
 // in the vault, and otherwise writes one new key there, saying only its kid. A serve_fake stands in
 // for Entra ID and the vault, answering in turn.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <string.h>
 
 #include <serve.h>

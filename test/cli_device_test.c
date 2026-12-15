@@ -1,6 +1,6 @@
 // The CLI's bot-token device flow (src/cli_device.c, ORD-1174 piece 7b), in-process: a requester
 // asks, an admin approves in the browser, the requester polls for its bot token.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"

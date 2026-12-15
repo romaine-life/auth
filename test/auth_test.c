@@ -2,7 +2,7 @@
 // formats this port writes out itself: OpenSSH's key lines and private key, the account's
 // authorized_keys block, the PC sign-in certificate read back, the sign-in callback's answers, and
 // the JSON lines a window reads.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <ssh_world.h>
 #include <string.h>
 

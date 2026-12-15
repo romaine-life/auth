@@ -1,6 +1,6 @@
 // An access file and the trust file (src/access.c, ORD-1173, ORD-1174): the shape each reads, what
 // it refuses, and a token of the other instance vouching for what a grant names, and nothing else.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 

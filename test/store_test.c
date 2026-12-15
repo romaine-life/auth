@@ -1,6 +1,6 @@
 // auth's store (src/store.c, ORD-1174): records written whole or not at all and read back as they
 // were written, a stale read refused, and the folder started again holding the same.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <string.h>
 
 #include "../src/auth_internal.h"

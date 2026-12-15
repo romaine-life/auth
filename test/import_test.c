@@ -1,7 +1,7 @@
 // `romaine-auth import` (src/import.c, ORD-1174): a dump in pg_dump's plain format, built from the
 // TypeScript service's schema (auth-service src/db/schema.ts), carried into the store, with what
 // it must drop dropped and what it can't carry stopping it.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <string.h>
 
 #include "../src/auth_internal.h"

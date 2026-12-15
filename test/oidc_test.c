@@ -1,7 +1,7 @@
 // The OIDC provider (src/oidc.c, ORD-1174 piece 6), in-process, as the romaine.life apps drive it:
 // the browser's authorize request, the code at the app's redirect_uri, the app's token request and
 // its userinfo call.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"

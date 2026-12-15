@@ -2,7 +2,7 @@
 // own machine token, an approver device's decisions and gives, and what the machine reads back.
 // The answers and refusals are the TypeScript service's (auth-service src/server.ts), reason for
 // reason.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <authclient.h>
 #include <psa/crypto.h>
 #include <string.h>

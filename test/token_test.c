@@ -2,7 +2,7 @@
 // base64url and RSA's public keys, the signer and what it publishes, tokens checked against a signer
 // and against key sets read through fetch (RS256 and ES256), each refusal, the key set read again
 // only for a key it lacks, and rules and public targets.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 

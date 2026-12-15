@@ -1,7 +1,7 @@
 // The CLI's personal sign-in (src/user_login.c, ORD-1174 piece 5), in-process, as
 // `romaine-auth user-login` (client.c) and homepage-bookmarks drive it: the browser's GET with a
 // loopback redirect_uri, a state and an S256 challenge; the code at the loopback; the app's POST.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"

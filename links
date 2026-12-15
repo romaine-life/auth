@@ -1,4 +1,4 @@
-# The system libraries romaine-auth's own code calls (Ammon: a component's links file): the PC
+# The system libraries romaine-auth's own code calls (the builder: a component's links file): the PC
 # sign-in certificate in the user's store, the elevated-token check, a host file's DACL and the sshd
 # service, and the ProgramData folder.
 windows crypt32

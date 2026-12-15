@@ -3,5 +3,5 @@
 .env.*
 .claude/
 
-# Ammon's output (the C build)
+# The builder's output (the C build)
 /out/

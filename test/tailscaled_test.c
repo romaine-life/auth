@@ -2,7 +2,7 @@
 // the real one is dialled (a named pipe on Windows, a Unix socket elsewhere): what `tailscale status
 // --json`, `debug prefs` and `up` asked, asked directly, and the CLI's words for what goes wrong.
 // Only a live run proves a real tailscaled answers so.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <stdio.h>
 #include <string.h>
 

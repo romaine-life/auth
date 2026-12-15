@@ -1,6 +1,6 @@
 // auth's server (src/server.c, ORD-1174): its config read and checked, the signer's key made once
 // and read back after, what it answers each path, and a request over HTTP that it counts and logs.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth.h"

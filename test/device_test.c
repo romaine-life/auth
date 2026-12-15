@@ -1,7 +1,7 @@
 // A home machine's enroll and tokens (src/device.c, ORD-1174 piece 4), in-process: a store and a
 // signer of the test's own, a P-256 key standing for the machine's, and a clock the test moves.
 // The refusals are the TypeScript service's (auth-service src/device-helpers.ts), reason for reason.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <psa/crypto.h>
 #include <string.h>
 #include <yyjson.h>

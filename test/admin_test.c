@@ -1,6 +1,6 @@
 // An admin's actions (src/admin.c, ORD-1174 piece 7c), in-process: their tokens, enrolling a person,
 // changing an account, revoking a device; and that no one else may.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"

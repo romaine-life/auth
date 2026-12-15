@@ -1,7 +1,7 @@
 // The pages (src/pages.c, ORD-1174 piece 8), in-process: the sign-in chooser carries a callbackURL
 // on, and a signed-in browser goes straight to it or sees its dashboard; PC sign-in is tried unless
 // paused or not served.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 #include "auth/records.h"

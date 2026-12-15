@@ -2,7 +2,7 @@
 // known answer), anything else refused, and a certificate that Go's parser (sshwire.c) takes as an
 // ed25519 certificate, that ssh-world takes as one for the user's key, whose fields are the
 // request's and whose signature is the CA's.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <monocypher-ed25519.h>
 #include <monocypher.h>
 #include <ssh_world.h>

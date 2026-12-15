@@ -3,7 +3,7 @@
 // fetch), RFC 8410's key as the CA, and the shipped rules (auth-service k8s/values.yaml's
 // sshCertRules) in the C config's form. The cases are TypeScript's
 // (src/forgejo-actions-auth.test.ts), and the repository rule's exact matching has its own.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <psa/crypto.h>
 #include <ssh_world.h>
 #include <string.h>

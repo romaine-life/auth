@@ -2,7 +2,7 @@
 // writes it, forwarded as the gateway forwards it, and the code redeemed as auth's sign-in page
 // redeems it. What the page reads is TypeScript's: the code's {code, expires_in}, redeem's
 // {redirect, url}, a refusal's reason.
-#include <ammon_test.h>
+#include <test_harness.h>
 #include <string.h>
 
 #include "../src/auth_internal.h"

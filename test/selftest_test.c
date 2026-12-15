@@ -1,5 +1,5 @@
 // --self-test (src/selftest.c, ORD-1174): the image check's run passes on a sound build.
-#include <ammon_test.h>
+#include <test_harness.h>
 
 #include "../src/auth_internal.h"
 
