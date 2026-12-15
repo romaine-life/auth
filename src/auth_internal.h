@@ -324,8 +324,11 @@ enum auth_key_kind auth_parse_authorized_key(str text, uint8_t key[32], str *res
 // Go's MarshalAuthorizedKey of an Ed25519 key: "ssh-ed25519 <base64>\n" (ix/ssh-world's line).
 void auth_authorized_key_line(struct buf *out, const uint8_t key[32]);
 // Go's sshArgv.
-void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, const str *args, size_t count,
-                   struct buf *storage, struct decl_strs *argv, struct allocator *a);
+// Whether romaine-auth ssh hands the remote command its stdin, of kind: a terminal or a file, or a
+// pipe when asked (-stdin). Otherwise ssh gets -n.
+bool auth_ssh_forwards_stdin(enum platform_std_kind kind, bool asked);
+void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, bool stdin_given, const str *args,
+                   size_t count, struct buf *storage, struct decl_strs *argv, struct allocator *a);
 // A temporary folder named prefix and a random number, made; its path in out.
 STATUS enum status auth_mkdir_temp(str prefix, struct buf *out, struct error *err);
 STATUS enum status auth_cmd_ssh(const str *args, size_t count, struct error *err);
