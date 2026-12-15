@@ -108,7 +108,7 @@ TEST(ssh_argv_is_the_gos) {
     buf_init(&storage, alloc_heap());
     struct decl_strs argv = {0};
     str extra[] = {STR("uptime")};
-    auth_ssh_argv(STR("/t/identity"), STR("/t/identity-cert.pub"), STR("nelson"), STR("pc"), true, extra, 1,
+    auth_ssh_argv(STR("/t/identity"), STR("/t/identity-cert.pub"), STR("nelson"), STR("pc"), true, true, extra, 1,
                   &storage, &argv, alloc_heap());
     struct buf joined;
     buf_init(&joined, alloc_heap());
@@ -266,4 +266,41 @@ TEST(stale_ssh_key_folders_are_swept_once_expired) {
     buf_drop(&d);
     (void)platform_dir_remove_all(buf_str(&root), &err);
     buf_drop(&root);
+}
+
+// A remote command with no terminal asked for gets -T, and with no stdin handed to it -n, so ssh
+// reads none and ends with the command: a pipe its starter left open held Windows' OpenSSH (v0.1.30
+// on upstairspc, from a scheduled task's and an agent's tool's stdin).
+TEST(ssh_gets_no_terminal_and_no_stdin_unless_they_are_wanted) {
+    struct buf storage;
+    buf_init(&storage, alloc_heap());
+    struct decl_strs argv = {0};
+    str extra[] = {STR("hostname")};
+    auth_ssh_argv(STR("/t/identity"), STR("/t/identity-cert.pub"), STR("nelson"), STR("pc"), false, false, extra, 1,
+                  &storage, &argv, alloc_heap());
+    struct buf joined;
+    buf_init(&joined, alloc_heap());
+    auth_join(&joined, argv.items, argv.len, STR(" "));
+    EXPECT_STR_EQ(B(joined), STR("-o IdentitiesOnly=yes -o IdentityAgent=none -o PasswordAuthentication=no -o "
+                                 "KbdInteractiveAuthentication=no -i /t/identity -o "
+                                 "CertificateFile=/t/identity-cert.pub -T -n -l nelson pc hostname"));
+    // An interactive login (no command, stdin the terminal): neither.
+    decl_strs_drop(&argv);
+    argv = (struct decl_strs){0};
+    buf_clear(&storage);
+    buf_clear(&joined);
+    auth_ssh_argv(STR("/t/identity"), STR("/t/identity-cert.pub"), STR("nelson"), STR("pc"), false, true, nullptr, 0,
+                  &storage, &argv, alloc_heap());
+    auth_join(&joined, argv.items, argv.len, STR(" "));
+    EXPECT(str_ends_with(B(joined), STR("CertificateFile=/t/identity-cert.pub -l nelson pc")));
+    // Which stdin is handed on: a terminal and a file (`< file`) always, a pipe only when asked,
+    // nothing else ever.
+    EXPECT(auth_ssh_forwards_stdin(platform_std_kind_terminal, false));
+    EXPECT(auth_ssh_forwards_stdin(platform_std_kind_file, false));
+    EXPECT(!auth_ssh_forwards_stdin(platform_std_kind_pipe, false));
+    EXPECT(auth_ssh_forwards_stdin(platform_std_kind_pipe, true));
+    EXPECT(!auth_ssh_forwards_stdin(platform_std_kind_other, false));
+    buf_drop(&joined);
+    decl_strs_drop(&argv);
+    buf_drop(&storage);
 }
