@@ -116,13 +116,15 @@ static int64_t ssh_folder_expires(str dir, str name) {
     size_t dash = str_find(rest, STR("-"));
     if (dash < rest.len && dash > 0) {
         int64_t at = 0;
-        for (size_t i = 0; i < dash; i++) {
-            if (rest.ptr[i] < '0' || rest.ptr[i] > '9') {
-                return -1;
-            }
+        bool digits = true;
+        for (size_t i = 0; i < dash && digits; i++) {
+            digits = rest.ptr[i] >= '0' && rest.ptr[i] <= '9';
             at = at * 10 + (rest.ptr[i] - '0');
         }
-        return at;
+        if (digits) {
+            return at;
+        }
+        // Not a name this program gives: by when it was written, as an old name is.
     }
     struct buf cert;
     buf_init(&cert, alloc_heap());
