@@ -7,21 +7,49 @@
 
 #include <netclient.h>
 #include <platform.h>
+#include <stdlib.h>
 #include <string.h>
 
-// A file of its own in the folder the tests run in.
-static void test_file(const char *leaf, struct buf *path) {
-    struct buf here;
-    buf_init(&here, alloc_heap());
-    struct error err;
-    CHECK_EQ(platform_current_dir(&here, &err), status_ok);
-    struct buf name;
+// This run's folder under the temp folder: the keys and stores the tests make go in it, never where the
+// tests run, which is the checkout.
+static void test_folder(struct buf *dir) {
+    struct buf temp, name;
+    buf_init(&temp, alloc_heap());
     buf_init(&name, alloc_heap());
-    buf_format(&name, "%s-%u", leaf, (unsigned)platform_process_id());
-    buf_init(path, alloc_heap());
-    platform_path_join(path, buf_str(&here), buf_str(&name));
+    platform_temp_dir(&temp);
+    buf_format(&name, "auth-server-test-%u", (unsigned)platform_process_id());
+    platform_path_join(dir, buf_str(&temp), buf_str(&name));
     buf_drop(&name);
-    buf_drop(&here);
+    buf_drop(&temp);
+}
+
+// At the run's end, whether its tests passed or not.
+static void test_folder_remove(void) {
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    test_folder(&dir);
+    struct error err;
+    if (platform_dir_remove_all(buf_str(&dir), &err) != status_ok) {
+        (void)fprintf(stderr, "the test's folder wasn't removed: %s\n", err.text);
+    }
+    buf_drop(&dir);
+}
+
+// A file in it, the folder made at the first.
+static void test_file(const char *leaf, struct buf *path) {
+    static bool made;
+    struct buf dir;
+    buf_init(&dir, alloc_heap());
+    test_folder(&dir);
+    if (!made) {
+        struct error err;
+        CHECK_EQ(platform_dir_create_all(buf_str(&dir), &err), status_ok);
+        CHECK_EQ(atexit(test_folder_remove), 0);
+        made = true;
+    }
+    buf_init(path, alloc_heap());
+    platform_path_join(path, buf_str(&dir), str_from(leaf));
+    buf_drop(&dir);
 }
 
 // json read as a config: status_ok, or the refusal's text in why.
