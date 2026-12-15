@@ -392,6 +392,17 @@ enum auth_output : uint8_t {
 // ("exit status 1", "signal: killed"). Captured output is appended to captured.
 STATUS enum status auth_outsider_run(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
                                      enum auth_output where, struct buf *captured, struct error *err);
+// As auth_outsider_run, and the program's exit code into *code when it exited with one (-1 when it
+// didn't start, or ended by a signal or the cancel).
+STATUS enum status auth_outsider_run_code(const struct platform_spawn *spawn, struct netclient_cancel *cancel,
+                                          enum auth_output where, struct buf *captured, int *code,
+                                          struct error *err);
+// The exit code romaine-auth ends with when a command ran a program attached (ssh) and it failed with
+// one: its code, not 1. 0 when none; set by the command, read by auth_run_with.
+extern int auth_attached_exit_code;
+// romaine-auth ssh's key folders in dir (romaine-ssh-*) whose certificates expired before now
+// (Unix seconds), removed: what killed or crashed runs left.
+void auth_ssh_sweep(str dir, int64_t now);
 
 // --- The server (server.c, ORD-1174) -----------------------------------------------------------
 

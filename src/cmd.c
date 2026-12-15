@@ -483,10 +483,17 @@ int auth_run(const str *args, size_t count) {
     return auth_run_with(&(struct auth_settings){0}, args, count);
 }
 
+int auth_attached_exit_code;
+
 int auth_run_with(const struct auth_settings *settings, const str *args, size_t count) {
     struct error err;
+    auth_attached_exit_code = 0;
     if (cmd_run(settings, args, count, &err) == status_ok) {
         return 0;
+    }
+    // A program run attached (ssh) said its own failure; romaine-auth ends with its code, as ssh would.
+    if (auth_attached_exit_code != 0) {
+        return auth_attached_exit_code;
     }
     auth_eprintf("romaine-auth: %s\n", err.text);
     return 1;

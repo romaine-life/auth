@@ -75,9 +75,83 @@ STATUS static enum status auth_ssh_openssh(str binary, const str *argv, size_t c
         .args = argv,
         .arg_count = count,
     };
-    return auth_outsider_run(&spawn, auth_cancel(), auth_output_attached, nullptr, err);
+    // romaine-auth ends as ssh did: its exit code, the remote command's or ssh's own 255.
+    int code = 0;
+    enum status st = auth_outsider_run_code(&spawn, auth_cancel(), auth_output_attached, nullptr, &code, err);
+    if (st != status_ok && code > 0) {
+        auth_attached_exit_code = code;
+    }
+    return st;
 }
 
+
+// --- A run's key folder ----------------------------------------------------------------------------
+//
+// Each run writes its fresh private key and certificate in a folder of its own in the temp folder,
+// romaine-ssh-<expires>-<random>: the certificate's expiry (Unix seconds) in the name. The run
+// removes it once ssh ends; one a run didn't (killed, or it crashed) is removed by a later run once
+// its certificate has expired, so no private key outlives its use for long. A folder from before
+// the expiry was named, romaine-ssh-<random>, counts as expired an hour after its certificate was
+// written (no ssh certificate is issued for longer).
+#define SSH_FOLDER_PREFIX "romaine-ssh-"
+#define SSH_UNNAMED_LIFE_S 3600
+
+// When the folder name (in dir) stops being needed: its certificate's expiry, or -1 when it can't
+// be told.
+static int64_t ssh_folder_expires(str dir, str name) {
+    str rest = str_slice(name, sizeof SSH_FOLDER_PREFIX - 1, SIZE_MAX);
+    size_t dash = str_find(rest, STR("-"));
+    if (dash < rest.len && dash > 0) {
+        int64_t at = 0;
+        for (size_t i = 0; i < dash; i++) {
+            if (rest.ptr[i] < '0' || rest.ptr[i] > '9') {
+                return -1;
+            }
+            at = at * 10 + (rest.ptr[i] - '0');
+        }
+        return at;
+    }
+    struct buf cert;
+    buf_init(&cert, alloc_heap());
+    platform_path_join(&cert, dir, name);
+    struct buf file;
+    buf_init(&file, alloc_heap());
+    platform_path_join(&file, buf_str(&cert), STR("identity-cert.pub"));
+    int64_t written = 0;
+    struct error err;
+    if (platform_file_modified(buf_str(&file), &written, &err) != status_ok &&
+        platform_file_modified(buf_str(&cert), &written, &err) != status_ok) {
+        written = -1;
+    }
+    buf_drop(&file);
+    buf_drop(&cert);
+    return written < 0 ? -1 : written + SSH_UNNAMED_LIFE_S;
+}
+
+// Removes the run folders left in dir whose certificates have expired by now (Unix seconds).
+void auth_ssh_sweep(str dir, int64_t now) {
+    struct platform_buf_list names;
+    platform_buf_list_init(&names, alloc_heap());
+    struct error err;
+    if (platform_dir_list(dir, &names, &err) == status_ok) {
+        for (size_t i = 0; i < names.len; i++) {
+            str name = buf_str(&names.items[i]);
+            if (!str_starts_with(name, STR(SSH_FOLDER_PREFIX))) {
+                continue;
+            }
+            int64_t expires = ssh_folder_expires(dir, name);
+            if (expires < 0 || expires >= now) {
+                continue;
+            }
+            struct buf path;
+            buf_init(&path, alloc_heap());
+            platform_path_join(&path, dir, name);
+            (void)platform_dir_remove_all(buf_str(&path), &err);
+            buf_drop(&path);
+        }
+    }
+    platform_buf_list_drop(&names);
+}
 // Writes data to path, a file made here readable by this user alone.
 STATUS static enum status ssh_write_private(str path, str data, struct error *err) {
     struct platform_file file;
@@ -147,7 +221,19 @@ STATUS static enum status ssh_run(str target, str user, bool tty, const str *arg
         error_set(err, "SSH certificate is for a different key");
         goto done;
     }
-    if (auth_mkdir_temp(STR("romaine-ssh-"), &dir, err) != status_ok) {
+    // Folders earlier runs left (killed, crashed) go once their certificates have expired; this
+    // run's is named for its own.
+    struct buf temp;
+    buf_init(&temp, alloc_heap());
+    platform_temp_dir(&temp);
+    auth_ssh_sweep(buf_str(&temp), platform_unix_ms() / 1000);
+    buf_drop(&temp);
+    struct buf prefix;
+    buf_init(&prefix, alloc_heap());
+    buf_format(&prefix, SSH_FOLDER_PREFIX "%lld-", (long long)result.expires_at);
+    enum status made_st = auth_mkdir_temp(buf_str(&prefix), &dir, err);
+    buf_drop(&prefix);
+    if (made_st != status_ok) {
         goto done;
     }
     made = true;

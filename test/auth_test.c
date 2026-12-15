@@ -220,3 +220,50 @@ TEST(go_text_helpers) {
     EXPECT_STR_EQ(B(got), STR("a\xEF\xBF\xBD" "b"));
     buf_drop(&got);
 }
+
+// romaine-auth ssh's key folders a killed or crashed run left are removed once their certificates
+// have expired: named with the expiry, or (the old names) an hour after the certificate was written.
+// Live ones, and anything else in the folder, stay.
+TEST(stale_ssh_key_folders_are_swept_once_expired) {
+    struct buf root;
+    buf_init(&root, alloc_heap());
+    struct error err;
+    CHECK(auth_mkdir_temp(STR("auth-sweep-test-"), &root, &err) == status_ok);
+    int64_t now = platform_unix_ms() / 1000;
+    const char *names[] = {"romaine-ssh-1000-11", "romaine-ssh-99999999999-22", "romaine-ssh-33", "other-44"};
+    for (size_t i = 0; i < 4; i++) {
+        struct buf d;
+        buf_init(&d, alloc_heap());
+        platform_path_join(&d, buf_str(&root), str_from(names[i]));
+        CHECK(platform_dir_create_all(buf_str(&d), &err) == status_ok);
+        struct buf f;
+        buf_init(&f, alloc_heap());
+        platform_path_join(&f, buf_str(&d), STR("identity-cert.pub"));
+        struct platform_file file;
+        CHECK(platform_file_open(buf_str(&f), platform_open_private, &file, &err) == status_ok);
+        platform_file_close(&file);
+        buf_drop(&f);
+        buf_drop(&d);
+    }
+    struct buf d;
+    buf_init(&d, alloc_heap());
+    // Now: the expired named one goes; the live one, the old name written just now, and others stay.
+    auth_ssh_sweep(buf_str(&root), now);
+    const bool kept_now[] = {false, true, true, true};
+    for (size_t i = 0; i < 4; i++) {
+        buf_clear(&d);
+        platform_path_join(&d, buf_str(&root), str_from(names[i]));
+        EXPECT_EQ(platform_file_exists(buf_str(&d)), kept_now[i]);
+    }
+    // Two hours on: the old name's hour is past too.
+    auth_ssh_sweep(buf_str(&root), now + 7200);
+    const bool kept_later[] = {false, true, false, true};
+    for (size_t i = 0; i < 4; i++) {
+        buf_clear(&d);
+        platform_path_join(&d, buf_str(&root), str_from(names[i]));
+        EXPECT_EQ(platform_file_exists(buf_str(&d)), kept_later[i]);
+    }
+    buf_drop(&d);
+    (void)platform_dir_remove_all(buf_str(&root), &err);
+    buf_drop(&root);
+}
