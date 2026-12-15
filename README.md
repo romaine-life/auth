@@ -334,6 +334,11 @@ tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in onc
 
 ### At home: the house program's `auth` role (AUT-21 10b)
 
+**As a part of the world** (ix.md 7), auth is started with `auth_role_start_in` and keeps a save
+(`src/part.c`, `gen/auth_save/`): its listening sockets, which a move hands to the next build.
+`auth_role_pause` finishes the requests in hand with the ports still open and closes the store, which
+the next build opens. `auth_role_resume` opens it again when the move is refused.
+
 At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
 own: the program routes the name `auth` to `auth_run`, and the release tool deploys it to both PCs
 with the rest. It serves on upstairspc at the root of its own listener, port 9420, with the issuer

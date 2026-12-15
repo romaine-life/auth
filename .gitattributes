@@ -1,0 +1,2 @@
+# A kept save (test/<declaration hash>.save) is bytes, never a text file to normalize.
+*.save binary

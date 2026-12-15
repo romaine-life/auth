@@ -199,6 +199,7 @@ static void schema_drop(struct allocator *a, struct schema *s) {
 
 struct auth_store {
     struct allocator *a;
+    struct buf dir;
     struct house_host *host;
 };
 
@@ -223,11 +224,8 @@ STATUS static enum status declare_all(struct auth_store *s, struct error *err) {
     return st;
 }
 
-STATUS enum status auth_store_open(struct allocator *a, str dir, struct auth_store **out, struct error *err) {
-    *out = nullptr;
-    struct auth_store *s = ALLOC_ZEROED(a, struct auth_store, 1);
-    s->a = a;
-    struct house_host_options o = {.dir = dir};
+enum status auth_store_resume(struct auth_store *s, struct error *err) {
+    struct house_host_options o = {.dir = buf_str(&s->dir)};
     static const uint32_t alone[] = {0};
     house_raft_options_default(&o.raft, 0, alone, 1);
     // A member alone waits for no one: it elects itself as soon as it has read its files, not after
@@ -235,13 +233,37 @@ STATUS enum status auth_store_open(struct allocator *a, str dir, struct auth_sto
     o.raft.heartbeat = 20;
     o.raft.election_min = 50;
     o.raft.election_max = 100;
-    if (house_host_start(a, &o, &s->host, err) != status_ok) {
-        ALLOC_DROP(a, s, 1);
+    if (house_host_start(s->a, &o, &s->host, err) != status_ok) {
+        s->host = nullptr;
         return status_failed;
     }
     // Declared again at every start: the same schema is done at once, and one with fields added
     // (a later release of auth) is how they reach the log.
     if (declare_all(s, err) != status_ok) {
+        auth_store_pause(s);
+        return status_failed;
+    }
+    return status_ok;
+}
+
+void auth_store_pause(struct auth_store *s) {
+    if (s->host != nullptr) {
+        house_host_stop(s->host);
+        s->host = nullptr;
+    }
+}
+
+bool auth_store_paused(const struct auth_store *s) {
+    return s->host == nullptr;
+}
+
+STATUS enum status auth_store_open(struct allocator *a, str dir, struct auth_store **out, struct error *err) {
+    *out = nullptr;
+    struct auth_store *s = ALLOC_ZEROED(a, struct auth_store, 1);
+    s->a = a;
+    buf_init(&s->dir, a);
+    buf_put(&s->dir, dir);
+    if (auth_store_resume(s, err) != status_ok) {
         auth_store_close(s);
         return status_failed;
     }
@@ -253,7 +275,8 @@ void auth_store_close(struct auth_store *s) {
     if (s == nullptr) {
         return;
     }
-    house_host_stop(s->host);
+    auth_store_pause(s);
+    buf_drop(&s->dir);
     ALLOC_DROP(s->a, s, 1);
 }
 

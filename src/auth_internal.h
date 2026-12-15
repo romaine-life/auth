@@ -493,6 +493,24 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
 // Stops it, when it was started, and gives back what it holds.
 void auth_server_free(struct auth_server *s);
 
+// --- auth as a part of the world (part.c) ---------------------------------------------------------
+
+enum auth_port : uint8_t { auth_port_main, auth_port_pc };
+#define AUTH_PORTS 2U
+// Its save, and who runs it. nullptr for `auth serve`, which has neither; each call below then does
+// nothing.
+struct auth_part;
+// Opens and reads host's save.
+STATUS enum status auth_part_open(const struct auth_role_host *host, struct auth_part **out, struct error *err);
+void auth_part_close(struct auth_part *p);
+// Gives o the socket a move handed across for the port it asks for, when there is one.
+void auth_part_take(struct auth_part *p, enum auth_port which, struct serve_options *o);
+// auth serves, at main and at pc (nullptr: none): the sockets kept for a move, the save written, and
+// the host told.
+STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
+                                     struct error *err);
+void auth_part_ended(struct auth_part *p);
+
 // --- The other instance (access.c, ORD-1174) -----------------------------------------------------
 //
 // auth runs twice, at home and in the cloud, each a full authority with its own key and issuer. The
@@ -561,6 +579,11 @@ struct auth_store;
 STATUS enum status auth_store_open(struct allocator *a, str dir, struct auth_store **out, struct error *err);
 // Stops the member: what a change was told done is on disk already.
 void auth_store_close(struct auth_store *s);
+// For a move: the member stopped and its files let go of, with s kept for auth_store_resume, which
+// starts it again from what they hold then. No other call on s comes between.
+void auth_store_pause(struct auth_store *s);
+STATUS enum status auth_store_resume(struct auth_store *s, struct error *err);
+bool auth_store_paused(const struct auth_store *s);
 // One record, into msg (its type's auth_rec_* message, cleared first; lang_clear frees what it holds
 // after): *found false and *version 0 when there is none.
 STATUS enum status auth_store_get(struct auth_store *s, enum auth_record r, str key, void *msg, uint64_t *version,

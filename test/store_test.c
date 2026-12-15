@@ -153,3 +153,40 @@ TEST(an_empty_change_is_refused_at_once) {
     buf_drop(&why);
     buf_drop(&dir);
 }
+
+// A move's pause lets go of the store's files: another member (the next build's) opens them and
+// writes, and once the move is off the store goes on from what they hold then.
+TEST(a_paused_store_is_opened_by_another_and_goes_on_with_what_it_wrote) {
+    struct buf dir;
+    test_dir("paused", &dir);
+    struct auth_store *s = nullptr;
+    struct error err;
+    CHECK_EQ(auth_store_open(alloc_heap(), buf_str(&dir), &s, &err), status_ok);
+    auth_store_pause(s);
+    CHECK(auth_store_paused(s));
+
+    struct auth_store *next = nullptr;
+    CHECK_EQ(auth_store_open(alloc_heap(), buf_str(&dir), &next, &err), status_ok);
+    struct buf why;
+    buf_init(&why, alloc_heap());
+    struct auth_rec_user ada = {.email = STR("ada@example.com"), .name = STR("Ada"), .role = STR("user")};
+    struct auth_store_put put = {.record = auth_record_user, .key = STR("u1"), .msg = &ada};
+    enum house_result r;
+    CHECK_EQ(auth_store_change(next, &put, 1, &r, &why, &err), status_ok);
+    CHECK_EQ(r, HOUSE_DONE);
+    auth_store_close(next);
+
+    CHECK_EQ(auth_store_resume(s, &err), status_ok);
+    CHECK(!auth_store_paused(s));
+    struct auth_rec_user *got = lang_new(alloc_heap(), auth_record_desc(auth_record_user));
+    uint64_t version = 0;
+    bool found = false;
+    CHECK_EQ(auth_store_get(s, auth_record_user, STR("u1"), got, &version, &found, &err), status_ok);
+    CHECK(found);
+    CHECK_STR_EQ(got->email, STR("ada@example.com"));
+    lang_free(alloc_heap(), auth_record_desc(auth_record_user), got);
+    auth_store_close(s);
+    CHECK_EQ(platform_dir_remove_all(buf_str(&dir), &err), status_ok);
+    buf_drop(&why);
+    buf_drop(&dir);
+}
