@@ -25,11 +25,15 @@ struct auth_ix_key {
     // The save as last read or written: this ix's, or, until it is signed for, the ix before it's.
     struct buf statement;
     struct buf locked;
-    uint64_t generation;  // of key, once it is vouched for
-    psa_key_id_t key;
+    uint64_t generation;  // of key
+    psa_key_id_t key;     // vouched for
     psa_key_id_t unborn;  // made, and not yet vouched for
     struct buf unborn_public;
     struct buf unborn_locked;
+    // What auth_ix_key_generation says, under a lock of its own: the other is held while the chip works.
+    struct platform_mutex now_lock;
+    uint64_t now;
+    struct buf now_public;
 };
 
 // ---- the statement
@@ -115,6 +119,15 @@ STATUS static enum status ix_key_state(str pc, uint64_t generation, str version,
 }
 
 // ---- the key and its save
+
+// This ix is that generation, with that key; 0: it has none.
+static void ix_key_now(struct auth_ix_key *k, uint64_t generation, str public_key) {
+    platform_mutex_lock(&k->now_lock);
+    k->now = generation;
+    buf_clear(&k->now_public);
+    buf_put(&k->now_public, public_key);
+    platform_mutex_unlock(&k->now_lock);
+}
 
 STATUS static enum status ix_key_lock(const struct auth_ix_key *k, str secret, struct buf *out, struct error *err) {
     return k->of.chip != nullptr ? k->of.chip->lock(k->of.chip_key, secret, out, err)
@@ -222,6 +235,7 @@ STATUS static enum status ix_key_become(struct auth_ix_key *k, str statement, ui
     k->key = k->unborn;
     k->unborn = 0;
     k->generation = generation;
+    ix_key_now(k, generation, buf_str(&k->unborn_public));
     return s;
 }
 
@@ -229,6 +243,8 @@ struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
     struct auth_ix_key *k = ALLOC_ZEROED(alloc_heap(), struct auth_ix_key, 1);
     k->of = *of;
     platform_mutex_init(&k->lock);
+    platform_mutex_init(&k->now_lock);
+    buf_init(&k->now_public, alloc_heap());
     buf_init(&k->statement, alloc_heap());
     buf_init(&k->locked, alloc_heap());
     buf_init(&k->unborn_public, alloc_heap());
@@ -246,6 +262,8 @@ void auth_ix_key_free(struct auth_ix_key *k) {
     buf_drop(&k->unborn_public);
     buf_drop(&k->locked);
     buf_drop(&k->statement);
+    buf_drop(&k->now_public);
+    platform_mutex_finish(&k->now_lock);
     platform_mutex_finish(&k->lock);
     ALLOC_DROP(alloc_heap(), k, 1);
 }
@@ -274,6 +292,7 @@ STATUS static enum status ix_key_back(struct auth_ix_key *k, struct error *err) 
     }
     k->key = key;
     k->generation = said.generation;
+    ix_key_now(k, said.generation, said.public_key);
     return status_ok;
 }
 
@@ -290,6 +309,7 @@ STATUS static enum status ix_key_found(struct auth_ix_key *k, struct error *err)
     if (s != status_ok) { // one that isn't kept would be another at the next start
         ix_key_forget(&k->unborn);
         ix_key_forget(&k->key);
+        ix_key_now(k, 0, STR(""));
     }
     buf_drop(&statement);
     return s;
@@ -341,7 +361,7 @@ enum status auth_ix_key_sign(struct auth_ix_key *k, str public_key, str version,
     }
     if (s == status_ok) {
         ix_key_forget(&k->key);
-        k->generation = 0;
+        ix_key_now(k, 0, STR(""));
     }
     platform_mutex_unlock(&k->lock);
     return s;
@@ -366,12 +386,9 @@ enum status auth_ix_key_take(struct auth_ix_key *k, str statement, bool *saved, 
 }
 
 uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key) {
-    platform_mutex_lock(&k->lock);
-    uint64_t generation = k->key != 0 ? k->generation : 0;
-    struct ix_key_said said;
-    if (generation != 0 && ix_key_read(buf_str(&k->statement), &said)) {
-        buf_put(public_key, said.public_key);
-    }
-    platform_mutex_unlock(&k->lock);
+    platform_mutex_lock(&k->now_lock);
+    uint64_t generation = k->now;
+    buf_put(public_key, buf_str(&k->now_public));
+    platform_mutex_unlock(&k->now_lock);
     return generation;
 }

@@ -58,6 +58,7 @@ STATUS enum status auth_ix_key_sign(struct auth_ix_key *k, str public_key, str v
 STATUS enum status auth_ix_key_take(struct auth_ix_key *k, str statement, bool *saved, struct error *err);
 
 // This ix's generation, its public key appended; 0 and nothing while it has no key that is vouched for.
+// It waits for none of the others.
 uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 
 #endif
