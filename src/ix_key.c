@@ -19,10 +19,14 @@
 
 enum : size_t { IX_KEY_PRIVATE = 32, IX_KEY_PUBLIC = 65, IX_KEY_SIGNATURE = 64, IX_KEY_WORDS = 7, IX_BIRTHS = 8, IX_MAC = 32 };
 
-// A birth started here: the secret its new ix comes with, until when.
+// A birth started here: the secret its new ix comes with, until when. Once it came, the ix of that PC known until
+// then is kept, for a deployer that puts it back.
 struct ix_birth {
     struct buf pc, secret;
     uint64_t until; // platform_timer_ms; 0: none
+    bool came;
+    uint64_t before; // its generation; 0 when none was known
+    struct buf before_public;
 };
 
 struct auth_ix_key {
@@ -281,7 +285,10 @@ static void ix_birth_over(struct ix_birth *b) {
     }
     buf_clear(&b->secret);
     buf_clear(&b->pc);
+    buf_clear(&b->before_public);
     b->until = 0;
+    b->before = 0;
+    b->came = false;
 }
 
 struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
@@ -296,6 +303,7 @@ struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
     for (size_t i = 0; i < IX_BIRTHS; i++) {
         buf_init(&k->births[i].pc, alloc_heap());
         buf_init(&k->births[i].secret, alloc_heap());
+        buf_init(&k->births[i].before_public, alloc_heap());
     }
     buf_init(&k->unborn_public, alloc_heap());
     buf_init(&k->unborn_locked, alloc_heap());
@@ -313,6 +321,7 @@ void auth_ix_key_free(struct auth_ix_key *k) {
     }
     for (size_t i = 0; i < IX_BIRTHS; i++) {
         ix_birth_over(&k->births[i]);
+        buf_drop(&k->births[i].before_public);
         buf_drop(&k->births[i].secret);
         buf_drop(&k->births[i].pc);
     }
@@ -487,7 +496,7 @@ static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_known_
     return nullptr;
 }
 
-// pc's ix is known as that from now on, in the save and on the disk.
+// pc's ix is known as that from now on, in the save and on the disk; with generation 0, none of that PC is.
 STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
                                         uint64_t generation, str public_key, struct error *err) {
     size_t most = saved->ixes.len + 1;
@@ -498,7 +507,9 @@ STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth
             items[n++] = saved->ixes.items[i];
         }
     }
-    items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key};
+    if (generation != 0) {
+        items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key};
+    }
     const struct auth_ix_known_save save = {.ixes = {.items = items, .len = n}};
     enum status s = save_write(&k->known, &auth_ix_known_save_desc, &save, err);
     if (s == status_ok) {
@@ -726,7 +737,7 @@ STATUS static enum status ix_who_birth_ask(void *ctx, str secret, str claim, str
 }
 
 // The deployer, with the birth's secret proven: the statement it signs for the new key, its own, and the MAC,
-// a line each. The birth is over.
+// a line each. The secret is good no more.
 STATUS static enum status ix_birth_give(struct auth_ix_key *k, struct ix_birth *b, str said, str claim, struct buf *out,
                                         struct error *err) {
     struct auth_ix_known_save *saved = nullptr;
@@ -742,6 +753,9 @@ STATUS static enum status ix_birth_give(struct auth_ix_key *k, struct ix_birth *
         uint64_t generation = it != nullptr ? it->generation + 1 : 1;
         s = ix_key_state(pc, generation, version, public_key, k->key, &given, err);
         if (s == status_ok) {
+            b->before = generation - 1;
+            buf_put(&b->before_public, it != nullptr ? it->public_key : STR(""));
+            b->came = true;
             s = ix_known_keep(k, saved, pc, generation, public_key, err);
         }
         lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
@@ -765,7 +779,7 @@ STATUS static enum status ix_who_birth_give(void *ctx, str pc, str asked, str cl
     platform_mutex_lock(&k->lock);
     struct ix_birth *b = nullptr;
     for (size_t i = 0; i < IX_BIRTHS; i++) {
-        if (k->births[i].until > platform_timer_ms() && str_eq(buf_str(&k->births[i].pc), pc)) {
+        if (k->births[i].until > platform_timer_ms() && !k->births[i].came && str_eq(buf_str(&k->births[i].pc), pc)) {
             b = &k->births[i];
         }
     }
@@ -775,6 +789,48 @@ STATUS static enum status ix_who_birth_give(void *ctx, str pc, str asked, str cl
         error_set(err, "no ix is to be born on that PC now");
     } else if (ix_birth_mac(buf_str(&b->secret), said, claim, nullptr, &mac, err) == status_ok) {
         s = ix_birth_give(k, b, said, claim, out, err);
+        if (b->came) {
+            mbedtls_platform_zeroize(b->secret.ptr, b->secret.len);
+            buf_clear(&b->secret);
+        } else {
+            ix_birth_over(b);
+        }
+    }
+    platform_mutex_unlock(&k->lock);
+    return s;
+}
+
+// The birth started for pc, or nullptr. With the lock held.
+static struct ix_birth *ix_birth_of(struct auth_ix_key *k, str pc) {
+    for (size_t i = 0; i < IX_BIRTHS; i++) {
+        if (k->births[i].until != 0 && str_eq(buf_str(&k->births[i].pc), pc)) {
+            return &k->births[i];
+        }
+    }
+    return nullptr;
+}
+
+bool auth_ix_birth_came(struct auth_ix_key *k, str pc) {
+    platform_mutex_lock(&k->lock);
+    const struct ix_birth *b = ix_birth_of(k, pc);
+    bool came = b != nullptr && b->came;
+    platform_mutex_unlock(&k->lock);
+    return came;
+}
+
+enum status auth_ix_birth_end(struct auth_ix_key *k, str pc, bool stands, struct error *err) {
+    enum status s = status_ok;
+    platform_mutex_lock(&k->lock);
+    struct ix_birth *b = ix_birth_of(k, pc);
+    if (b != nullptr && b->came && !stands) {
+        struct auth_ix_known_save *saved = nullptr;
+        s = ix_known_read(k, &saved, err);
+        if (s == status_ok) {
+            s = ix_known_keep(k, saved, pc, b->before, buf_str(&b->before_public), err);
+            lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
+        }
+    }
+    if (b != nullptr) {
         ix_birth_over(b);
     }
     platform_mutex_unlock(&k->lock);

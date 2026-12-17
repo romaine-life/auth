@@ -80,6 +80,11 @@ constexpr uint64_t auth_ix_birth_ms = 10 * 60 * 1000;
 // The deployer: an ix is to be born on pc, its secret appended. One birth a PC: another takes its place. It is
 // kept in this process alone, so a hand-over or a crash before the new ix came ends it.
 STATUS enum status auth_ix_birth_start(struct auth_ix_key *k, str pc, struct buf *secret, struct error *err);
+// Whether the new ix of the birth started for pc came, and this one signed for it.
+bool auth_ix_birth_came(struct auth_ix_key *k, str pc);
+// The birth on pc is over, and its secret good no more. The ix born there stays the one known, or, when it
+// doesn't stand (the deployer put the one before back), the one known before it is known again, or none.
+STATUS enum status auth_ix_birth_end(struct auth_ix_key *k, str pc, bool stands, struct error *err);
 
 // What the PCs' link asks of k, which must outlast the link: the key signs here, and never goes to it.
 void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out);
