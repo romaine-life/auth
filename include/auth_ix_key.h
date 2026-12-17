@@ -74,6 +74,9 @@ uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 // (authclient_link_be_born); the deployer signs the statement for its key, and each knows the other from then
 // on. A PC that had an ix the deployer knows is given the generation after it. An ix that founded itself is
 // known to nobody.
+//
+// Two ixes that the same one made come to know each other by its word: it says which ixes it knows, over a connection
+// on which it has proven itself, and each keeps the others. A word of an older generation than is known changes nothing.
 
 constexpr uint64_t auth_ix_birth_ms = 10 * 60 * 1000;
 
@@ -85,6 +88,13 @@ bool auth_ix_birth_came(struct auth_ix_key *k, str pc);
 // The birth on pc is over, and its secret good no more. The ix born there stays the one known, or, when it
 // doesn't stand (the deployer put the one before back), the one known before it is known again, or none.
 STATUS enum status auth_ix_birth_end(struct auth_ix_key *k, str pc, bool stands, struct error *err);
+
+// The ixes this one knows, a line each: "<PC> <generation> <public key>", appended.
+STATUS enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct error *err);
+// What the ix that made this one said so, kept, but for this ix itself and any generation that isn't past the one known.
+// told is called for each that is new here. Fails on a word that doesn't read, with nothing of it kept.
+STATUS enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(void *ctx, str pc, uint64_t generation),
+                                      void *ctx, struct error *err);
 
 // What the PCs' link asks of k, which must outlast the link: the key signs here, and never goes to it.
 void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out);

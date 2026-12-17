@@ -868,6 +868,78 @@ STATUS static enum status ix_who_birth_take(void *ctx, str secret, str deployer,
     return s;
 }
 
+enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct error *err) {
+    struct auth_ix_known_save *saved = nullptr;
+    platform_mutex_lock(&k->lock);
+    enum status s = ix_known_read(k, &saved, err);
+    if (s == status_ok) {
+        for (size_t i = 0; i < saved->ixes.len; i++) {
+            const struct auth_ix_known_known *it = &saved->ixes.items[i];
+            buf_format(out, "%.*s %" PRIu64 " %.*s\n", (int)it->pc.len, it->pc.ptr, it->generation, (int)it->public_key.len,
+                       it->public_key.ptr);
+        }
+        lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
+    }
+    platform_mutex_unlock(&k->lock);
+    return s;
+}
+
+// "<PC> <generation> <public key>", the key one that can check a signature.
+static bool ix_known_line(str line, str *pc, uint64_t *generation, str *public_key) {
+    size_t first = str_find(line, STR(" "));
+    str rest = first < line.len ? str_slice(line, first + 1, line.len - first - 1) : STR("");
+    size_t second = str_find(rest, STR(" "));
+    *pc = str_slice(line, 0, first);
+    *public_key = second < rest.len ? str_slice(rest, second + 1, rest.len - second - 1) : STR("");
+    *generation = 0;
+    for (size_t i = 0; i < second; i++) {
+        if (i == 18 || rest.ptr[i] < '0' || rest.ptr[i] > '9') {
+            return false;
+        }
+        *generation = *generation * 10 + (uint64_t)(rest.ptr[i] - '0');
+    }
+    struct buf point;
+    buf_init(&point, alloc_heap());
+    bool key = auth_base64_decode(*public_key, true, &point) && point.len == 65 && point.ptr[0] == 4;
+    buf_drop(&point);
+    return key && pc->len > 0 && *generation > 0;
+}
+
+enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(void *ctx, str pc, uint64_t generation),
+                               void *ctx, struct error *err) {
+    str pc;
+    str public_key;
+    uint64_t generation = 0;
+    for (str left = said; left.len > 0;) {
+        if (!ix_known_line(ix_key_line(&left), &pc, &generation, &public_key)) {
+            error_set(err, "what it says of the ixes it knows doesn't read");
+            return status_failed;
+        }
+    }
+    enum status s = status_ok;
+    platform_mutex_lock(&k->lock);
+    for (str left = said; left.len > 0 && s == status_ok;) {
+        (void)ix_known_line(ix_key_line(&left), &pc, &generation, &public_key);
+        struct auth_ix_known_save *saved = nullptr;
+        if (str_eq(pc, k->of.pc)) {
+            continue;
+        }
+        s = ix_known_read(k, &saved, err);
+        if (s == status_ok) {
+            const struct auth_ix_known_known *it = ix_known_of(saved, pc);
+            if (it == nullptr || it->generation < generation) {
+                s = ix_known_keep(k, saved, pc, generation, public_key, err);
+                if (s == status_ok) {
+                    told(ctx, pc, generation);
+                }
+            }
+            lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
+        }
+    }
+    platform_mutex_unlock(&k->lock);
+    return s;
+}
+
 void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out) {
     *out = (struct authclient_link_who){.ctx = k,
                                         .knows = ix_who_knows,
