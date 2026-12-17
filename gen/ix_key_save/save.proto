@@ -6,4 +6,5 @@ package ix_key;
 message Save {
   string statement = 1; // what vouches for it, which says its generation and public half
   bytes locked = 2;     // its private half, locked by this PC's security chip
+  string before = 3;   // the statements of the PC's ixes before it, oldest first, each ended with a line feed
 }

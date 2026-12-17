@@ -10,7 +10,7 @@
 // what comes before its space, each as base64url. The first ix of a PC founds itself: generation 1, signed
 // by its own key.
 //
-// Its save (ix.md 7.1) holds the statement, and the private half locked by the PC's security chip. The private
+// Its save (ix.md 7.1) holds the statement, those of the PC's ixes before it, and the private half locked by the PC's security chip. The private
 // half is nowhere else but in this process: no log line, error or other process gets it.
 //
 // In a hand-over (ix.md 7) the new ix calls auth_ix_key_born and the old one auth_ix_key_sign, whose signature
@@ -19,6 +19,7 @@
 #ifndef AUTH_IX_KEY_H
 #define AUTH_IX_KEY_H
 
+#include <authclient_link.h>
 #include <base.h>
 #include <stdint.h>
 
@@ -31,6 +32,7 @@ struct auth_ix_key_chip {
 // Whose key it is. Everything here lasts as long as the key.
 struct auth_ix_key_of {
     str save;      // its save's path
+    str known;     // the path of the save of the ixes it knows; empty for one that knows none (a test's)
     str chip_key;  // the name of the chip's key that locks it, made for this alone
     str pc;        // one word
     str version;   // this ix's; empty for a build with none
@@ -60,5 +62,26 @@ STATUS enum status auth_ix_key_take(struct auth_ix_key *k, str statement, bool *
 // This ix's generation, its public key appended; 0 and nothing while it has no key that is vouched for.
 // It waits for none of the others.
 uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
+
+// ---- The other PCs' ixes
+//
+// An ix keeps, in a save of its own, the ixes it knows: each one's PC, generation and public key. One that has
+// moved on since shows the statements that lead from the generation known to its own, each signed by the key
+// before, and is then known by the new one. An older generation is refused.
+//
+// An ix becomes known in one way: another ix made it. That one, its deployer, starts a birth, which gives a
+// secret good once and for auth_ix_birth_ms. The new ix reaches the deployer with it, over the link
+// (authclient_link_be_born); the deployer signs the statement for its key, and each knows the other from then
+// on. A PC that had an ix the deployer knows is given the generation after it. An ix that founded itself is
+// known to nobody.
+
+constexpr uint64_t auth_ix_birth_ms = 10 * 60 * 1000;
+
+// The deployer: an ix is to be born on pc, its secret appended. One birth a PC: another takes its place. It is
+// kept in this process alone, so a hand-over or a crash before the new ix came ends it.
+STATUS enum status auth_ix_birth_start(struct auth_ix_key *k, str pc, struct buf *secret, struct error *err);
+
+// What the PCs' link asks of k, which must outlast the link: the key signs here, and never goes to it.
+void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out);
 
 #endif

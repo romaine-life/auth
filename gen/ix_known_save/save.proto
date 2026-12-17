@@ -1,0 +1,14 @@
+// The ixes this one knows (include/auth_ix_key.h). None of it is secret.
+syntax = "proto3";
+
+package ix_known;
+
+message Known {
+  string pc = 1;
+  uint64 generation = 2;
+  string public_key = 3;
+}
+
+message Save {
+  repeated Known ixes = 1; // one a PC
+}
