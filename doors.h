@@ -28,6 +28,8 @@
         "Azure Key Vault: make-key writes ix's key there once, never replacing one")                               \
     OUT(tailscale, "https://api.tailscale.com", DECL_DOOR_BY_TOKEN,                                                \
         "Tailscale's API: the tailnet's devices and keys")                                                         \
-    OUT(tailscaled, "http://local-tailscaled.sock", DECL_DOOR_BY_SAME_USER,                                        \
-        "this PC's tailscaled, its LocalAPI over its socket or named pipe")                                        \
+    OUT(tailscaled,                                                                                                \
+        "http://local-tailscaled.sock unix:/var/run/tailscale/tailscaled.sock "                                    \
+        "unix:\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled",                                \
+        DECL_DOOR_BY_SAME_USER, "this PC's tailscaled, its LocalAPI over its socket or named pipe")                \
     KEEPS(store, disk, "the home sign-in's store, signer key and SSH CA, in ix's home")
