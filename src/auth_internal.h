@@ -458,20 +458,6 @@ DECL_RECORD(auth_provider_config, AUTH_PROVIDER_CONFIG);
 #define AUTH_PC_CONFIG(X) X(i64, port, "port")
 DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
 
-// The home cluster gateway's port (doors.h's gateway): over TLS that only the client named gets through, with a
-// certificate from client_ca (kb ix-takes-no-anonymous-calls), as ix/source's gateway port is. It serves the home
-// tokens' keys and discovery document alone, which is what ix.home.romaine.life routes here. key is the file of auth's
-// key and its certificate for name, which the gateway pins, made when it isn't there; the certificate alone is beside
-// it as .crt, for the gateway's side (home-cluster k8s/gateway). client_ca is "" until the gateway's CA is known: the
-// key is made, and the port stays shut.
-#define AUTH_GATEWAY_CONFIG(X)                                                                                         \
-    X(i64, port, "port")                                                                                               \
-    X(string, key, "key")                                                                                              \
-    X(string, name, "name")                                                                                            \
-    X(string, client, "client")                                                                                        \
-    X(string, client_ca, "client_ca")
-DECL_RECORD(auth_gateway_config, AUTH_GATEWAY_CONFIG);
-
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, public_url, "public_url")                                                                                \
@@ -484,16 +470,13 @@ DECL_RECORD(auth_gateway_config, AUTH_GATEWAY_CONFIG);
     X(string, log, "log")                                                                                              \
     X(string, tailscale_audience, "tailscale_audience")                                                                \
     X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
-    X(string, home_token_key, "home_token_key")                                                                        \
-    X(string, home_token_issuer, "home_token_issuer")                                                                  \
     X(string, trust, "trust")                                                                                          \
     X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")                                           \
     X(list(string), trusted_origins, "trusted_origins")                                                                \
     X(string, cookie_domain, "cookie_domain")                                                                          \
     X(opt(record(auth_provider_config)), microsoft, "microsoft")                                                       \
     X(opt(record(auth_provider_config)), google, "google")                                                             \
-    X(opt(record(auth_pc_config)), pc_sign_in, "pc_sign_in")                                                          \
-    X(opt(record(auth_gateway_config)), gateway, "gateway")
+    X(opt(record(auth_pc_config)), pc_sign_in, "pc_sign_in")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 // trusted_origins: the origins ("https://homepage.romaine.life", "http://localhost:5173") a browser
 // page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
@@ -516,8 +499,8 @@ void auth_server_free(struct auth_server *s);
 
 // --- auth as a part of the world (part.c) ---------------------------------------------------------
 
-enum auth_port : uint8_t { auth_port_main, auth_port_pc, auth_port_gateway };
-#define AUTH_PORTS 3U
+enum auth_port : uint8_t { auth_port_main, auth_port_pc };
+#define AUTH_PORTS 2U
 // Its save, and who runs it. nullptr for `auth serve`, which has neither; each call below then does
 // nothing.
 struct auth_part;
@@ -526,10 +509,10 @@ STATUS enum status auth_part_open(const struct auth_role_host *host, struct auth
 void auth_part_close(struct auth_part *p);
 // The socket a move handed across for the port and address asked for, into out: false when there is none.
 bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out);
-// auth serves, at each of servers (nullptr: not that one) as the config's ports and address ask: the sockets kept
-// for a move, the save written, and the host told.
-STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *const servers[static AUTH_PORTS],
-                                     const uint16_t ports[static AUTH_PORTS], str bind, struct error *err);
+// auth serves, at main and at pc (nullptr: none), as the config's ports and address ask: the sockets kept for a
+// move, the save written, and the host told.
+STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
+                                     uint16_t main_port, uint16_t pc_port, str bind, struct error *err);
 void auth_part_ended(struct auth_part *p);
 
 // --- The other instance (access.c, ORD-1174) -----------------------------------------------------
@@ -678,10 +661,6 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
 // req's client_cert; 404 for anything else.
 void auth_server_answer_pc(struct auth_server *s, const struct auth_server_request *req,
                            struct auth_server_answer *out);
-// What the gateway's port answers: GET (or HEAD) of the home tokens' keys and discovery document under the home
-// issuer's path; 404 for anything else.
-void auth_server_answer_gateway(struct auth_server *s, const struct auth_server_request *req,
-                                struct auth_server_answer *out);
 // Its own clock in place of the system's, for a test: its signer's, its checks', its devices'.
 void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx);
 
@@ -707,32 +686,14 @@ struct auth_sshca_request {
     str principal;
     int64_t valid_after; // seconds since the epoch
     int64_t valid_before;
-    bool permit_pty;   // its extensions: permit-pty,
-    bool permit_port_forwarding; // and permit-port-forwarding (the cluster's, as OpenBao's role gave it)
+    bool permit_pty;   // its one possible extension
     str force_command; // its one possible critical option: "" for none, else one line
 };
 // A user certificate for r, appended to out as a -cert.pub line holds it:
-// "ssh-ed25519-cert-v01@openssh.com <base64>". Nothing else is ever in it: no X11, no agent forwarding,
-// no user rc, and port forwarding only when r says.
+// "ssh-ed25519-cert-v01@openssh.com <base64>". Nothing else is ever in it: no forwarding, no X11,
+// no user rc.
 STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct auth_sshca_request *r, struct buf *out,
                                    struct error *err);
-
-// --- The home services' tokens ix signs (hometoken.c; ix/auth-client's "Who signs") -------------
-
-struct auth_hometoken;
-// A signer for issuer over pem, a P-256 key in SEC1 (-----BEGIN EC PRIVATE KEY-----, its secret and curve alone, as
-// converge makes it). Never made here: a new key is a new trust anchor in every service.
-STATUS enum status auth_hometoken_read(str issuer, str pem, struct auth_hometoken **out, struct error *err);
-void auth_hometoken_free(struct auth_hometoken *h);
-str auth_hometoken_issuer(const struct auth_hometoken *h);
-// Its key as a JWKS (what <issuer>/.well-known/keys answers), and its discovery document, each appended to out.
-void auth_hometoken_jwks(const struct auth_hometoken *h, struct buf *out);
-void auth_hometoken_discovery(const struct auth_hometoken *h, struct buf *out);
-// An ES256 token for sub, addressed to aud, from now for ttl_s, appended to out: iss, sub, aud, iat, nbf, exp, a random
-// jti, then claims (strings) and json (JSON values written as they are). *exp is the exp it stamped.
-STATUS enum status auth_hometoken_sign(const struct auth_hometoken *h, str sub, str aud, int64_t now, int64_t ttl_s,
-                                       const struct auth_pair *claims, size_t count, const struct auth_pair *json,
-                                       size_t json_count, struct buf *out, int64_t *exp, struct error *err);
 
 typedef void auth_devices_log_fn(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                                  size_t count);
@@ -780,7 +741,6 @@ struct auth_devices_options {
     struct auth_peers *peers;         // the other instance, by the trust file: adopt's vouch (nullptr: none)
     struct auth_sessions *sessions;   // a browser's, for the approval pages
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
-    const struct auth_hometoken *home; // the home services' tokens' signer: nullptr when the config names none
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
     // The devices whose assertion may decide an approval request or give break-glass, each by id
     // under its own name (auth_approver_devices for the live service); none when count is 0.

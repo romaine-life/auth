@@ -18,7 +18,6 @@ DECL_DESCRIBE(auth_forgejo_rule, AUTH_FORGEJO_RULE, .deny_unknown = true);
 DECL_DESCRIBE(auth_forgejo_config, AUTH_FORGEJO_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_provider_config, AUTH_PROVIDER_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_pc_config, AUTH_PC_CONFIG, .deny_unknown = true);
-DECL_DESCRIBE(auth_gateway_config, AUTH_GATEWAY_CONFIG, .deny_unknown = true);
 DECL_DESCRIBE(auth_server_config, AUTH_SERVER_CONFIG, .deny_unknown = true, .defaulted = true);
 
 // A signer's key made when the config's file isn't there yet and it says to make one
@@ -45,8 +44,6 @@ struct auth_server {
     struct auth_peers *peers;     // the other instance, by the trust file (nullptr: none)
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
-    struct auth_hometoken *home;  // the home services' tokens' key, when the config names it
-    struct buf home_path;         // the path of its issuer, under which its keys are served ("": none)
     struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
     struct auth_sessions *sessions; // a browser's session (session.c)
     struct auth_trust *providers;   // Microsoft's and Google's id_tokens
@@ -65,9 +62,6 @@ struct auth_server {
     bool serving;
     struct serve_server pc_http; // PC sign-in's port, when the config names it
     bool pc_serving;
-    struct serve_server gateway_http; // the home cluster gateway's port, when the config names it and its CA
-    bool gateway_serving;
-    struct buf gateway_identity; // what that port shows: auth's key, then its certificate, PEM
     struct logline_logger log; // the config's log file, when it names one
     // What ends server_wait: auth_cancel() for `auth serve` (SIGINT, SIGTERM, the service's stop),
     // or the role's own, which no signal reaches (auth_role_stop).
@@ -84,20 +78,6 @@ struct auth_server {
     bool paused;   // under pause_lock: the store is closed, or about to be
     bool broken;   // under pause_lock: the store didn't open again
 };
-
-// What is wrong with the config's gateway, or nullptr. It serves the home tokens' keys alone, so it needs them.
-static const char *server_gateway_problem(const struct auth_gateway_config *g, bool home) {
-    if (g->port < 1 || g->port > 65535) {
-        return "gateway's port isn't 1 to 65535";
-    }
-    if (g->key.len == 0 || g->name.len == 0 || g->client.len == 0) {
-        return "gateway needs its key, its name and its client";
-    }
-    if (!home) {
-        return "gateway serves the home tokens' keys alone, and it names no home_token_key";
-    }
-    return nullptr;
-}
 
 STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err) {
     *out = (struct auth_server_config){};
@@ -126,14 +106,6 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = auth_forgejo_config_problem(&out->forgejo_actions.value);
     } else if (auth_sessions_domain_problem(buf_str(&out->cookie_domain)) != nullptr) {
         why = "cookie_domain isn't lowercase labels";
-    } else if ((out->home_token_key.len > 0) != (out->home_token_issuer.len > 0)) {
-        why = "home_token_key and home_token_issuer go together";
-    } else if (out->home_token_issuer.len > 0 &&
-               (!str_starts_with(buf_str(&out->home_token_issuer), STR("https://")) ||
-                auth_origin_of(buf_str(&out->home_token_issuer)).len + 1 >= out->home_token_issuer.len)) {
-        why = "home_token_issuer isn't https://host/path: its keys are served under its path";
-    } else if (out->gateway.some) {
-        why = server_gateway_problem(&out->gateway.value, out->home_token_key.len > 0);
     }
     for (size_t i = 0; why == nullptr && i < out->trusted_origins.len; i++) {
         if (auth_sessions_origin_problem(buf_str(&out->trusted_origins.items[i])) != nullptr) {
@@ -231,89 +203,6 @@ STATUS static enum status server_jwks(struct auth_server *s, struct error *err) 
 
 static void server_log_for(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                            size_t count);
-
-// The home services' tokens' key from the file the config names, for its issuer; none when it names none. A key named
-// that isn't there stops the server: it is never made here (a new one is a new trust anchor in every service).
-STATUS static enum status server_home(struct auth_server *s, struct error *err) {
-    str path = buf_str(&s->config.home_token_key);
-    if (path.len == 0) {
-        return status_ok;
-    }
-    str issuer = buf_str(&s->config.home_token_issuer);
-    buf_put(&s->home_path, str_slice(issuer, auth_origin_of(issuer).len, SIZE_MAX));
-    while (s->home_path.len > 0 && s->home_path.ptr[s->home_path.len - 1] == '/') {
-        s->home_path.len--;
-    }
-    struct buf pem;
-    buf_init(&pem, alloc_heap());
-    enum status st = platform_file_read(path, &pem, err);
-    if (st == status_ok) {
-        st = auth_hometoken_read(issuer, buf_str(&pem), &s->home, err);
-    }
-    if (st != status_ok) {
-        struct buf why;
-        buf_init(&why, alloc_heap());
-        buf_put(&why, str_from(err->text));
-        error_set(err, "the home token key %.*s: %.*s", (int)path.len, path.ptr, (int)why.len, why.ptr);
-        buf_drop(&why);
-    }
-    if (pem.cap > 0) {
-        memset(pem.ptr, 0, pem.cap);
-    }
-    buf_drop(&pem);
-    return st;
-}
-
-// What the gateway is shown (the config's gateway), from its key file: auth's key and its certificate for its name, made
-// and written there when there's none, as ix/source's gateway key is. The certificate, which is public, is kept beside
-// it as .crt, for the gateway's side to pin. Made even while the port stays shut for want of a CA, so the gateway's side
-// can be readied first.
-STATUS static enum status server_gateway_identity(struct auth_server *s, struct error *err) {
-    if (!s->config.gateway.some) {
-        return status_ok;
-    }
-    str path = buf_str(&s->config.gateway.value.key);
-    struct buf *out = &s->gateway_identity;
-    struct buf cert;
-    buf_init(&cert, alloc_heap());
-    enum status st = status_ok;
-    if (platform_file_exists(path)) {
-        st = platform_file_read(path, out, err);
-    } else {
-        st = netclient_tls_identity_new(buf_str(&s->config.gateway.value.name), &cert, out, err);
-        buf_put(out, buf_str(&cert));
-        if (st == status_ok) {
-            st = platform_file_write(path, buf_str(out), err);
-        }
-    }
-    size_t at = str_find(buf_str(out), STR("-----BEGIN CERTIFICATE-----"));
-    if (st == status_ok && at == out->len) {
-        error_set(err, "it holds no certificate");
-        st = status_failed;
-    }
-    struct buf beside, there;
-    buf_init(&beside, alloc_heap());
-    buf_init(&there, alloc_heap());
-    buf_put(&beside, str_ends_with(path, STR(".pem")) ? str_slice(path, 0, path.len - 4) : path);
-    buf_put(&beside, STR(".crt"));
-    if (st == status_ok && platform_file_exists(buf_str(&beside))) {
-        st = platform_file_read(buf_str(&beside), &there, err);
-    }
-    if (st == status_ok && !str_eq(buf_str(&there), str_slice(buf_str(out), at, SIZE_MAX))) {
-        st = platform_file_write(buf_str(&beside), str_slice(buf_str(out), at, SIZE_MAX), err);
-    }
-    buf_drop(&there);
-    buf_drop(&beside);
-    buf_drop(&cert);
-    if (st != status_ok) {
-        struct buf why;
-        buf_init(&why, alloc_heap());
-        buf_put(&why, str_from(err->text));
-        error_set(err, "the gateway's key %.*s: %.*s", (int)path.len, path.ptr, (int)why.len, why.ptr);
-        buf_drop(&why);
-    }
-    return st;
-}
 
 // The SSH CA from the file path names; none when path is empty. A named file that isn't there, or
 // isn't an ed25519 key, stops the server: the CA is never made here (a new one is a new trust
@@ -552,14 +441,11 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     platform_mutex_init(&s->pause_lock);
     platform_cond_init(&s->swept);
     buf_init(&s->jwks, alloc_heap());
-    buf_init(&s->home_path, alloc_heap());
-    buf_init(&s->gateway_identity, alloc_heap());
     if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), s->config.signer_key_generate,
                       &s->signer, err) != status_ok ||
         server_jwks(s, err) != status_ok ||
         auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok ||
         server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok ||
-        server_home(s, err) != status_ok || server_gateway_identity(s, err) != status_ok ||
         (s->config.trust.len > 0 && auth_peers_load(buf_str(&s->config.trust), &s->peers, err) != status_ok)) {
         auth_server_free(s);
         return status_failed;
@@ -585,7 +471,6 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                  .peers = s->peers,
                                                                  .sessions = s->sessions,
                                                                  .ssh_ca = s->ssh_ca,
-                                                                 .home = s->home,
                                                                  .tailscale_audience =
                                                                      buf_str(&s->config.tailscale_audience),
                                                                  .approvers = auth_approver_devices,
@@ -688,13 +573,6 @@ void auth_server_free(struct auth_server *s) {
     if (s->pc_serving) {
         serve_stop(&s->pc_http);
     }
-    if (s->gateway_serving) {
-        serve_stop(&s->gateway_http);
-    }
-    if (s->gateway_identity.cap > 0) {
-        memset(s->gateway_identity.ptr, 0, s->gateway_identity.cap);
-    }
-    buf_drop(&s->gateway_identity);
     auth_pc_free(s->pc);
     auth_user_login_free(s->user_login);
     auth_cli_device_free(s->cli);
@@ -718,8 +596,6 @@ void auth_server_free(struct auth_server *s) {
     auth_trust_free(s->users);
     auth_peers_free(s->peers);
     auth_sshca_free(s->ssh_ca);
-    auth_hometoken_free(s->home);
-    buf_drop(&s->home_path);
     logline_close(&s->log);
     auth_store_close(s->store);
     platform_cond_finish(&s->swept);
@@ -783,32 +659,6 @@ void auth_server_answer_pc(struct auth_server *s, const struct auth_server_reque
     bool get = str_eq(req->method, STR("GET")) || str_eq(req->method, STR("HEAD"));
     if (str_eq(req->path, STR(AUTH_PC_CODE_PATH)) && (get || str_eq(req->method, STR("OPTIONS")))) {
         auth_pc_answer(s->pc, auth_pc_code, req, out);
-        return;
-    }
-    out->status = 404;
-    out->content_type = STR("text/plain; charset=utf-8");
-    buf_put(&out->body, STR("not found\n"));
-}
-
-// What the gateway's port answers: GET (or HEAD) of the home tokens' keys and their discovery document, under the home
-// issuer's path, as ix.home.romaine.life routes them here; nothing else, whoever asks (doors.h's gateway).
-void auth_server_answer_gateway(struct auth_server *s, const struct auth_server_request *req,
-                                struct auth_server_answer *out) {
-    out->status = 200;
-    out->content_type = STR("application/json");
-    out->allow = STR("");
-    out->www_authenticate = (str){};
-    buf_clear(&out->body);
-    buf_clear(&out->fields);
-    bool get = str_eq(req->method, STR("GET")) || str_eq(req->method, STR("HEAD"));
-    str home = buf_str(&s->home_path);
-    str rest = str_starts_with(req->path, home) ? str_slice(req->path, home.len, SIZE_MAX) : (str){};
-    if (get && s->home != nullptr && str_eq(rest, STR("/.well-known/keys"))) {
-        auth_hometoken_jwks(s->home, &out->body);
-        return;
-    }
-    if (get && s->home != nullptr && str_eq(rest, STR("/.well-known/openid-configuration"))) {
-        auth_hometoken_discovery(s->home, &out->body);
         return;
     }
     out->status = 404;
@@ -1159,13 +1009,6 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         auth_oidc_discovery(s->oidc, &out->body);
     } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
         buf_put(&out->body, buf_str(&s->jwks));
-    } else if (s->home != nullptr && str_starts_with(path, buf_str(&s->home_path)) &&
-               str_eq(str_slice(path, s->home_path.len, SIZE_MAX), STR("/.well-known/keys"))) {
-        // The home services' tokens' keys, where a service that checks OpenBao's looks: <issuer>/.well-known/keys.
-        auth_hometoken_jwks(s->home, &out->body);
-    } else if (s->home != nullptr && str_starts_with(path, buf_str(&s->home_path)) &&
-               str_eq(str_slice(path, s->home_path.len, SIZE_MAX), STR("/.well-known/openid-configuration"))) {
-        auth_hometoken_discovery(s->home, &out->body);
     } else if (str_eq(path, STR("/api/ssh/ca"))) {
         // What a host's TrustedUserCAKeys holds, for `curl …/api/ssh/ca >> trusted-ca.pub`; 404
         // with no CA, so a deploy missing its key is loud rather than an empty trust anchor.
@@ -1188,10 +1031,9 @@ static void server_route(struct auth_server *s, const struct auth_server_request
     }
 }
 
-// A request on which port: the main one, PC sign-in's, the only one whose X-Forwarded-Client-Cert is read, or the
-// gateway's.
-static void server_serve(struct auth_server *s, struct serve_request *req, enum auth_port which) {
-    bool pc = which == auth_port_pc;
+// A request on the main port, or (pc) on PC sign-in's, the only one whose X-Forwarded-Client-Cert
+// is read.
+static void server_serve(struct auth_server *s, struct serve_request *req, bool pc) {
     int64_t started = platform_unix_ms();
     struct auth_server_answer a = {};
     buf_init(&a.body, alloc_heap());
@@ -1204,8 +1046,6 @@ static void server_serve(struct auth_server *s, struct serve_request *req, enum 
     if (pc) {
         (void)serve_header(req, STR("X-Forwarded-Client-Cert"), &r.client_cert);
         auth_server_answer_pc(s, &r, &a);
-    } else if (which == auth_port_gateway) {
-        auth_server_answer_gateway(s, &r, &a);
     } else {
         auth_server_answer(s, &r, &a);
     }
@@ -1224,9 +1064,8 @@ static void server_serve(struct auth_server *s, struct serve_request *req, enum 
     // The path alone: a query can carry a code or a token.
     const struct logline_field fields[] = {
         {STR("method"), req->method}, {STR("path"), req->path}, {STR("status"), buf_str(&status)},
-        {STR("ms"), buf_str(&ms)}, {STR("port"), pc ? STR("pc") : STR("gateway")}};
-    server_log(s, logline_level_info, STR("request"), fields,
-               sizeof fields / sizeof fields[0] - (which == auth_port_main ? 1 : 0));
+        {STR("ms"), buf_str(&ms)}, {STR("port"), STR("pc")}};
+    server_log(s, logline_level_info, STR("request"), fields, sizeof fields / sizeof fields[0] - (pc ? 0 : 1));
     buf_drop(&ms);
     buf_drop(&status);
     struct serve_field headers[SERVER_HEADERS];
@@ -1257,15 +1096,11 @@ static void server_serve(struct auth_server *s, struct serve_request *req, enum 
 }
 
 static void server_handle(void *ctx, struct serve_request *req) {
-    server_serve(ctx, req, auth_port_main);
+    server_serve(ctx, req, false);
 }
 
 static void server_handle_pc(void *ctx, struct serve_request *req) {
-    server_serve(ctx, req, auth_port_pc);
-}
-
-static void server_handle_gateway(void *ctx, struct serve_request *req) {
-    server_serve(ctx, req, auth_port_gateway);
+    server_serve(ctx, req, true);
 }
 
 void auth_server_answer_drop(struct auth_server_answer *a) {
@@ -1276,8 +1111,7 @@ void auth_server_answer_drop(struct auth_server_answer *a) {
 }
 
 // The door for which (doors.h), or the socket a move handed across for it. The config's port and address are the
-// door's own on the house (9420, and the gateway's 9444, on every address); any other is a test's or a test world's, on
-// loopback at its port.
+// door's own on the house (9420 on every address); any other is a test's or a test world's, on loopback at its port.
 STATUS static enum status server_door(struct auth_server *s, enum auth_port which, uint16_t port,
                                       struct decl_door_open *out, struct error *err) {
     str bind = buf_str(&s->config.bind);
@@ -1286,10 +1120,6 @@ STATUS static enum status server_door(struct auth_server *s, enum auth_port whic
     }
     if (which == auth_port_pc) {
         return auth_door_pc_sign_in(&(struct decl_door_test){.port = port}, out, err);
-    }
-    if (which == auth_port_gateway) {
-        bool declared = port == auth_door_gateway_port && str_eq(bind, STR("0.0.0.0"));
-        return auth_door_gateway(declared ? nullptr : &(struct decl_door_test){.port = port}, out, err);
     }
     bool house = port == auth_door_home_port && str_eq(bind, STR("0.0.0.0"));
     return auth_door_home(house ? nullptr : &(struct decl_door_test){.port = port}, out, err);
@@ -1317,32 +1147,9 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
         }
         s->pc_serving = true;
     }
-    if (s->config.gateway.some && s->config.gateway.value.client_ca.len == 0) {
-        server_log(s, logline_level_warn,
-                   STR("the gateway's port stays shut: the config names no CA for the home cluster's gateway yet"),
-                   nullptr, 0);
-    } else if (s->config.gateway.some) {
-        const struct auth_gateway_config *g = &s->config.gateway.value;
-        // One file holds the key and the certificate, and each is read from it.
-        struct serve_tls_options tls = {.cert = buf_str(&s->gateway_identity),
-                                        .key = buf_str(&s->gateway_identity),
-                                        .client_ca = buf_str(&g->client_ca),
-                                        .client_name = buf_str(&g->client)};
-        struct serve_options go = o;
-        go.thread = "auth-gateway";
-        go.tls = &tls;
-        if (server_door(s, auth_port_gateway, (uint16_t)g->port, &door, err) != status_ok ||
-            serve_start(&s->gateway_http, &door, &go, server_handle_gateway, s, err) != status_ok) {
-            return status_failed;
-        }
-        s->gateway_serving = true;
-    }
-    struct serve_server *const servers[AUTH_PORTS] = {&s->http, s->pc_serving ? &s->pc_http : nullptr,
-                                                      s->gateway_serving ? &s->gateway_http : nullptr};
-    const uint16_t ports[AUTH_PORTS] = {(uint16_t)s->config.port,
-                                        s->pc_serving ? (uint16_t)s->config.pc_sign_in.value.port : 0,
-                                        s->gateway_serving ? (uint16_t)s->config.gateway.value.port : 0};
-    if (auth_part_serving(s->part, servers, ports, buf_str(&s->config.bind), err) != status_ok) {
+    if (auth_part_serving(s->part, &s->http, s->pc_serving ? &s->pc_http : nullptr, (uint16_t)s->config.port,
+                          s->pc_serving ? (uint16_t)s->config.pc_sign_in.value.port : 0, buf_str(&s->config.bind),
+                          err) != status_ok) {
         return status_failed;
     }
     struct buf url;
@@ -1554,8 +1361,7 @@ bool auth_role_pause(struct auth_role *r, struct buf *why) {
     struct auth_server *s = r->server;
     uint64_t deadline = platform_timer_ms() + SERVER_PAUSE_MS;
     struct error err;
-    struct serve_server *servers[AUTH_PORTS] = {&s->http, s->pc_serving ? &s->pc_http : nullptr,
-                                                s->gateway_serving ? &s->gateway_http : nullptr};
+    struct serve_server *servers[AUTH_PORTS] = {&s->http, s->pc_serving ? &s->pc_http : nullptr};
     for (size_t i = 0; i < AUTH_PORTS; i++) {
         uint64_t now = platform_timer_ms();
         if (servers[i] != nullptr && serve_pause(servers[i], now < deadline ? deadline - now : 0, &err) != status_ok) {
@@ -1598,9 +1404,6 @@ void auth_role_resume(struct auth_role *r) {
     serve_resume(&s->http);
     if (s->pc_serving) {
         serve_resume(&s->pc_http);
-    }
-    if (s->gateway_serving) {
-        serve_resume(&s->gateway_http);
     }
 }
 

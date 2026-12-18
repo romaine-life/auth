@@ -11,10 +11,7 @@
 // The audiences served here are machine (the platform's own token, 15 minutes), source (ix/source's
 // git, 10), tailscale (Tailscale's federation, 5, when the config names its audience) and ssh (an
 // OpenSSH certificate from auth's CA, 10, for a login the machine's grants name; its fields bound to
-// the assertion by request_hash). At home, home (a home service's ES256 token, for the role the body
-// names, as OpenBao signs it: its audience, claims and life are ix/auth-client's authclient_home_role)
-// and home-ssh (the home cluster's certificate from auth's CA, for the role's one principal, a week)
-// are what OpenBao signed before; their role, and home-ssh's public_key, are bound by request_hash. azure and home-cluster-break-glass are refused until piece 7
+// the assertion by request_hash). azure and home-cluster-break-glass are refused until piece 7
 // brings their grants, before the assertion is spent.
 //
 // Refusals are JSON, { error, reason }, with the TypeScript service's reasons and statuses, so the
@@ -28,7 +25,6 @@
 #include <netclient.h>
 #include <psa/crypto.h>
 #include <authclient.h>
-#include <house_pcs.h>
 #include <yyjson.h>
 
 #include "auth/records.h"
@@ -58,10 +54,6 @@ static const struct device_audience device_audiences[] = {
     {"home-cluster-break-glass", 10 * 60, false},
     {"tailscale", 5 * 60, true},
     {"source", 10 * 60, true},
-    // A home service's token (its role's life, ix/auth-client's authclient_home_role), and the home cluster's SSH
-    // certificate (its role's): what OpenBao signs until each service trusts ix.
-    {"home", 5 * 60, true},
-    {"home-ssh", 168 * 60 * 60, true},
 };
 
 // The audiences an agent's device (agent-*) may ask for.
@@ -81,7 +73,6 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
                                .peers = o->peers,
                                .sessions = o->sessions,
                                .ssh_ca = o->ssh_ca,
-                               .home = o->home,
                                .now = device_system_now,
                                .log = o->log,
                                .log_ctx = o->log_ctx};
@@ -650,10 +641,10 @@ static int64_t device_clock(void *ctx) {
 }
 
 // The hash an assertion for an SSH certificate carries as request_hash: the SHA-256, in hex, of
-// the body's audience, public_key, role, session, target and user (those it has) as Go marshals a map,
+// the body's audience, public_key, session, target and user (those it has) as Go marshals a map,
 // written by the machine's client's own code (ix/auth-client), so the two can't come apart.
 STATUS static enum status device_request_hash(struct auth_device_call *c, yyjson_val *body, struct buf *out) {
-    static const char *const keys[] = {"audience", "public_key", "role", "session", "target", "user"};
+    static const char *const keys[] = {"audience", "public_key", "session", "target", "user"};
     struct authclient_fields fields = {};
     enum status st = status_ok;
     for (size_t i = 0; i < sizeof keys / sizeof keys[0] && st == status_ok; i++) {
@@ -1144,134 +1135,6 @@ STATUS static enum status device_ssh(struct auth_device_call *c, const struct de
     return st;
 }
 
-// A home PC: any device but an agent's; a build PC: one ix/house's house_pcs.h says builds.
-static bool device_home_may(const struct authclient_home_role *r, str name) {
-    if (str_starts_with(name, STR("agent-"))) {
-        return false;
-    }
-    if (r->who == authclient_home_who_build_pcs) {
-        const struct house_pc *pc = house_pc_named(name);
-        return pc != nullptr && pc->build;
-    }
-    return true;
-}
-
-// A home service's token for the role the body names (ix/auth-client's authclient_home_role), signed with the home
-// token key, as OpenBao signed it: its audience, life and claims.
-STATUS static enum status device_home(struct auth_device_call *c, yyjson_val *body, const struct auth_device_identity *m,
-                                      str owner, str name) {
-    str role = auth_device_json_str(yyjson_obj_get(body, "role"));
-    const struct authclient_home_role *r = authclient_home_role_of(role);
-    if (r == nullptr) {
-        error_set(&c->err, "%.*s isn't a home service ix signs for", (int)role.len, role.ptr);
-        return auth_device_refuse(c, 400, "audience_not_allowed");
-    }
-    if (!device_home_may(r, name)) {
-        error_set(&c->err, "%.*s may not have a %s token", (int)name.len, name.ptr, r->role);
-        return auth_device_refuse(c, 403, "audience_not_allowed");
-    }
-    if (c->d->home == nullptr) {
-        error_set(&c->err, "the home token key isn't configured");
-        return auth_device_internal(c);
-    }
-    struct buf job, fzt;
-    buf_init(&job, alloc_heap());
-    buf_init(&fzt, alloc_heap());
-    buf_format(&job, "anvil:%.*s:ref:refs/heads/anvil/world", (int)name.len, name.ptr);
-    buf_put(&fzt, STR("{\"fzt\":{\"owner_sub\":"));
-    auth_json_string(&fzt, owner);
-    buf_put(&fzt, STR("}}"));
-    struct auth_pair claims[2];
-    struct auth_pair json[1];
-    size_t n = 0, nj = 0;
-    switch (r->claims) {
-    case authclient_home_claims_none:
-        break;
-    case authclient_home_claims_device:
-        claims[n++] = (struct auth_pair){STR("device"), name};
-        break;
-    case authclient_home_claims_fzt:
-        claims[n++] = (struct auth_pair){STR("device"), name};
-        json[nj++] = (struct auth_pair){STR("apps"), buf_str(&fzt)};
-        break;
-    case authclient_home_claims_pc:
-        claims[n++] = (struct auth_pair){STR("pc"), name};
-        break;
-    case authclient_home_claims_pc_job:
-        claims[n++] = (struct auth_pair){STR("pc"), name};
-        claims[n++] = (struct auth_pair){STR("job"), buf_str(&job)};
-        break;
-    }
-    struct buf token;
-    buf_init(&token, alloc_heap());
-    int64_t exp = 0;
-    enum status st = auth_hometoken_sign(c->d->home, buf_str(&m->id), str_from(r->audience), c->now, r->ttl_s, claims,
-                                         n, json, nj, &token, &exp, &c->err);
-    if (st == status_ok) {
-        auth_device_log(c, logline_level_info, "home token signed", "role", role);
-        device_token_answer(c, buf_str(&token), exp, buf_str(&m->id), str_from(r->audience));
-    } else {
-        st = auth_device_internal(c);
-    }
-    buf_drop(&token);
-    buf_drop(&fzt);
-    buf_drop(&job);
-    return st;
-}
-
-// The home cluster's SSH certificate for the key the body names, for the role's one principal and life, with
-// permit-pty and permit-port-forwarding, the device in its key id: OpenBao's ssh/sign/<role>, from auth's own CA.
-STATUS static enum status device_home_ssh(struct auth_device_call *c, yyjson_val *body,
-                                          const struct auth_device_identity *m, str name, str dev_id) {
-    str role = auth_device_json_str(yyjson_obj_get(body, "role"));
-    const struct authclient_ssh_role *r = authclient_ssh_role_of(role);
-    if (r == nullptr) {
-        error_set(&c->err, "%.*s isn't an SSH role ix signs for", (int)role.len, role.ptr);
-        return auth_device_refuse(c, 400, "audience_not_allowed");
-    }
-    if (str_starts_with(name, STR("agent-"))) {
-        error_set(&c->err, "an agent device has no %s certificate", r->role);
-        return auth_device_refuse(c, 403, "audience_not_allowed");
-    }
-    uint8_t key[32];
-    str rest = {};
-    if (auth_parse_authorized_key(auth_device_json_str(yyjson_obj_get(body, "public_key")), key, &rest) !=
-        auth_key_ed25519) {
-        error_set(&c->err, "an ed25519 SSH public key is required");
-        return auth_device_refuse(c, 400, "invalid_request");
-    }
-    if (c->d->ssh_ca == nullptr) {
-        error_set(&c->err, "SSH CA private key not configured");
-        return auth_device_internal(c);
-    }
-    struct buf key_id, cert;
-    buf_init(&key_id, alloc_heap());
-    buf_init(&cert, alloc_heap());
-    buf_format(&key_id, "%.*s/%.*s", (int)m->id.len, m->id.ptr, (int)dev_id.len, dev_id.ptr);
-    int64_t valid_before = c->now + r->ttl_s;
-    const struct auth_sshca_request q = {.user_key = key,
-                                         .key_id = buf_str(&key_id),
-                                         .principal = str_from(r->principal),
-                                         .valid_after = c->now - DEVICE_SKEW_S,
-                                         .valid_before = valid_before,
-                                         .permit_pty = true,
-                                         .permit_port_forwarding = true};
-    enum status st = auth_sshca_sign(c->d->ssh_ca, &q, &cert, &c->err) == status_ok ? status_ok : auth_device_internal(c);
-    if (st == status_ok) {
-        auth_device_log(c, logline_level_info, "home ssh certificate issued", "principal", str_from(r->principal));
-        struct auth_json j;
-        auth_json_begin(&j, &c->out->body);
-        auth_json_str(&j, "certificate", buf_str(&cert));
-        auth_json_i64(&j, "expires_at", valid_before);
-        auth_json_str(&j, "subject", buf_str(&m->id));
-        auth_json_str(&j, "principal", str_from(r->principal));
-        auth_json_end(&j);
-    }
-    buf_drop(&cert);
-    buf_drop(&key_id);
-    return st;
-}
-
 STATUS static enum status device_token(struct auth_device_call *c) {
     yyjson_doc *doc = nullptr;
     enum status st = auth_device_body(c, &doc);
@@ -1310,7 +1173,7 @@ STATUS static enum status device_token(struct auth_device_call *c) {
     // An SSH certificate's fields are bound to the assertion (and break-glass's session, in piece 7).
     struct buf request_hash;
     buf_init(&request_hash, alloc_heap());
-    if (st == status_ok && (str_eq(str_from(target->name), STR("ssh")) || str_starts_with(str_from(target->name), STR("home")))) {
+    if (st == status_ok && str_eq(str_from(target->name), STR("ssh"))) {
         st = device_request_hash(c, body, &request_hash);
     }
     struct auth_rec_device dev = {};
@@ -1348,11 +1211,9 @@ STATUS static enum status device_token(struct auth_device_call *c) {
         st = device_touch(c, buf_str(&dev_id));
     }
     if (st == status_ok) {
-        str aud = str_from(target->name);
-        st = str_eq(aud, STR("ssh"))        ? device_ssh(c, target, body, &m, dev.name, buf_str(&dev_id), buf_str(&apps))
-             : str_eq(aud, STR("home"))     ? device_home(c, body, &m, dev.user, dev.name)
-             : str_eq(aud, STR("home-ssh")) ? device_home_ssh(c, body, &m, dev.name, buf_str(&dev_id))
-                                            : device_mint(c, target, &m, dev.user, dev.name, buf_str(&apps));
+        st = str_eq(str_from(target->name), STR("ssh"))
+                 ? device_ssh(c, target, body, &m, dev.name, buf_str(&dev_id), buf_str(&apps))
+                 : device_mint(c, target, &m, dev.user, dev.name, buf_str(&apps));
     }
     buf_drop(&apps);
     if (m.id.a != nullptr) {

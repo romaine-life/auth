@@ -52,10 +52,8 @@ void auth_part_close(struct auth_part *p) {
 }
 
 bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out) {
-    const struct auth_listening *l = p == nullptr                ? nullptr
-                                     : which == auth_port_main ? p->saved->main
-                                     : which == auth_port_pc   ? p->saved->pc
-                                                               : p->saved->gateway;
+    const struct auth_listening *l =
+        p == nullptr ? nullptr : which == auth_port_main ? p->saved->main : p->saved->pc;
     struct platform_handle h;
     if (l == nullptr || l->listener == nullptr || l->port != port || !str_eq(l->bind, bind) ||
         !save_handle_take(&p->save, l->listener->token, platform_handle_socket, &h)) {
@@ -86,25 +84,19 @@ STATUS static enum status part_keep(struct auth_part *p, enum auth_port which, s
     return status_ok;
 }
 
-enum status auth_part_serving(struct auth_part *p, struct serve_server *const servers[static AUTH_PORTS],
-                              const uint16_t ports[static AUTH_PORTS], str bind, struct error *err) {
+enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
+                              uint16_t main_port, uint16_t pc_port, str bind, struct error *err) {
     if (p == nullptr) {
         return status_ok;
     }
     struct auth_listening l[AUTH_PORTS];
     struct auth_save_handle handles[AUTH_PORTS];
-    struct auth_save save = {};
-    struct auth_listening **slots[AUTH_PORTS] = {&save.main, &save.pc, &save.gateway};
-    for (size_t i = 0; i < AUTH_PORTS; i++) {
-        if (servers[i] == nullptr) {
-            continue;
-        }
-        if (part_keep(p, (enum auth_port)i, servers[i], ports[i], bind, &l[i], &handles[i], err) != status_ok) {
-            return status_failed;
-        }
-        *slots[i] = &l[i];
-    }
-    if (save_write(&p->save, &auth_save_desc, &save, err) != status_ok) {
+    struct auth_save save = {.main = &l[auth_port_main], .pc = pc == nullptr ? nullptr : &l[auth_port_pc]};
+    if (part_keep(p, auth_port_main, main, main_port, bind, &l[auth_port_main], &handles[auth_port_main], err) !=
+            status_ok ||
+        (pc != nullptr && part_keep(p, auth_port_pc, pc, pc_port, bind, &l[auth_port_pc], &handles[auth_port_pc],
+                                    err) != status_ok) ||
+        save_write(&p->save, &auth_save_desc, &save, err) != status_ok) {
         return status_failed;
     }
     p->host.up(p->host.ctx);

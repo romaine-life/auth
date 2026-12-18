@@ -5,10 +5,6 @@
        "the house's PCs over the tailnet, whose addresses alone the firewall lets in: a device's signed "          \
        "assertion, or a token sign-in signed",                                                                     \
        "the home sign-in on the services PC: a device adopted, its grants, its tokens, until the cloud's cutover") \
-    IN(gateway, network, 9444, DECL_DOOR_BY_GATEWAY,                                                               \
-       "the home cluster's gateway alone, by its client certificate, over TLS (shut while the config names no CA " \
-       "for it); the firewall lets in the cluster's VM alone",                                                     \
-       "ix.home.romaine.life: the home tokens' keys and their discovery document, the one thing it answers")       \
     IN(pc_sign_in, loopback, 0, DECL_DOOR_BY_GATEWAY,                                                              \
        "the gateway's PC sign-in listener; on loopback alone until the house's config names it",                   \
        "a PC's sign-in code, the one thing it answers")                                                            \
