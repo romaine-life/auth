@@ -49,7 +49,7 @@ matters.
 Home tools sign in as their machine with
 [auth-client](https://forgejo.romaine.life/ix/auth-client), the library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
-token exchange, home tokens, OpenBao calls and OpenProject credentials. `romaine-auth`'s own
+token exchange, home tokens and OpenProject credentials. `romaine-auth`'s own
 commands are the C program here (`src/*.c`), built on auth-client, so a release of this
 repository reaches no other tool. The machine key is the Windows TPM key; there is no
 plaintext key fallback, and on Linux and macOS a command that needs the key answers that
@@ -68,12 +68,11 @@ romaine-auth whoami --human
 romaine-auth ssh --user nelson nelsonpc hostname
 romaine-auth ssh -t --user nelson nelsonpc ordos -L at session attach
 romaine-auth op get /api/v3/users/me
-romaine-auth bao get secret/data/home/ntfy
 romaine-auth home-token --role shows --out FILE
 romaine-auth version
 ```
 
-`bao` (auth-client's `BaoRequest`) makes one OpenBao API call as this machine's device login, at a path under `/v1/` (`get`, `list`, `post`, `patch`, `delete`; a body from a file or `--body-stdin`, never the command line). `patch` sends a JSON merge patch, so `{"data":{"key":null}}` removes one value. What it may do is the device role's policies in nelsong6/openbao; the home PCs Claude works on keep every secret there (BAO-12).
+There is no `bao` word any more: no part of ix reads OpenBao, by a passthrough or otherwise. The secrets ix uses are ix/secrets', which a birth brings from the wad (kb `bootstrap-is-a-fresh-birth-generations-from-inside`); what isn't ix's, the bootstrap side's own tools reach in OpenBao.
 
 `ssh` (`client::ssh`) trades a fresh key for a short-lived certificate and runs the system OpenSSH client with it, so known-host checks and terminal handling stay OpenSSH's. Everything after `HOST` is the remote command. `-t`, before `HOST`, asks OpenSSH for a terminal (its own `-t`), which an interactive remote command such as `ordos -L at session attach` needs (AUT-12). Without `-t`, a remote command gets OpenSSH's `-T`. The remote command reads this program's stdin when it is a terminal or a file (`romaine-auth ssh --user nelson nelsonpc sort < list`). A piped stdin goes on only with `-stdin`; otherwise ssh gets `-n`, because a pipe its starter leaves open (a scheduled task's, an agent tool's) held Windows' OpenSSH open after the remote command ended (AUT-21, v0.1.30). `romaine-auth ssh` ends with ssh's exit code: the remote command's, or ssh's own 255. Each run's key folder is named for its certificate's expiry, and every run first removes the expired ones that killed runs left.
 
@@ -100,7 +99,7 @@ when that cannot repeat an action: a failure before any byte of it was written i
 whatever the method, and a later one only for GET, HEAD, OPTIONS, PUT or DELETE, or a
 request the code marks `netclient.Idempotent` (only the OpenProject client-credentials
 grant, which just issues another token). So `op post`/`op patch` (`work-item-management set`, `work-item-management comment`), OpenBao
-logins and writes, and auth's token exchanges are never resent once sent, nor on a 5xx.
+logins, and auth's token exchanges are never resent once sent, nor on a 5xx.
 Redirect policy is each client's own: auth, OpenBao and OpenProject calls never follow one.
 
 `home-token` (auth-client's `HomeToken`) gets a five-minute token OpenBao signs for a home service, with no call to this service, and reuses it from `home-token-<role>.json` beside `machine-token.json` until a minute before it expires; `IsHomeDevice` recognizes one, and its `device` claim names the machine, because its `sub` is an OpenBao entity UUID.
@@ -133,8 +132,9 @@ the hexadecimal SHA-256 of sorted-key JSON containing the request fields other t
 
 auth has no OpenProject audience: OpenProject answers at home only, so
 `romaine-auth token --audience openproject` and `romaine-auth op` read the machine's own
-OpenProject client from OpenBao (`secret/devices/<device>/openproject`, nelsong6/openbao)
-with its device login and sign in to OpenProject directly. homesvc's `machine-account`
+OpenProject client from ix's secrets (`devices/<device>/openproject/client_id` and
+`client_secret`, through auth-client, which ix gives its secrets at its start) and sign in to
+OpenProject directly. homesvc's `machine-account`
 provisions those clients, a distinct OpenProject administrator account per machine
 (Nelson's current permission choice).
 

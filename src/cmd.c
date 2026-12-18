@@ -7,7 +7,7 @@
 
 #define USAGE                                                                                                          \
     "use enroll NAME, pc-cert, user-login, whoami [--human], token --out FILE [--audience openproject], home-token "  \
-    "--role ROLE --out FILE, bao get|list|post|patch|delete PATH, ssh [-t] --user USER HOST [COMMAND...], azure "     \
+    "--role ROLE --out FILE, ssh [-t] --user USER HOST [COMMAND...], azure "                                      \
     "request --reason TEXT [--session ID] [--minutes N] [--no-wait] | azure wait ID [--json] | azure login, "         \
     "break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] | break-glass wait ID "    \
     "[--json] | break-glass status --session ID [--json] [--azure] [--all], give --kind break-glass --session ID "    \
@@ -200,8 +200,8 @@ STATUS static enum status cmd_token(const str *args, size_t count, struct error 
         error_set(err, "token requires --out FILE; credentials are never printed");
         return status_failed;
     }
-    // OpenProject answers at home only: its token comes from the machine's own client in OpenBao,
-    // as `op` gets it, never from auth.romaine.life's exchange (OPADMIN-23).
+    // OpenProject answers at home only: its token comes from the machine's own client in ix's
+    // secrets (auth-client's, from the wad), as `op` gets it, never from auth.romaine.life's exchange (OPADMIN-23).
     struct authclient_credentials result;
     struct authclient_error e;
     enum status st;
@@ -336,39 +336,6 @@ STATUS static enum status cmd_op(const str *args, size_t count, struct error *er
     return st;
 }
 
-STATUS static enum status cmd_bao(const str *args, size_t count, struct error *err) {
-    str method = STR("");
-    if (count >= 2) {
-        static const str names[][2] = {
-            {STR("get"), STR("GET")},       {STR("list"), STR("LIST")},       {STR("post"), STR("POST")},
-            {STR("patch"), STR("PATCH")},   {STR("delete"), STR("DELETE")},
-        };
-        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-            if (str_eq(args[1], names[i][0])) {
-                method = names[i][1];
-            }
-        }
-    }
-    if (count < 3 || count > 4 || method.len == 0) {
-        error_set(err, "bao get|list|post|patch|delete PATH [BODY-FILE | --body-stdin], PATH under /v1/ such as "
-                       "secret/data/home/ntfy");
-        return status_failed;
-    }
-    struct buf body;
-    buf_init(&body, alloc_heap());
-    enum status st = cmd_request_body(&args[3], count - 3, &body, err);
-    if (st == status_ok) {
-        struct buf out;
-        buf_init(&out, alloc_heap());
-        struct authclient_error e;
-        st = authclient_bao_request(auth_cancel(), method, args[2], buf_str(&body), &out, &e);
-        st = cmd_answer(st, &out, &e, err);
-        buf_drop(&out);
-    }
-    buf_drop(&body);
-    return st;
-}
-
 // `trust --write FILE`: the trust file this release declares (release/trust.json), written whole over
 // the last one, as `source access --write` writes source's. converge's roles runs it each release for
 // the home instance (AUT-21); nobody edits the file by hand.
@@ -453,9 +420,6 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     }
     if (str_eq(name, STR("op"))) {
         return cmd_op(args, count, err);
-    }
-    if (str_eq(name, STR("bao"))) {
-        return cmd_bao(args, count, err);
     }
     if (str_eq(name, STR("git-credential"))) {
         return auth_cmd_git_credential(&args[1], count - 1, err);
