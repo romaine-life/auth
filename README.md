@@ -342,8 +342,8 @@ the next build opens. `auth_role_resume` opens it again when the move is refused
 **In ix it answers only callers that prove who they are** (kb ix-takes-no-anonymous-calls; `server_in_ix`
 in `src/server.c`). Nobody signs in there with a browser: its callers are the PCs. What a sign-in begins
 with stays open, each call checking its own proof: the device routes (`enroll`, `token`, `adopt`,
-`user/adopt`, `grants`, the admin's grants) and the approvals. `/health` says `ok`. Everything the cloud's
-auth shows a stranger is a 404: the pages, the browser sign-ins, the CLI's bot tokens, `/metrics`,
+`user/adopt`, `grants`, the admin's grants) and the approvals. Everything the cloud's
+auth shows a stranger is a 404, `/health` too (kb ix-takes-no-anonymous-calls): the pages, the browser sign-ins, the CLI's bot tokens, `/metrics`,
 `/ready`, discovery, `/api/ssh/ca` and the public keys, which source and the PCs have in their own builds.
 
 At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
