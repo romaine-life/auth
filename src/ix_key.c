@@ -17,17 +17,7 @@
 #include "ix_known_save/save.h"
 #include "ix_known_save/save.inc"
 
-enum : size_t { IX_KEY_PRIVATE = 32, IX_KEY_PUBLIC = 65, IX_KEY_SIGNATURE = 64, IX_KEY_WORDS = 7, IX_BIRTHS = 8, IX_MAC = 32 };
-
-// A birth started here: the secret its new ix comes with, until when. Once it came, the ix of that PC known until
-// then is kept, for a deployer that puts it back.
-struct ix_birth {
-    struct buf pc, secret;
-    uint64_t until; // platform_timer_ms; 0: none
-    bool came;
-    uint64_t before; // its generation; 0 when none was known
-    struct buf before_public;
-};
+enum : size_t { IX_KEY_PRIVATE = 32, IX_KEY_PUBLIC = 65, IX_KEY_SIGNATURE = 64, IX_KEY_WORDS = 7 };
 
 struct auth_ix_key {
     struct platform_mutex lock;
@@ -47,7 +37,6 @@ struct auth_ix_key {
     struct buf unborn_locked;
     struct save_file known; // the ixes it knows
     bool known_open;
-    struct ix_birth births[IX_BIRTHS];
     // What auth_ix_key_generation says, under a lock of its own: the other is held while the chip works.
     struct platform_mutex now_lock;
     uint64_t now;
@@ -286,18 +275,6 @@ STATUS static enum status ix_key_become(struct auth_ix_key *k, str statement, ui
     return s;
 }
 
-static void ix_birth_over(struct ix_birth *b) {
-    if (b->secret.len > 0) {
-        mbedtls_platform_zeroize(b->secret.ptr, b->secret.len);
-    }
-    buf_clear(&b->secret);
-    buf_clear(&b->pc);
-    buf_clear(&b->before_public);
-    b->until = 0;
-    b->before = 0;
-    b->came = false;
-}
-
 struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
     struct auth_ix_key *k = ALLOC_ZEROED(alloc_heap(), struct auth_ix_key, 1);
     k->of = *of;
@@ -309,11 +286,6 @@ struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
     buf_init(&k->before, alloc_heap());
     buf_init(&k->lineage, alloc_heap());
     buf_init(&k->family, alloc_heap());
-    for (size_t i = 0; i < IX_BIRTHS; i++) {
-        buf_init(&k->births[i].pc, alloc_heap());
-        buf_init(&k->births[i].secret, alloc_heap());
-        buf_init(&k->births[i].before_public, alloc_heap());
-    }
     buf_init(&k->unborn_public, alloc_heap());
     buf_init(&k->unborn_locked, alloc_heap());
     return k;
@@ -327,12 +299,6 @@ void auth_ix_key_free(struct auth_ix_key *k) {
     }
     if (k->known_open) {
         save_close(&k->known);
-    }
-    for (size_t i = 0; i < IX_BIRTHS; i++) {
-        ix_birth_over(&k->births[i]);
-        buf_drop(&k->births[i].before_public);
-        buf_drop(&k->births[i].secret);
-        buf_drop(&k->births[i].pc);
     }
     buf_drop(&k->family);
     buf_drop(&k->lineage);
@@ -785,232 +751,6 @@ STATUS static enum status ix_who_check(void *ctx, str pc, str shown, str claim, 
     return s;
 }
 
-// ---- a birth
-
-// What ends what is said in a birth: its MAC by the secret, over it and the claim it is said for. With out it
-// is appended there as base64url; with is, *is says whether that is it.
-STATUS static enum status ix_birth_mac(str secret, str said, str claim, struct buf *out, const str *is,
-                                       struct error *err) {
-    struct buf text, given;
-    buf_init(&text, alloc_heap());
-    buf_init(&given, alloc_heap());
-    buf_format(&text, "ix-birth\n%.*s\n%.*s", (int)said.len, said.ptr, (int)claim.len, claim.ptr);
-    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attrs, PSA_KEY_TYPE_HMAC);
-    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_VERIFY_MESSAGE);
-    psa_set_key_algorithm(&attrs, PSA_ALG_HMAC(PSA_ALG_SHA_256));
-    psa_key_id_t key = 0;
-    uint8_t mac[IX_MAC];
-    size_t len = 0;
-    const uint8_t *bytes = (const uint8_t *)text.ptr;
-    bool ok = psa_import_key(&attrs, (const uint8_t *)secret.ptr, secret.len, &key) == PSA_SUCCESS;
-    if (ok && is != nullptr) {
-        ok = auth_base64_decode(*is, true, &given) &&
-             psa_mac_verify(key, PSA_ALG_HMAC(PSA_ALG_SHA_256), bytes, text.len, (const uint8_t *)given.ptr, given.len) ==
-                 PSA_SUCCESS;
-    } else if (ok) {
-        ok = psa_mac_compute(key, PSA_ALG_HMAC(PSA_ALG_SHA_256), bytes, text.len, mac, sizeof mac, &len) == PSA_SUCCESS;
-        auth_base64(out, mac, len, true);
-    }
-    (void)psa_destroy_key(key);
-    buf_drop(&given);
-    buf_drop(&text);
-    if (!ok) {
-        error_set(err, "it isn't from one that has the birth's secret");
-    }
-    return ok ? status_ok : status_failed;
-}
-
-enum status auth_ix_birth_start(struct auth_ix_key *k, str pc, struct buf *secret, struct error *err) {
-    uint8_t bytes[32];
-    if (auth_random(bytes, sizeof bytes, err) != status_ok) {
-        return status_failed;
-    }
-    const uint64_t now = platform_timer_ms();
-    platform_mutex_lock(&k->lock);
-    struct ix_birth *at = nullptr;
-    for (size_t i = 0; i < IX_BIRTHS; i++) {
-        struct ix_birth *b = &k->births[i];
-        if (b->until <= now || str_eq(buf_str(&b->pc), pc)) {
-            ix_birth_over(b);
-            at = b;
-        }
-    }
-    enum status s = status_failed;
-    if (k->key == 0) {
-        error_set(err, "this ix has no key of its own, so it can't sign for another");
-    } else if (str_eq(pc, k->of.pc)) {
-        error_set(err, "this PC's next ix is signed for as it takes over");
-    } else if (at == nullptr) {
-        error_set(err, "%zu births wait already", (size_t)IX_BIRTHS);
-    } else {
-        buf_put(&at->pc, pc);
-        auth_base64(&at->secret, bytes, sizeof bytes, true);
-        at->until = now + auth_ix_birth_ms;
-        buf_put(secret, buf_str(&at->secret));
-        s = status_ok;
-    }
-    platform_mutex_unlock(&k->lock);
-    mbedtls_platform_zeroize(bytes, sizeof bytes);
-    return s;
-}
-
-// The new ix: "<public key> <version>" and the MAC, a line each.
-STATUS static enum status ix_who_birth_ask(void *ctx, str secret, str claim, struct buf *out, struct error *err) {
-    struct auth_ix_key *k = ctx;
-    struct buf said;
-    buf_init(&said, alloc_heap());
-    platform_mutex_lock(&k->lock);
-    enum status s = status_failed;
-    if (k->key != 0) {
-        error_set(err, "this ix has a key already");
-    } else if (ix_key_open(k, err) == status_ok && ix_key_make(k, err) == status_ok) {
-        str version = k->of.version.len > 0 ? k->of.version : STR("-");
-        buf_format(&said, "%.*s %.*s", (int)k->unborn_public.len, k->unborn_public.ptr, (int)version.len, version.ptr);
-        buf_put(out, buf_str(&said));
-        buf_put_byte(out, '\n');
-        s = ix_birth_mac(secret, buf_str(&said), claim, out, nullptr, err);
-    }
-    platform_mutex_unlock(&k->lock);
-    buf_drop(&said);
-    return s;
-}
-
-// The deployer, with the birth's secret proven: the statement it signs for the new key, its own, and the MAC,
-// a line each. The secret is good no more.
-STATUS static enum status ix_birth_give(struct auth_ix_key *k, struct ix_birth *b, str said, str claim, struct buf *out,
-                                        struct error *err) {
-    struct auth_ix_known_save *saved = nullptr;
-    struct buf given;
-    buf_init(&given, alloc_heap());
-    size_t space = str_find(said, STR(" "));
-    str public_key = str_slice(said, 0, space);
-    str version = space < said.len ? str_slice(said, space + 1, said.len - space - 1) : STR("");
-    str pc = buf_str(&b->pc);
-    enum status s = ix_known_read(k, &saved, err);
-    if (s == status_ok) {
-        const struct auth_ix_known_known *it = ix_known_of(saved, pc);
-        uint64_t generation = it != nullptr ? it->generation + 1 : 1;
-        s = ix_key_state(pc, generation, version, public_key, k->key, &given, err);
-        if (s == status_ok) {
-            b->before = generation - 1;
-            buf_put(&b->before_public, it != nullptr ? it->public_key : STR(""));
-            b->came = true;
-            s = ix_known_keep(k, saved, pc, generation, public_key, err);
-        }
-        lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
-    }
-    if (s == status_ok) {
-        buf_put_byte(&given, '\n');
-        buf_put(&given, buf_str(&k->statement));
-        buf_put(out, buf_str(&given));
-        buf_put_byte(out, '\n');
-        s = ix_birth_mac(buf_str(&b->secret), buf_str(&given), claim, out, nullptr, err);
-    }
-    buf_drop(&given);
-    return s;
-}
-
-STATUS static enum status ix_who_birth_give(void *ctx, str pc, str asked, str claim, struct buf *out, struct error *err) {
-    struct auth_ix_key *k = ctx;
-    str mac = asked;
-    str said = ix_key_line(&mac);
-    enum status s = status_failed;
-    platform_mutex_lock(&k->lock);
-    struct ix_birth *b = nullptr;
-    for (size_t i = 0; i < IX_BIRTHS; i++) {
-        if (k->births[i].until > platform_timer_ms() && !k->births[i].came && str_eq(buf_str(&k->births[i].pc), pc)) {
-            b = &k->births[i];
-        }
-    }
-    if (k->key == 0) {
-        error_set(err, "this ix has no key of its own now");
-    } else if (b == nullptr) {
-        error_set(err, "no ix is to be born on that PC now");
-    } else if (ix_birth_mac(buf_str(&b->secret), said, claim, nullptr, &mac, err) == status_ok) {
-        s = ix_birth_give(k, b, said, claim, out, err);
-        if (b->came) {
-            mbedtls_platform_zeroize(b->secret.ptr, b->secret.len);
-            buf_clear(&b->secret);
-        } else {
-            ix_birth_over(b);
-        }
-    }
-    platform_mutex_unlock(&k->lock);
-    return s;
-}
-
-// The birth started for pc, or nullptr. With the lock held.
-static struct ix_birth *ix_birth_of(struct auth_ix_key *k, str pc) {
-    for (size_t i = 0; i < IX_BIRTHS; i++) {
-        if (k->births[i].until != 0 && str_eq(buf_str(&k->births[i].pc), pc)) {
-            return &k->births[i];
-        }
-    }
-    return nullptr;
-}
-
-bool auth_ix_birth_came(struct auth_ix_key *k, str pc) {
-    platform_mutex_lock(&k->lock);
-    const struct ix_birth *b = ix_birth_of(k, pc);
-    bool came = b != nullptr && b->came;
-    platform_mutex_unlock(&k->lock);
-    return came;
-}
-
-enum status auth_ix_birth_end(struct auth_ix_key *k, str pc, bool stands, struct error *err) {
-    enum status s = status_ok;
-    platform_mutex_lock(&k->lock);
-    struct ix_birth *b = ix_birth_of(k, pc);
-    if (b != nullptr && b->came && !stands) {
-        struct auth_ix_known_save *saved = nullptr;
-        s = ix_known_read(k, &saved, err);
-        if (s == status_ok) {
-            s = ix_known_keep(k, saved, pc, b->before, buf_str(&b->before_public), err);
-            lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
-        }
-    }
-    if (b != nullptr) {
-        ix_birth_over(b);
-    }
-    platform_mutex_unlock(&k->lock);
-    return s;
-}
-
-STATUS static enum status ix_who_birth_take(void *ctx, str secret, str deployer, str given, str claim, struct error *err) {
-    struct auth_ix_key *k = ctx;
-    str mac = given;
-    str mine = ix_key_line(&mac);
-    str its = ix_key_line(&mac);
-    str both = str_slice(given, 0, given.len - mac.len - 1);
-    if (ix_birth_mac(secret, both, claim, nullptr, &mac, err) != status_ok) {
-        return status_failed;
-    }
-    struct ix_key_said said, by;
-    struct auth_ix_known_save *saved = nullptr;
-    platform_mutex_lock(&k->lock);
-    enum status s = status_failed;
-    if (k->unborn == 0 || !ix_key_read(mine, &said) || !ix_key_read(its, &by) || !str_eq(said.pc, k->of.pc) ||
-        !str_eq(by.pc, deployer) || !str_eq(said.public_key, buf_str(&k->unborn_public)) ||
-        !ix_key_signed_by(said.signed_text, said.signature, by.public_key)) {
-        error_set(err, "what the deployer sent isn't its signature for this ix's key");
-    } else if (ix_known_read(k, &saved, err) == status_ok) {
-        s = ix_known_keep(k, saved, deployer, by.generation, by.public_key, err);
-        lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
-    }
-    if (s == status_ok) {
-        // What an ix here was before isn't what leads to this one.
-        buf_clear(&k->statement);
-        buf_clear(&k->before);
-        buf_clear(&k->family);
-        buf_clear(&k->lineage);
-        buf_put(&k->lineage, k->of.lineage);
-        s = ix_key_become(k, mine, said.generation, err);
-    }
-    platform_mutex_unlock(&k->lock);
-    return s;
-}
-
 enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct error *err) {
     struct auth_ix_known_save *saved = nullptr;
     platform_mutex_lock(&k->lock);
@@ -1097,9 +837,6 @@ void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out) {
                                         .knows = ix_who_knows,
                                         .show = ix_who_show,
                                         .check = ix_who_check,
-                                        .birth_ask = ix_who_birth_ask,
-                                        .birth_give = ix_who_birth_give,
-                                        .birth_take = ix_who_birth_take,
                                         .family = ix_who_family};
 }
 

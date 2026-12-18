@@ -98,25 +98,10 @@ uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 // moved on since shows the statements that lead from the generation known to its own, each signed by the key
 // before, and is then known by the new one. An older generation is refused.
 //
-// An ix becomes known in one way: another ix made it. That one, its deployer, starts a birth, which gives a
-// secret good once and for auth_ix_birth_ms. The new ix reaches the deployer with it, over the link
-// (authclient_link_be_born); the deployer signs the statement for its key, and each knows the other from then
-// on. A PC that had an ix the deployer knows is given the generation after it. An ix that founded itself is
-// known to nobody.
-//
-// Two ixes that the same one made come to know each other by its word: it says which ixes it knows, over a connection
-// on which it has proven itself, and each keeps the others. A word of an older generation than is known changes nothing.
-
-constexpr uint64_t auth_ix_birth_ms = 10 * 60 * 1000;
-
-// The deployer: an ix is to be born on pc, its secret appended. One birth a PC: another takes its place. It is
-// kept in this process alone, so a hand-over or a crash before the new ix came ends it.
-STATUS enum status auth_ix_birth_start(struct auth_ix_key *k, str pc, struct buf *secret, struct error *err);
-// Whether the new ix of the birth started for pc came, and this one signed for it.
-bool auth_ix_birth_came(struct auth_ix_key *k, str pc);
-// The birth on pc is over, and its secret good no more. The ix born there stays the one known, or, when it
-// doesn't stand (the deployer put the one before back), the one known before it is known again, or none.
-STATUS enum status auth_ix_birth_end(struct auth_ix_key *k, str pc, bool stands, struct error *err);
+// An ix of another PC becomes known by its lineage's birth's sign on that PC (above), or by the hub's word: the hub
+// says which ixes it knows, over a connection on which it has proven itself, and each keeps the others. A word of an
+// older generation than is known changes nothing. No ix makes another on a PC over the link: a birth is genesis's
+// (kb bootstrap-is-a-fresh-birth-generations-from-inside). An ix that founded itself, of no lineage, is known to nobody.
 
 // The ixes this one knows, a line each: "<PC> <generation> <public key>", appended.
 STATUS enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct error *err);
