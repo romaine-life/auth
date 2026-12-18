@@ -395,10 +395,12 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
     auth_base64(&challenge, digest, sizeof digest, true);
     // The first free of 8723..8782, with Go's ReadHeaderTimeout of five seconds for the request
     // and as long to write the answer.
-    struct serve_options listen = {
-        .port = 8723, .port_last = 8782, .head_ms = 5000, .write_ms = 5000, .thread = "auth-callback"};
+    // Its door (doors.h) holds the ports.
+    struct serve_options listen = {.head_ms = 5000, .write_ms = 5000, .thread = "auth-callback"};
     struct error lerr;
-    listening = serve_start(&cb->server, &listen, client_callback_handle, cb, &lerr) == status_ok;
+    struct decl_door_open door;
+    listening = auth_door_callback(nullptr, &door, &lerr) == status_ok &&
+                serve_start(&cb->server, &door, &listen, client_callback_handle, cb, &lerr) == status_ok;
     if (!listening) {
         error_set(err, "cannot bind a personal sign-in callback");
         goto done;

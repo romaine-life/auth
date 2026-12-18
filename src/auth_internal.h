@@ -8,6 +8,7 @@
 #include <logline.h>
 #include <language.h>
 #include <netclient.h>
+#include <auth_doors.h>
 #include <platform.h>
 #include <serve.h>
 #include <stdint.h>
@@ -503,12 +504,12 @@ struct auth_part;
 // Opens and reads host's save.
 STATUS enum status auth_part_open(const struct auth_role_host *host, struct auth_part **out, struct error *err);
 void auth_part_close(struct auth_part *p);
-// Gives o the socket a move handed across for the port it asks for, when there is one.
-void auth_part_take(struct auth_part *p, enum auth_port which, struct serve_options *o);
-// auth serves, at main and at pc (nullptr: none): the sockets kept for a move, the save written, and
-// the host told.
+// The socket a move handed across for the port and address asked for, into out: false when there is none.
+bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out);
+// auth serves, at main and at pc (nullptr: none), as the config's ports and address ask: the sockets kept for a
+// move, the save written, and the host told.
 STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
-                                     struct error *err);
+                                     uint16_t main_port, uint16_t pc_port, str bind, struct error *err);
 void auth_part_ended(struct auth_part *p);
 
 // --- The other instance (access.c, ORD-1174) -----------------------------------------------------

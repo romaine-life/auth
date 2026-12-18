@@ -51,23 +51,23 @@ void auth_part_close(struct auth_part *p) {
     ALLOC_DROP(alloc_heap(), p, 1);
 }
 
-void auth_part_take(struct auth_part *p, enum auth_port which, struct serve_options *o) {
+bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out) {
     const struct auth_listening *l =
         p == nullptr ? nullptr : which == auth_port_main ? p->saved->main : p->saved->pc;
     struct platform_handle h;
-    if (l == nullptr || l->listener == nullptr || l->port != o->port || !str_eq(l->bind, o->bind) ||
+    if (l == nullptr || l->listener == nullptr || l->port != port || !str_eq(l->bind, bind) ||
         !save_handle_take(&p->save, l->listener->token, platform_handle_socket, &h)) {
-        return;
+        return false;
     }
     p->tokens[which] = l->listener->token;
-    o->taken[0] = h.value;
-    o->taken_len = 1;
-    o->taken_port = (uint16_t)l->at;
+    *out = (struct decl_door_open){.sockets = {h.value, -1}, .len = 1, .port = (uint16_t)l->at};
+    return true;
 }
 
 // Keeps s's socket for a move, into l and its handle.
-STATUS static enum status part_keep(struct auth_part *p, enum auth_port which, struct serve_server *s,
-                                    struct auth_listening *l, struct auth_save_handle *handle, struct error *err) {
+STATUS static enum status part_keep(struct auth_part *p, enum auth_port which, struct serve_server *s, uint16_t port,
+                                    str bind, struct auth_listening *l, struct auth_save_handle *handle,
+                                    struct error *err) {
     intptr_t sockets[2];
     if (serve_sockets(s, sockets) == 0) {
         error_set(err, "auth serves at no socket");
@@ -80,21 +80,22 @@ STATUS static enum status part_keep(struct auth_part *p, enum auth_port which, s
     }
     *handle = (struct auth_save_handle){.token = p->tokens[which], .kind = platform_handle_socket};
     *l = (struct auth_listening){
-        .port = s->options.port, .bind = s->options.bind, .at = s->port, .listener = handle};
+        .port = port, .bind = bind, .at = s->port, .listener = handle};
     return status_ok;
 }
 
 enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
-                              struct error *err) {
+                              uint16_t main_port, uint16_t pc_port, str bind, struct error *err) {
     if (p == nullptr) {
         return status_ok;
     }
     struct auth_listening l[AUTH_PORTS];
     struct auth_save_handle handles[AUTH_PORTS];
     struct auth_save save = {.main = &l[auth_port_main], .pc = pc == nullptr ? nullptr : &l[auth_port_pc]};
-    if (part_keep(p, auth_port_main, main, &l[auth_port_main], &handles[auth_port_main], err) != status_ok ||
-        (pc != nullptr &&
-         part_keep(p, auth_port_pc, pc, &l[auth_port_pc], &handles[auth_port_pc], err) != status_ok) ||
+    if (part_keep(p, auth_port_main, main, main_port, bind, &l[auth_port_main], &handles[auth_port_main], err) !=
+            status_ok ||
+        (pc != nullptr && part_keep(p, auth_port_pc, pc, pc_port, bind, &l[auth_port_pc], &handles[auth_port_pc],
+                                    err) != status_ok) ||
         save_write(&p->save, &auth_save_desc, &save, err) != status_ok) {
         return status_failed;
     }

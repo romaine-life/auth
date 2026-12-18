@@ -1109,34 +1109,46 @@ void auth_server_answer_drop(struct auth_server_answer *a) {
     buf_drop(&a->body);
 }
 
+// The door for which (doors.h), or the socket a move handed across for it. The config's port and address are the
+// door's own on the house (9420 on every address); any other is a test's or a test world's, on loopback at its port.
+STATUS static enum status server_door(struct auth_server *s, enum auth_port which, uint16_t port,
+                                      struct decl_door_open *out, struct error *err) {
+    str bind = buf_str(&s->config.bind);
+    if (auth_part_take(s->part, which, port, bind, out)) {
+        return status_ok;
+    }
+    if (which == auth_port_pc) {
+        return auth_door_pc_sign_in(&(struct decl_door_test){.port = port}, out, err);
+    }
+    bool house = port == auth_door_home_port && str_eq(bind, STR("0.0.0.0"));
+    return auth_door_home(house ? nullptr : &(struct decl_door_test){.port = port}, out, err);
+}
+
 STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
     struct serve_options o = {
-        .port = (uint16_t)s->config.port,
-        .port_last = (uint16_t)s->config.port,
-        .bind = buf_str(&s->config.bind),
         .head_ms = 30'000,
         .write_ms = 30'000,
         .max_body = 1 << 20,
         .thread = "auth-serve",
     };
-    struct serve_options mo = o;
-    auth_part_take(s->part, auth_port_main, &mo);
-    if (serve_start(&s->http, &mo, server_handle, s, err) != status_ok) {
+    struct decl_door_open door;
+    if (server_door(s, auth_port_main, (uint16_t)s->config.port, &door, err) != status_ok ||
+        serve_start(&s->http, &door, &o, server_handle, s, err) != status_ok) {
         return status_failed;
     }
     s->serving = true;
     if (s->config.pc_sign_in.some) {
         struct serve_options po = o;
-        po.port = (uint16_t)s->config.pc_sign_in.value.port;
-        po.port_last = po.port;
         po.thread = "auth-pc";
-        auth_part_take(s->part, auth_port_pc, &po);
-        if (serve_start(&s->pc_http, &po, server_handle_pc, s, err) != status_ok) {
+        if (server_door(s, auth_port_pc, (uint16_t)s->config.pc_sign_in.value.port, &door, err) != status_ok ||
+            serve_start(&s->pc_http, &door, &po, server_handle_pc, s, err) != status_ok) {
             return status_failed;
         }
         s->pc_serving = true;
     }
-    if (auth_part_serving(s->part, &s->http, s->pc_serving ? &s->pc_http : nullptr, err) != status_ok) {
+    if (auth_part_serving(s->part, &s->http, s->pc_serving ? &s->pc_http : nullptr, (uint16_t)s->config.port,
+                          s->pc_serving ? (uint16_t)s->config.pc_sign_in.value.port : 0, buf_str(&s->config.bind),
+                          err) != status_ok) {
         return status_failed;
     }
     struct buf url;
