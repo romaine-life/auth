@@ -6,6 +6,7 @@
 
 #include <language.h>
 #include <platform.h>
+#include <platform/process.h>
 #include <psa/crypto.h>
 
 #include "auth_internal.h"
@@ -217,41 +218,12 @@ enum status auth_set_machine_grants(str subject, str apps, struct error *err) {
 
 // --- The sign-in page ---------------------------------------------------------------------------------
 
-// Go's openBrowser: the sign-in page handed to the PC by the world romaine-auth runs in
-// (OutsideOpen), outside every job the world holds, so the browser outlives the pane that asked (kb
-// ordos-windows-apps-handed-to-windows). A romaine-auth in no world can't open it (ORD-369).
+// Go's openBrowser: the sign-in page handed to the PC, outside every job the world holds, so the browser outlives
+// the pane that asked (kb ordos-windows-apps-handed-to-windows).
 STATUS static enum status client_open_browser(str target, struct error *err) {
-    struct allocator *a = alloc_heap();
-    // In the world's own process this is no world's caller: it asks on the World it was handed on
-    // its run thread (lang_world_current), which entry made and frees (ORD-1004).
-    struct lang_world *app = lang_world_current();
-    struct platform_caller_facts f;
-    platform_caller_facts(a, &f);
-    struct lang_caller_facts facts = {
-        .tty = buf_str(&f.tty),
-        .working_directory = buf_str(&f.working_directory),
-        .parent_pids = {f.parent_pids.items, f.parent_pids.len},
-        .pid = f.pid,
-    };
-    struct lang_mine mine = {.world = app};
-    struct lang_world_error werr;
-    enum status st = app != nullptr ? status_ok : lang_world_connect_caller(a, buf_str(&f.ix), &facts, &mine, &werr);
-    platform_caller_facts_drop(&f);
-    if (st != status_ok) {
-        error_set(err, "%s", werr.text.text);
-        return status_failed;
-    }
-    str argv[] = {target};
-    struct lang_program program = {.argv = {argv, 1}};
-    struct lang_outside_open open = {.program = &program};
-    st = lang_world_outside_open(mine.world, &open, &werr);
-    if (st != status_ok) {
-        error_set(err, "%s", werr.text.text);
-    }
-    if (app == nullptr) {
-        lang_mine_drop(&mine);
-    }
-    return st;
+    // Handed to Windows from this thread, by the call outside open makes: the core has no part in it, and nothing
+    // dials a world (kb ix-is-functions-commands-only-in-the-shell).
+    return platform_open_outside(target, STR(""), STR(""), err);
 }
 
 // --- The callback ---------------------------------------------------------------------------------------
@@ -395,10 +367,12 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
     auth_base64(&challenge, digest, sizeof digest, true);
     // The first free of 8723..8782, with Go's ReadHeaderTimeout of five seconds for the request
     // and as long to write the answer.
-    struct serve_options listen = {
-        .port = 8723, .port_last = 8782, .head_ms = 5000, .write_ms = 5000, .thread = "auth-callback"};
+    // Its door (doors.h) holds the ports.
+    struct serve_options listen = {.head_ms = 5000, .write_ms = 5000, .thread = "auth-callback"};
     struct error lerr;
-    listening = serve_start(&cb->server, &listen, client_callback_handle, cb, &lerr) == status_ok;
+    struct decl_door_open door;
+    listening = auth_door_callback(nullptr, &door, &lerr) == status_ok &&
+                serve_start(&cb->server, &door, &listen, client_callback_handle, cb, &lerr) == status_ok;
     if (!listening) {
         error_set(err, "cannot bind a personal sign-in callback");
         goto done;
