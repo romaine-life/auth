@@ -79,7 +79,7 @@ romaine-auth version
 
 `romaine-auth` is C since ORD-369, ported from its Rust (AUT-18, itself carried over from the
 Go): `src/cmd.c` is the command line (each command's flags read by decl and worded as Go's
-`flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` (over ix/auth-client's ssh-host calls, AUT-21) and
+`flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c` and
 `tailnet.c` and `tailscaled.c` its calls, `sshwire.c` the SSH formats, and `os.c`
 what it asks of the system itself. ix/builder builds it and runs `test/auth_test.c`; the C suite
 also runs clang-tidy and the house checker. The differences from the Rust are listed on
@@ -108,23 +108,9 @@ Redirect policy is each client's own: auth, OpenBao and OpenProject calls never 
 Enrollment uses a recent browser sign-in only to authorize the public-key registration.
 Re-enrollment changes the key registration while keeping the machine account stable.
 `grant MACHINE-SUBJECT APPS-JSON-FILE` needs a recent personal administrator sign-in.
-ix/auth-client's ssh-host calls do this work, for home-sync too (AUT-21). An administrator installs host trust with `ssh-host --user USER --principals FILE`;
-the principals are target-qualified machine identities, one per line, as returned
-by the SSH exchange. A home PC's file may also hold the one line that lets a release job's
-certificate run at-update ([A release job's certificate](#a-release-jobs-certificate-aht-231)),
-accepted only with its forced command and `restrict`. The command checks the SSH configuration before replacing it,
-keeps the prior configuration, and reloads the host's SSH listener.
-`ssh-host --user USER --principals FILE --check` changes nothing: it prints `current`
-when the installed CA key, principals and SSH configuration match, otherwise one line
-per part that differs.
-`ssh-host --installed` changes nothing: it prints each OS login with installed
-principals, or `none`. `ssh-host --user USER --remove` deletes that login's
-principals; removing the last login's also removes the CA key and the SSH
-configuration block, checked and reloaded the same way.
-On macOS and Linux, `ssh-host --user USER --principals FILE --user-scope` instead
-installs the CA and exact principal list in the current account's `authorized_keys`.
-This needs no administrator access or listener restart and preserves existing keys.
-OS logins containing `@`, such as a macOS directory account, are accepted literally.
+A host's sshd trust of auth's SSH CA (its `TrustedUserCAKeys` and principals files) is set up once per PC by
+genesis (`genesis setup ssh <pc>`), not by romaine-auth or ix: ix doesn't configure the OS it lands on
+(Nelson, 2026-12-17).
 
 `POST /api/auth/device/token` requires an explicit audience: `machine` for first-party credentials, or `audience=ssh` with `public_key`, `target` and
 `user`, returning a certificate lasting at most ten minutes. It requires `request_hash`,
@@ -597,8 +583,8 @@ Every certificate lasts 600 seconds, has the key id `forgejo:<repository>:<run_i
 a host's sshd log shows for the login) and carries no extensions: no terminal, no
 forwarding. A host lists the principal on a line that forces the same command; sshd
 refuses a login whose certificate and line name different commands, so the two change
-together. `romaine-auth ssh-host` installs `forgejo-release:at-update` only as that line
-(`client.ReleasePrincipalLine`), with `command="..."` and `restrict`, and refuses it bare.
+together. No host lists `forgejo-release:at-update` now: at-update is gone from the PCs, and genesis's
+SSH setup installs machine principals only.
 
 The token is verified like the k8s exchanges' (RS256, the issuer's published keys, issuer
 `https://forgejo.romaine.life/api/actions`, the audience above, unexpired), and then one
@@ -951,9 +937,8 @@ An agent device gets machine and `ssh` tokens only: no `azure`, `home-cluster-br
 access or break-glass request, and it is never an approver. Its SSH grants, set as any
 machine's with `romaine-auth grant`, may name only the login `romaine\claude` (Win32-OpenSSH's
 name for the domain account), and no other device may be granted that login; its certificates
-carry `permit-pty` only, as every machine's do. A host trusts it with `ssh-host --user
-'romaine\claude'`, whose principals are kept at `romaine-principals\romaine\claude` because
-sshd reads `%u` as `romaine\claude`.
+carry `permit-pty` only, as every machine's do. A host trusting it would keep its principals at `romaine-principals\romaine\claude`, because
+sshd reads `%u` as `romaine\claude`; genesis's SSH setup installs only each PC's own login.
 
 Until agents leave Nelson's Windows session, neither decision route is a boundary against
 them, as for break-glass: anything there can sign the approver's assertion or sign the browser
