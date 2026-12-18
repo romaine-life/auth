@@ -13,6 +13,17 @@
 // Its save (ix.md 7.1) holds the statement, those of the PC's ixes before it, and the private half locked by the PC's security chip. The private
 // half is nowhere else but in this process: no log line, error or other process gets it.
 //
+// A lineage (ix.md 7, design ix-birth.md 4): a birth build founds generation 1 of its lineage on each PC, and its key
+// is vouched for by the PC's device key in the security chip as well, the birth's sign, the same for every generation
+// on that PC (kb ix-trust-chain-of-life). That is one line, kept in the save beside the statement:
+//
+//     ix-family <lineage> <PC> <generation 1's public key> <signature>
+//
+// the signature the device key's (ECDSA P-256, r and s as base64url) over SHA-256 of what comes before its space. An ix
+// that knows no ix of a PC knows one that shows such a line of its own lineage, signed by that PC's device key, and
+// statements that lead from that key to its own. So the PCs' first ixes of a lineage know each other with nothing
+// sent in, and an ix of another lineage is known by none of them.
+//
 // In a hand-over (ix.md 7) the new ix calls auth_ix_key_born and the old one auth_ix_key_sign, whose signature
 // is the moment the PC's ix changes; the new one then calls auth_ix_key_take. The save stays the old ix's until
 // then, so whichever of them is left comes back from it as the one generation there is.
@@ -23,10 +34,11 @@
 #include <base.h>
 #include <stdint.h>
 
-// The chip's lock (platform/chip.h's two calls), which a test stands in for.
+// The chip's lock (platform/chip.h's calls), which a test stands in for: sign nullptr, the PC's.
 struct auth_ix_key_chip {
     enum status (*lock)(str name, str secret, struct buf *out, struct error *err);
     enum status (*unlock)(str name, str locked, uint8_t *secret, size_t *len, struct error *err);
+    enum status (*sign)(str name, bool make, const uint8_t digest[32], uint8_t signature[64], struct error *err);
 };
 
 // Whose key it is. Everything here lasts as long as the key.
@@ -37,6 +49,17 @@ struct auth_ix_key_of {
     str pc;        // one word
     str version;   // this ix's; empty for a build with none
     const struct auth_ix_key_chip *chip; // nullptr: the PC's
+    // The build's LINEAGE: a key founded here is of it. Empty: a build of no lineage, which signs no birth's sign and
+    // knows no ix by one.
+    str lineage;
+    // The PC's device key in the chip, by which a key founded here is vouched for (romaine-device), and whether it is
+    // made when there is none (a test world's own; the PC's is made by its sign-in alone).
+    str device_key;
+    bool device_make;
+    // pc's device key's public half, appended: X then Y as base64url (house_pcs.h's device_key), or the point
+    // uncompressed (65 bytes). False for a PC that has none. nullptr: no other ix is known by its birth's sign.
+    bool (*device_public)(void *ctx, str pc, struct buf *out);
+    void *device_ctx;
 };
 
 // This process's key: none yet. The rest may be called from any thread.
@@ -58,6 +81,12 @@ STATUS enum status auth_ix_key_sign(struct auth_ix_key *k, str public_key, str v
 // The new ix: it is that generation once this returns, in its save too. Fails when the statement isn't for this
 // ix's key, or the key before it didn't sign it. *saved is false, with why in err, when only the save failed.
 STATUS enum status auth_ix_key_take(struct auth_ix_key *k, str statement, bool *saved, struct error *err);
+
+// The lineage of the key in the save at path, appended: nothing when there is no save, or its key is of none. The
+// chip isn't asked, and the save is let go of again.
+STATUS enum status auth_ix_key_lineage_of(str path, struct buf *out, struct error *err);
+// This ix's lineage, appended: its key's, once it has one.
+void auth_ix_key_lineage(struct auth_ix_key *k, struct buf *out);
 
 // This ix's generation, its public key appended; 0 and nothing while it has no key that is vouched for.
 // It waits for none of the others.

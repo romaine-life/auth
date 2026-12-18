@@ -38,7 +38,7 @@ STATUS static enum status key_unlock(str name, str locked, uint8_t *secret, size
     return status_ok;
 }
 
-static const struct auth_ix_key_chip key_chip = {key_lock, key_unlock};
+static const struct auth_ix_key_chip key_chip = {.lock = key_lock, .unlock = key_unlock};
 
 static struct auth_ix_key *key_of(const char *save, const char *chip, const char *version) {
     return auth_ix_key_new(&(struct auth_ix_key_of){
@@ -129,7 +129,7 @@ TEST(a_key_is_signed_for_once_and_comes_back) {
 
 // A later build must read this one's save, or a PC's ix loses its key at a release.
 TEST(the_keys_save_is_read_by_later_builds) {
-    struct auth_ix_key_save one = {.statement = STR("ix-key pc 1 v1 key 1 signature"), .locked = STR("locked"), .before = STR("ix-key pc 0 v0 key 0 signature\n")};
+    struct auth_ix_key_save one = {.statement = STR("ix-key pc 1 v1 key 1 signature"), .locked = STR("locked"), .before = STR("ix-key pc 0 v0 key 0 signature\n"), .lineage = STR("4-abc"), .family = STR("ix-family 4-abc pc key signature")};
     const void *samples[] = {&one};
     struct save_kit kit = {&auth_ix_key_save_desc, auth_ix_key_save_declaration, samples, 1, .kept = "test/ix_key"};
     struct error err = {};

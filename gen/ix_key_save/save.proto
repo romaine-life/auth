@@ -7,4 +7,6 @@ message Save {
   string statement = 1; // what vouches for it, which says its generation and public half
   bytes locked = 2;     // its private half, locked by this PC's security chip
   string before = 3;   // the statements of the PC's ixes before it, oldest first, each ended with a line feed
+  string lineage = 4;  // the lineage it is of (ix.md 7): the LINEAGE of the build that founded it; empty for none
+  string family = 5;   // its lineage's first ix's birth sign on this PC, signed by the PC's device key; empty for none
 }
