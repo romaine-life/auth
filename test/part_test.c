@@ -10,6 +10,7 @@
 
 #include "../src/auth_internal.h"
 #include "auth_save/save.h"
+#include "client_certs.h"
 
 enum : uint64_t { WAIT_MS = 10'000 };
 
@@ -227,11 +228,13 @@ static void the_save_keeps_everything(void) {
                                          {.token = 7, .kind = platform_handle_socket}};
     struct auth_listening main = {.port = 9420, .bind = STR("0.0.0.0"), .at = 9420, .listener = &handles[0]};
     struct auth_listening pc = {.port = 9422, .bind = STR("0.0.0.0"), .at = 9422, .listener = &handles[1]};
+    struct auth_listening gateway = {.port = 9444, .bind = STR("0.0.0.0"), .at = 9444, .listener = &handles[1]};
     struct auth_save one = {.main = &main, .pc = &pc};
     struct auth_save none = {.main = &main};
-    const void *samples[] = {&one, &none};
+    struct auth_save all = {.main = &main, .pc = &pc, .gateway = &gateway};
+    const void *samples[] = {&one, &none, &all};
     struct save_kit kit = {
-        .desc = &auth_save_desc, .declaration = auth_save_declaration, .samples = samples, .sample_count = 2};
+        .desc = &auth_save_desc, .declaration = auth_save_declaration, .samples = samples, .sample_count = 3};
     struct error err = {};
     bool ok = save_kit_check(&kit, &err) == status_ok;
     EXPECT(ok);
@@ -412,6 +415,168 @@ static void the_ports_go_to_the_next_build_and_come_back_when_refused(void) {
     buf_drop(&dir);
 }
 
+// ---- the home cluster gateway's port
+
+static bool says(uint16_t port, const char *request, const char *status);
+
+// A home token key (P-256, its secret and curve alone, as converge makes one), the tests' alone.
+static const char home_key[] = "-----BEGIN EC PRIVATE KEY-----\n"
+                               "MDECAQEEIAjrqz1giZxa9mxnuY9AGLwSlQ5e/Yi3vs+axSufRZEloAoGCCqGSM49\n"
+                               "AwEH\n"
+                               "-----END EC PRIVATE KEY-----\n";
+
+// An auth's config at o's folder with the home token key and the gateway's port, whose CA is ca ("" for none yet).
+static void one_gateway_config(const struct one *o, const char *ca) {
+    struct buf key, store, home, gate, k, s, h, g, c, json;
+    one_path(o, "signer.pem", &key);
+    one_path(o, "store", &store);
+    one_path(o, "home_token.pem", &home);
+    one_path(o, "gateway.pem", &gate);
+    buf_init(&k, alloc_heap());
+    buf_init(&s, alloc_heap());
+    buf_init(&h, alloc_heap());
+    buf_init(&g, alloc_heap());
+    buf_init(&c, alloc_heap());
+    buf_init(&json, alloc_heap());
+    auth_json_string(&k, buf_str(&key));
+    auth_json_string(&s, buf_str(&store));
+    auth_json_string(&h, buf_str(&home));
+    auth_json_string(&g, buf_str(&gate));
+    auth_json_string(&c, str_from(ca));
+    buf_format(&json,
+               "{\"issuer\":\"https://auth.example\",\"bind\":\"127.0.0.1\",\"port\":%u,\"signer_key\":%.*s,"
+               "\"signer_key_generate\":true,\"store\":%.*s,\"home_token_key\":%.*s,"
+               "\"home_token_issuer\":\"https://ix.home.example/home\",\"gateway\":{\"port\":%u,\"key\":%.*s,"
+               "\"name\":\"auth.ix.internal\",\"client\":\"front-door\",\"client_ca\":%.*s}}",
+               (unsigned)o->ports[0], (int)k.len, k.ptr, (int)s.len, s.ptr, (int)h.len, h.ptr, (unsigned)o->ports[1],
+               (int)g.len, g.ptr, (int)c.len, c.ptr);
+    struct error err;
+    EXPECT(platform_file_write(buf_str(&home), str_from(home_key), &err) == status_ok);
+    EXPECT(platform_file_write(buf_str(&o->config), buf_str(&json), &err) == status_ok);
+    buf_drop(&json);
+    buf_drop(&c);
+    buf_drop(&g);
+    buf_drop(&h);
+    buf_drop(&s);
+    buf_drop(&k);
+    buf_drop(&gate);
+    buf_drop(&home);
+    buf_drop(&store);
+    buf_drop(&key);
+}
+
+// What o's gateway port answers GET path with, into got, to a client with cert and key (nullptr: none) that pins the
+// certificate auth keeps beside its key; nothing when the handshake ends it.
+static void gateway_get(const struct one *o, const char *cert, const char *key, const char *path, struct buf *got) {
+    struct error err = {};
+    struct buf pin_path, pin, request;
+    one_path(o, "gateway.crt", &pin_path);
+    buf_init(&pin, alloc_heap());
+    buf_init(&request, alloc_heap());
+    buf_format(&request, "GET %s HTTP/1.1\r\nHost: ix.home.example\r\n\r\n", path);
+    EXPECT(platform_file_read(buf_str(&pin_path), &pin, &err) == status_ok);
+    struct netclient_tls_trust *trust = nullptr;
+    struct platform_stream s;
+    if (platform_tcp_connect(o->ports[1], &s, &err) == status_ok) {
+        struct netclient_tls *tls = nullptr;
+        enum netclient_tls_failure why;
+        EXPECT(netclient_tls_trust_new(buf_str(&pin), &trust, &err) == status_ok);
+        EXPECT(cert == nullptr ||
+               netclient_tls_trust_identity(trust, str_from(cert), str_from(key), &err) == status_ok);
+        if (netclient_tls_open(s, STR("auth.ix.internal"), trust, WAIT_MS, &tls, &why, &err) == status_ok &&
+            netclient_tls_write(tls, buf_str(&request), WAIT_MS, &why, &err) == status_ok) {
+            char chunk[2048];
+            size_t n = 0;
+            while (netclient_tls_read(tls, chunk, sizeof chunk, WAIT_MS, &n, &why, &err) == status_ok && n != 0) {
+                buf_put(got, (str){chunk, n});
+            }
+        }
+        netclient_tls_free(tls);
+        platform_stream_close(&s);
+        netclient_tls_trust_free(trust);
+    }
+    buf_drop(&request);
+    buf_drop(&pin);
+    buf_drop(&pin_path);
+}
+
+// Whether o's gateway port answers GET path with status (its first line's), to a client with cert and key.
+static bool gateway_says(const struct one *o, const char *cert, const char *key, const char *path,
+                         const char *status) {
+    struct buf got;
+    buf_init(&got, alloc_heap());
+    gateway_get(o, cert, key, path, &got);
+    bool ok = str_starts_with(buf_str(&got), str_from(status));
+    buf_drop(&got);
+    return ok;
+}
+
+// The home cluster's gateway, by its certificate, gets the home tokens' keys and their discovery document at the
+// gateway's port, and nothing else there. No certificate, another CA's, an expired one, one for another name, or plain
+// HTTP gets nothing at all. Its key is made once; with no CA for it yet, the port stays shut.
+static void the_gateway_alone_gets_the_home_keys(void) {
+    struct buf dir;
+    fresh_folder(&dir, "gateway");
+    struct one o;
+    one_at(&o, buf_str(&dir), (uint16_t[2]){free_port(), free_port()});
+    one_gateway_config(&o, "");
+    struct auth_role *role = nullptr;
+    struct error err;
+    struct buf path, first, second, got;
+    one_path(&o, "gateway.pem", &path);
+    buf_init(&first, alloc_heap());
+    buf_init(&second, alloc_heap());
+    buf_init(&got, alloc_heap());
+    if (one_start(&o, &role, &err) != status_ok) {
+        EXPECT(!"auth starts with no CA for the gateway");
+        said(&err);
+    } else {
+        EXPECT(!gateway_says(&o, test_cert_good, test_key_good, "/home/.well-known/keys", "HTTP/1.1 "));
+        one_stop(role);
+    }
+    EXPECT(platform_file_read(buf_str(&path), &first, &err) == status_ok);
+    one_gateway_config(&o, test_cert_ca);
+    if (one_start(&o, &role, &err) != status_ok) {
+        EXPECT(!"auth starts");
+        said(&err);
+    } else {
+        gateway_get(&o, test_cert_good, test_key_good, "/home/.well-known/keys", &got);
+        EXPECT(str_starts_with(buf_str(&got), STR("HTTP/1.1 200 ")));
+        EXPECT(str_find(buf_str(&got), STR("\"keys\"")) < got.len && str_find(buf_str(&got), STR("ES256")) < got.len);
+        EXPECT(gateway_says(&o, test_cert_good, test_key_good, "/home/.well-known/openid-configuration",
+                            "HTTP/1.1 200 "));
+        static const char *const elsewhere[] = {"/health", "/.well-known/jwks.json", "/api/ssh/ca",
+                                                "/home/.well-known/keys/x", "/home", "/.well-known/keys"};
+        for (size_t i = 0; i < sizeof elsewhere / sizeof elsewhere[0]; i++) {
+            EXPECT(gateway_says(&o, test_cert_good, test_key_good, elsewhere[i], "HTTP/1.1 404 "));
+        }
+        EXPECT(!gateway_says(&o, nullptr, nullptr, "/home/.well-known/keys", "HTTP/1.1 "));
+        EXPECT(!gateway_says(&o, test_cert_stranger, test_key_stranger, "/home/.well-known/keys", "HTTP/1.1 "));
+        EXPECT(!gateway_says(&o, test_cert_expired, test_key_expired, "/home/.well-known/keys", "HTTP/1.1 "));
+        EXPECT(!gateway_says(&o, test_cert_name, test_key_name, "/home/.well-known/keys", "HTTP/1.1 "));
+        // Plain HTTP, as anything on the network could send.
+        struct platform_stream plain;
+        if (platform_tcp_connect(o.ports[1], &plain, &err) == status_ok) {
+            (void)platform_stream_write_all(plain, STR("GET /home/.well-known/keys HTTP/1.1\r\n\r\n"), &err);
+            buf_clear(&got);
+            read_all(&plain, &got);
+            EXPECT(!str_starts_with(buf_str(&got), STR("HTTP/1.1 ")));
+        }
+        // And the main port tells a stranger nothing of them, as before.
+        EXPECT(says(o.ports[0], "GET /home/.well-known/keys HTTP/1.1\r\n", "HTTP/1.1 404 "));
+        one_stop(role);
+    }
+    EXPECT(platform_file_read(buf_str(&path), &second, &err) == status_ok);
+    EXPECT(first.len > 0 && str_eq(buf_str(&first), buf_str(&second)));
+    buf_drop(&got);
+    buf_drop(&second);
+    buf_drop(&first);
+    buf_drop(&path);
+    one_drop(&o);
+    EXPECT(platform_dir_remove_all(buf_str(&dir), &err) == status_ok);
+    buf_drop(&dir);
+}
+
 // The status auth answers a request with at port, its first line's.
 static bool says(uint16_t port, const char *request, const char *status) {
     struct platform_stream s;
@@ -474,5 +639,6 @@ int main(int argc, char **argv) {
     a_pause_finishes_what_is_in_hand_and_carries_on();
     the_ports_go_to_the_next_build_and_come_back_when_refused();
     a_stranger_is_told_nothing();
+    the_gateway_alone_gets_the_home_keys();
     return failed == 0 ? 0 : 1;
 }

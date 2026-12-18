@@ -17,4 +17,5 @@ message Listening {
 message Save {
   Listening main = 1;
   Listening pc = 2; // PC sign-in's, when the config names it
+  Listening gateway = 3; // the home cluster gateway's, when the config names it and its CA
 }

@@ -458,6 +458,20 @@ DECL_RECORD(auth_provider_config, AUTH_PROVIDER_CONFIG);
 #define AUTH_PC_CONFIG(X) X(i64, port, "port")
 DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
 
+// The home cluster gateway's port (doors.h's gateway): over TLS that only the client named gets through, with a
+// certificate from client_ca (kb ix-takes-no-anonymous-calls), as ix/source's gateway port is. It serves the home
+// tokens' keys and discovery document alone, which is what ix.home.romaine.life routes here. key is the file of auth's
+// key and its certificate for name, which the gateway pins, made when it isn't there; the certificate alone is beside
+// it as .crt, for the gateway's side (home-cluster k8s/gateway). client_ca is "" until the gateway's CA is known: the
+// key is made, and the port stays shut.
+#define AUTH_GATEWAY_CONFIG(X)                                                                                         \
+    X(i64, port, "port")                                                                                               \
+    X(string, key, "key")                                                                                              \
+    X(string, name, "name")                                                                                            \
+    X(string, client, "client")                                                                                        \
+    X(string, client_ca, "client_ca")
+DECL_RECORD(auth_gateway_config, AUTH_GATEWAY_CONFIG);
+
 #define AUTH_SERVER_CONFIG(X)                                                                                          \
     X(string, issuer, "issuer")                                                                                        \
     X(string, public_url, "public_url")                                                                                \
@@ -478,7 +492,8 @@ DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
     X(string, cookie_domain, "cookie_domain")                                                                          \
     X(opt(record(auth_provider_config)), microsoft, "microsoft")                                                       \
     X(opt(record(auth_provider_config)), google, "google")                                                             \
-    X(opt(record(auth_pc_config)), pc_sign_in, "pc_sign_in")
+    X(opt(record(auth_pc_config)), pc_sign_in, "pc_sign_in")                                                          \
+    X(opt(record(auth_gateway_config)), gateway, "gateway")
 DECL_RECORD(auth_server_config, AUTH_SERVER_CONFIG);
 // trusted_origins: the origins ("https://homepage.romaine.life", "http://localhost:5173") a browser
 // page may sign in from, take a token from and sign out from, each matched exactly; the issuer's own
@@ -501,8 +516,8 @@ void auth_server_free(struct auth_server *s);
 
 // --- auth as a part of the world (part.c) ---------------------------------------------------------
 
-enum auth_port : uint8_t { auth_port_main, auth_port_pc };
-#define AUTH_PORTS 2U
+enum auth_port : uint8_t { auth_port_main, auth_port_pc, auth_port_gateway };
+#define AUTH_PORTS 3U
 // Its save, and who runs it. nullptr for `auth serve`, which has neither; each call below then does
 // nothing.
 struct auth_part;
@@ -511,10 +526,10 @@ STATUS enum status auth_part_open(const struct auth_role_host *host, struct auth
 void auth_part_close(struct auth_part *p);
 // The socket a move handed across for the port and address asked for, into out: false when there is none.
 bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out);
-// auth serves, at main and at pc (nullptr: none), as the config's ports and address ask: the sockets kept for a
-// move, the save written, and the host told.
-STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
-                                     uint16_t main_port, uint16_t pc_port, str bind, struct error *err);
+// auth serves, at each of servers (nullptr: not that one) as the config's ports and address ask: the sockets kept
+// for a move, the save written, and the host told.
+STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *const servers[static AUTH_PORTS],
+                                     const uint16_t ports[static AUTH_PORTS], str bind, struct error *err);
 void auth_part_ended(struct auth_part *p);
 
 // --- The other instance (access.c, ORD-1174) -----------------------------------------------------
@@ -663,6 +678,10 @@ void auth_server_answer(struct auth_server *s, const struct auth_server_request 
 // req's client_cert; 404 for anything else.
 void auth_server_answer_pc(struct auth_server *s, const struct auth_server_request *req,
                            struct auth_server_answer *out);
+// What the gateway's port answers: GET (or HEAD) of the home tokens' keys and discovery document under the home
+// issuer's path; 404 for anything else.
+void auth_server_answer_gateway(struct auth_server *s, const struct auth_server_request *req,
+                                struct auth_server_answer *out);
 // Its own clock in place of the system's, for a test: its signer's, its checks', its devices'.
 void auth_server_set_clock(struct auth_server *s, auth_clock_fn *now, void *ctx);
 
