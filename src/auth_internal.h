@@ -337,7 +337,6 @@ void auth_ssh_argv(str key_path, str cert_path, str user, str target, bool tty, 
 // A temporary folder named prefix and a random number, made; its path in out.
 STATUS enum status auth_mkdir_temp(str prefix, struct buf *out, struct error *err);
 STATUS enum status auth_cmd_ssh(const str *args, size_t count, struct error *err);
-STATUS enum status auth_cmd_ssh_host(const str *args, size_t count, struct error *err);
 
 // git's credential helper for source at https://ix.romaine.life (git_credential.c, ORD-1173).
 STATUS enum status auth_cmd_git_credential(const str *args, size_t count, struct error *err);

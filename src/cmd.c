@@ -366,9 +366,6 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
         cmd_version();
         return status_ok;
     }
-    if (str_eq(name, STR("ssh-host"))) {
-        return auth_cmd_ssh_host(&args[1], count - 1, err);
-    }
     if (str_eq(name, STR("grant"))) {
         return cmd_grant(args, count, err);
     }

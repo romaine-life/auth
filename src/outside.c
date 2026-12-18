@@ -1,5 +1,4 @@
-// The programs outside the world romaine-auth runs (the Rust's exec.rs): ssh, az, tailscale, sshd
-// and systemctl. Each is started at its own site, named in c-checker's list (kb
+// The programs outside the world romaine-auth runs (the Rust's exec.rs): ssh, az and tailscale. Each is started at its own site, named in c-checker's list (kb
 // c-world-outside-doors), which builds the spawn and hands it here to run under the command's
 // context: killed once that ends, as Go's exec.CommandContext kills it, and its failure in Go's
 // words.
