@@ -1083,6 +1083,15 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     return s;
 }
 
+// Whether this ix's key is of a lineage, with its birth's sign, so that it may be known by that, and know another so.
+static bool ix_who_family(void *ctx) {
+    struct auth_ix_key *k = ctx;
+    platform_mutex_lock(&k->lock);
+    bool is = k->key != 0 && k->family.len > 0 && k->of.device_public != nullptr;
+    platform_mutex_unlock(&k->lock);
+    return is;
+}
+
 void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out) {
     *out = (struct authclient_link_who){.ctx = k,
                                         .knows = ix_who_knows,
@@ -1091,7 +1100,7 @@ void auth_ix_key_who(struct auth_ix_key *k, struct authclient_link_who *out) {
                                         .birth_ask = ix_who_birth_ask,
                                         .birth_give = ix_who_birth_give,
                                         .birth_take = ix_who_birth_take,
-                                        .family = k->of.device_public != nullptr};
+                                        .family = ix_who_family};
 }
 
 enum status auth_ix_key_lineage_of(str path, struct buf *out, struct error *err) {
