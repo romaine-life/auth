@@ -7,6 +7,8 @@
 
 #include "auth_internal.h"
 
+#include "auth_doors.h"
+
 // How long each status request asks auth to hold it open for a decision.
 #define AZURE_WAIT_SECONDS 10
 
@@ -39,6 +41,41 @@ enum status auth_machine_token(struct buf *token, struct error *err) {
     return st == status_ok ? status_ok : auth_from_client(&e, err);
 }
 
+enum status auth_out_send(struct netclient_client *c, const struct netclient_request *req,
+                          struct netclient_response **out, struct netclient_error *err) {
+    struct decl_door_test test;
+    if (decl_door_stand_in(req->url, &test)) {
+        return auth_door_auth(&test, c, req, out, err);
+    }
+    typedef enum status door_fn(const struct decl_door_test *, struct netclient_client *,
+                                const struct netclient_request *, struct netclient_response **,
+                                struct netclient_error *);
+    static const struct {
+        const char *far;
+        door_fn *send;
+    } doors[] = {
+        {auth_door_auth_far, auth_door_auth},
+        {auth_door_microsoft_far, auth_door_microsoft},
+        {auth_door_google_token_far, auth_door_google_token},
+        {auth_door_google_keys_far, auth_door_google_keys},
+        {auth_door_forgejo_far, auth_door_forgejo},
+        {auth_door_tank_far, auth_door_tank},
+        {auth_door_keyvault_far, auth_door_keyvault},
+        {auth_door_tailscale_far, auth_door_tailscale},
+        {auth_door_tailscaled_far, auth_door_tailscaled},
+    };
+    for (size_t i = 0; i < sizeof doors / sizeof doors[0]; i++) {
+        str rest;
+        if (decl_door_fits(str_from(doors[i].far), req->url, &rest)) {
+            return doors[i].send(nullptr, c, req, out, err);
+        }
+    }
+    *err = (struct netclient_error){.fault = netclient_fault_other};
+    error_set(&err->text, "%.*s: ix/auth reaches only the far ends its doors.h names", (int)req->url.len,
+              req->url.ptr);
+    return status_failed;
+}
+
 enum status auth_call(str method, str url, str bearer, const str *body, const struct decl_type *type, bool list,
                       void *value, struct error *err) {
     struct buf authorization;
@@ -64,7 +101,7 @@ enum status auth_call(str method, str url, str bearer, const str *body, const st
     };
     struct netclient_response *res = nullptr;
     struct netclient_error nerr;
-    enum status st = netclient_send(auth_request_client(), &req, &res, &nerr);
+    enum status st = auth_out_send(auth_request_client(), &req, &res, &nerr);
     buf_drop(&authorization);
     if (st != status_ok) {
         if (auth_ended(auth_cancel(), err)) {

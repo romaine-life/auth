@@ -48,7 +48,7 @@ STATUS static enum status tailnet_call(str path, str bearer, str content_type, s
     };
     struct netclient_response *res = nullptr;
     struct netclient_error nerr;
-    enum status st = netclient_send(tailnet_http(), &req, &res, &nerr);
+    enum status st = auth_out_send(tailnet_http(), &req, &res, &nerr);
     buf_drop(&url);
     buf_drop(&authorization);
     if (st != status_ok) {

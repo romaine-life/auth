@@ -71,7 +71,7 @@ STATUS static enum status localapi_send(struct netclient_client *c, str method, 
         .cancel = cancel,
     };
     struct netclient_error nerr;
-    enum status st = netclient_send(c, &req, res, &nerr);
+    enum status st = auth_out_send(c, &req, res, &nerr);
     buf_drop(&url);
     if (st != status_ok) {
         if (nerr.fault == netclient_fault_dial) {

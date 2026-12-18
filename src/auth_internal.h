@@ -38,6 +38,10 @@ STATUS enum status auth_fail(struct error *err, str text);
 // The command's cancel, ended by Ctrl+C, Ctrl+Break or the console closing (SIGINT or SIGTERM
 // elsewhere), so a wait or a call in progress fails with "context canceled".
 struct netclient_cancel *auth_cancel(void);
+// A request out through the door its URL is at (doors.h), or to a test's stand-in on loopback: any other URL is
+// refused (azure.c).
+STATUS enum status auth_out_send(struct netclient_client *c, const struct netclient_request *req,
+                                 struct netclient_response **out, struct netclient_error *err);
 // Go's ctx.Err() text when c has ended, into err; false while it hasn't.
 bool auth_ended(struct netclient_cancel *c, struct error *err);
 

@@ -239,7 +239,8 @@ STATUS static enum status server_fetch(void *ctx, str url, struct buf *out, stru
     struct auth_server *s = ctx;
     struct netclient_response *r = nullptr;
     struct netclient_error nerr;
-    if (netclient_get(s->client, url, &r, &nerr) != status_ok) {
+    if (auth_out_send(s->client, &(struct netclient_request){.method = STR("GET"), .url = url}, &r, &nerr) !=
+        status_ok) {
         str why = netclient_error_text(&nerr);
         error_set(err, "%.*s", (int)why.len, why.ptr);
         return status_failed;
@@ -267,7 +268,7 @@ STATUS static enum status server_post(void *ctx, str url, str form, uint16_t *st
                                                {STR("Accept"), STR("application/json")}};
     struct netclient_response *r = nullptr;
     struct netclient_error nerr;
-    if (netclient_send(s->poster,
+    if (auth_out_send(s->poster,
                        &(struct netclient_request){.method = STR("POST"),
                                                    .url = url,
                                                    .headers = headers,
@@ -304,7 +305,7 @@ STATUS static enum status server_tank_post(void *ctx, str url, str bearer, str j
                                                {STR("Content-Type"), STR("application/json")}};
     struct netclient_response *r = nullptr;
     struct netclient_error nerr;
-    enum status st = netclient_send(s->tank,
+    enum status st = auth_out_send(s->tank,
                                     &(struct netclient_request){.method = STR("POST"),
                                                                 .url = url,
                                                                 .headers = headers,

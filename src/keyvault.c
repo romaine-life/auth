@@ -59,7 +59,7 @@ STATUS static enum status kv_send(struct netclient_client *client, str method, s
     };
     struct netclient_response *res = nullptr;
     struct netclient_error nerr;
-    enum status st = netclient_send(client, &req, &res, &nerr);
+    enum status st = auth_out_send(client, &req, &res, &nerr);
     kv_wipe(&authorization);
     if (st != status_ok) {
         str detail = netclient_error_detail(&nerr);
