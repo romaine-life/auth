@@ -178,7 +178,7 @@ static struct platform_stream asked(uint16_t port) {
     return s;
 }
 
-// The rest of it; whether it was answered as auth answers it at that port (200, or PC sign-in's 404).
+// The rest of it; whether it was answered as auth answers it at that port (in ix, a stranger's 404 at either).
 static bool answered(struct platform_stream *s, const char *status) {
     struct error err;
     EXPECT(platform_stream_write_all(*s, STR("\r\n"), &err) == status_ok);
@@ -193,11 +193,11 @@ static bool answered(struct platform_stream *s, const char *status) {
     return ok;
 }
 
-// Whether both ports answer.
+// Whether both ports answer: a stranger's 404, as ix's auth tells a stranger nothing (kb ix-takes-no-anonymous-calls).
 static bool answers(const struct one *o) {
     struct platform_stream main = asked(o->ports[0]);
     struct platform_stream pc = asked(o->ports[1]);
-    bool up = answered(&main, "HTTP/1.1 200 ");
+    bool up = answered(&main, "HTTP/1.1 404 ");
     return answered(&pc, "HTTP/1.1 404 ") && up;
 }
 
@@ -261,7 +261,7 @@ static void a_pause_finishes_what_is_in_hand_and_carries_on(void) {
     // Asked while it is paused: answered once it goes on, its store open again.
     struct platform_stream waiting = asked(o.ports[0]);
     auth_role_resume(role);
-    EXPECT(answered(&waiting, "HTTP/1.1 200 "));
+    EXPECT(answered(&waiting, "HTTP/1.1 404 "));
     EXPECT(answers(&o));
     EXPECT(o.told.ended == 0);
     one_stop(role);
@@ -421,10 +421,10 @@ static bool says(uint16_t port, const char *request, const char *status) {
     return answered(&s, status);
 }
 
-// In ix, whoever hasn't proven who it is is told that auth is up and nothing else: every page, document
+// In ix, whoever hasn't proven who it is is told nothing, not even that auth is up: every page, document
 // and number the cloud's has for a stranger isn't there, and what signs a PC in refuses one with no proof.
-static void a_stranger_is_told_only_that_it_is_up(void) {
-    static const char *const closed[] = {"/", "/metrics", "/ready", "/.well-known/openid-configuration",
+static void a_stranger_is_told_nothing(void) {
+    static const char *const closed[] = {"/", "/health", "/metrics", "/ready", "/.well-known/openid-configuration",
                                          "/api/auth/.well-known/openid-configuration", "/.well-known/jwks.json",
                                          "/api/auth/jwks", "/api/ssh/ca", "/pc-sign-in", "/admin", "/cli",
                                          "/sign-in/microsoft", "/api/auth/callback/google", "/api/auth/error",
@@ -454,7 +454,6 @@ static void a_stranger_is_told_only_that_it_is_up(void) {
         (void)snprintf(request, sizeof request, "POST %s HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", calls[i]);
         EXPECT(says(ports[0], request, "HTTP/1.1 4"));
     }
-    EXPECT(says(ports[0], "GET /health HTTP/1.1\r\n", "HTTP/1.1 200 "));
     one_stop(role);
     one_drop(&o);
     EXPECT(platform_dir_remove_all(buf_str(&dir), &err) == status_ok);
@@ -474,6 +473,6 @@ int main(int argc, char **argv) {
     the_save_keeps_everything();
     a_pause_finishes_what_is_in_hand_and_carries_on();
     the_ports_go_to_the_next_build_and_come_back_when_refused();
-    a_stranger_is_told_only_that_it_is_up();
+    a_stranger_is_told_nothing();
     return failed == 0 ? 0 : 1;
 }

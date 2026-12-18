@@ -725,13 +725,12 @@ void auth_answer_field(struct auth_server_answer *out, str name, str value) {
 
 // Whether ix's auth has anything at path. In ix nobody signs in with a browser: no provider is set up, and
 // its callers are the PCs, which sign in with their device keys. So it has the calls that prove their caller
-// (a machine's signed assertion, or a token auth signed) and /health, which says only that it is up; the
+// (a machine's signed assertion, or a token auth signed), and nothing for a stranger, not even /health; the
 // pages, the metrics, discovery and the keys are the cloud's alone, whose visitors are strangers until
 // they have signed in (kb ix-takes-no-anonymous-calls). Source and the PCs have ix's public keys in their
 // own builds.
 static bool server_in_ix(str path) {
     static const char *const calls[] = {
-        "/health",
         "/api/auth/device/enroll", // each device route by the token or assertion it carries (device.c)
         "/api/auth/device/token",
         "/api/auth/device/adopt",
