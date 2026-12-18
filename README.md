@@ -81,7 +81,7 @@ romaine-auth version
 Go): `src/cmd.c` is the command line (each command's flags read by decl and worded as Go's
 `flag` package did), `src/client.c`, `azure.c`, `grants.c`, `ssh.c`, `ssh_host.c` (over ix/auth-client's ssh-host calls, AUT-21) and
 `tailnet.c` and `tailscaled.c` its calls, `sshwire.c` the SSH formats, and `os.c`
-what it asks of the system itself. anvil/builder builds it and runs `test/auth_test.c`; the C suite
+what it asks of the system itself. ix/builder builds it and runs `test/auth_test.c`; the C suite
 also runs clang-tidy and the house checker. The differences from the Rust are listed on
 ORD-369. One difference from the Go: a `grant` file's string escapes are sent as Go escapes
 the characters, where Go's Marshal kept them as written.
