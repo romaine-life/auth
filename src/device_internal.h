@@ -22,6 +22,7 @@ struct auth_devices {
     struct auth_store *store;
     const struct auth_signer *signer;
     const struct auth_sshca *ssh_ca;
+    const struct auth_hometoken *home; // nullptr: no home services' tokens
     struct auth_trust *users; // the server's own tokens: enroll's bearer, and a machine's token
     struct auth_peers *peers; // the trust file, for adopt's vouch (nullptr: none)
     struct auth_sessions *sessions; // a browser's, for the approval pages' administrator

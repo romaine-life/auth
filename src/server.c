@@ -44,6 +44,8 @@ struct auth_server {
     struct auth_peers *peers;     // the other instance, by the trust file (nullptr: none)
     struct auth_devices *devices; // the device routes (device.c)
     struct auth_sshca *ssh_ca;    // the SSH CA, when the config names its key
+    struct auth_hometoken *home;  // the home services' tokens' key, when the config names it
+    struct buf home_path;         // the path of its issuer, under which its keys are served ("": none)
     struct auth_forgejo *forgejo; // a release job's SSH certificate (forgejo.c)
     struct auth_sessions *sessions; // a browser's session (session.c)
     struct auth_trust *providers;   // Microsoft's and Google's id_tokens
@@ -106,6 +108,12 @@ STATUS enum status auth_server_config_read(str json, struct auth_server_config *
         why = auth_forgejo_config_problem(&out->forgejo_actions.value);
     } else if (auth_sessions_domain_problem(buf_str(&out->cookie_domain)) != nullptr) {
         why = "cookie_domain isn't lowercase labels";
+    } else if ((out->home_token_key.len > 0) != (out->home_token_issuer.len > 0)) {
+        why = "home_token_key and home_token_issuer go together";
+    } else if (out->home_token_issuer.len > 0 &&
+               (!str_starts_with(buf_str(&out->home_token_issuer), STR("https://")) ||
+                auth_origin_of(buf_str(&out->home_token_issuer)).len + 1 >= out->home_token_issuer.len)) {
+        why = "home_token_issuer isn't https://host/path: its keys are served under its path";
     }
     for (size_t i = 0; why == nullptr && i < out->trusted_origins.len; i++) {
         if (auth_sessions_origin_problem(buf_str(&out->trusted_origins.items[i])) != nullptr) {
@@ -203,6 +211,38 @@ STATUS static enum status server_jwks(struct auth_server *s, struct error *err) 
 
 static void server_log_for(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                            size_t count);
+
+// The home services' tokens' key from the file the config names, for its issuer; none when it names none. A key named
+// that isn't there stops the server: it is never made here (a new one is a new trust anchor in every service).
+STATUS static enum status server_home(struct auth_server *s, struct error *err) {
+    str path = buf_str(&s->config.home_token_key);
+    if (path.len == 0) {
+        return status_ok;
+    }
+    str issuer = buf_str(&s->config.home_token_issuer);
+    buf_put(&s->home_path, str_slice(issuer, auth_origin_of(issuer).len, SIZE_MAX));
+    while (s->home_path.len > 0 && s->home_path.ptr[s->home_path.len - 1] == '/') {
+        s->home_path.len--;
+    }
+    struct buf pem;
+    buf_init(&pem, alloc_heap());
+    enum status st = platform_file_read(path, &pem, err);
+    if (st == status_ok) {
+        st = auth_hometoken_read(issuer, buf_str(&pem), &s->home, err);
+    }
+    if (st != status_ok) {
+        struct buf why;
+        buf_init(&why, alloc_heap());
+        buf_put(&why, str_from(err->text));
+        error_set(err, "the home token key %.*s: %.*s", (int)path.len, path.ptr, (int)why.len, why.ptr);
+        buf_drop(&why);
+    }
+    if (pem.cap > 0) {
+        memset(pem.ptr, 0, pem.cap);
+    }
+    buf_drop(&pem);
+    return st;
+}
 
 // The SSH CA from the file path names; none when path is empty. A named file that isn't there, or
 // isn't an ed25519 key, stops the server: the CA is never made here (a new one is a new trust
@@ -441,11 +481,13 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     platform_mutex_init(&s->pause_lock);
     platform_cond_init(&s->swept);
     buf_init(&s->jwks, alloc_heap());
+    buf_init(&s->home_path, alloc_heap());
     if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), s->config.signer_key_generate,
                       &s->signer, err) != status_ok ||
         server_jwks(s, err) != status_ok ||
         auth_store_open(alloc_heap(), buf_str(&s->config.store), &s->store, err) != status_ok ||
         server_ssh_ca(buf_str(&s->config.ssh_ca_key), &s->ssh_ca, err) != status_ok ||
+        server_home(s, err) != status_ok ||
         (s->config.trust.len > 0 && auth_peers_load(buf_str(&s->config.trust), &s->peers, err) != status_ok)) {
         auth_server_free(s);
         return status_failed;
@@ -471,6 +513,7 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
                                                                  .peers = s->peers,
                                                                  .sessions = s->sessions,
                                                                  .ssh_ca = s->ssh_ca,
+                                                                 .home = s->home,
                                                                  .tailscale_audience =
                                                                      buf_str(&s->config.tailscale_audience),
                                                                  .approvers = auth_approver_devices,
@@ -596,6 +639,8 @@ void auth_server_free(struct auth_server *s) {
     auth_trust_free(s->users);
     auth_peers_free(s->peers);
     auth_sshca_free(s->ssh_ca);
+    auth_hometoken_free(s->home);
+    buf_drop(&s->home_path);
     logline_close(&s->log);
     auth_store_close(s->store);
     platform_cond_finish(&s->swept);
@@ -1009,6 +1054,13 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         auth_oidc_discovery(s->oidc, &out->body);
     } else if (str_eq(path, STR("/.well-known/jwks.json")) || str_eq(path, STR("/api/auth/jwks"))) {
         buf_put(&out->body, buf_str(&s->jwks));
+    } else if (s->home != nullptr && str_starts_with(path, buf_str(&s->home_path)) &&
+               str_eq(str_slice(path, s->home_path.len, SIZE_MAX), STR("/.well-known/keys"))) {
+        // The home services' tokens' keys, where a service that checks OpenBao's looks: <issuer>/.well-known/keys.
+        auth_hometoken_jwks(s->home, &out->body);
+    } else if (s->home != nullptr && str_starts_with(path, buf_str(&s->home_path)) &&
+               str_eq(str_slice(path, s->home_path.len, SIZE_MAX), STR("/.well-known/openid-configuration"))) {
+        auth_hometoken_discovery(s->home, &out->body);
     } else if (str_eq(path, STR("/api/ssh/ca"))) {
         // What a host's TrustedUserCAKeys holds, for `curl …/api/ssh/ca >> trusted-ca.pub`; 404
         // with no CA, so a deploy missing its key is loud rather than an empty trust anchor.

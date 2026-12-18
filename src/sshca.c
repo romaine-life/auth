@@ -8,8 +8,9 @@
 // and never makes one: a new CA key is a new trust anchor on every host.
 //
 // A certificate is for one principal, with permit-pty and nothing else (no forwarding, no X11, no
-// user rc), or, for a release job, a force-command and no extension at all; backdated by the skew
-// the caller gives.
+// user rc), or, for a release job, a force-command and no extension at all, or, for the home cluster's
+// login (as OpenBao's cluster role gave it), permit-pty and permit-port-forwarding; backdated by the
+// skew the caller gives.
 #include <string.h>
 
 #include <monocypher-ed25519.h>
@@ -170,6 +171,11 @@ STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct aut
     }
     sshca_string(&body, buf_str(&list));
     buf_clear(&list);
+    // Extensions in name order, as PROTOCOL.certkeys asks.
+    if (r->permit_port_forwarding) {
+        sshca_string(&list, STR("permit-port-forwarding"));
+        sshca_string(&list, STR(""));
+    }
     if (r->permit_pty) {
         sshca_string(&list, STR("permit-pty"));
         sshca_string(&list, STR(""));

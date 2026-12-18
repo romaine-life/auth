@@ -1,3 +1,4 @@
 # The tests that run at night, not in every build: the slow ones, and whole apps run through.
 device_test
 server_test
+home_signs_test

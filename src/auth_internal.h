@@ -470,6 +470,8 @@ DECL_RECORD(auth_pc_config, AUTH_PC_CONFIG);
     X(string, log, "log")                                                                                              \
     X(string, tailscale_audience, "tailscale_audience")                                                                \
     X(string, ssh_ca_key, "ssh_ca_key")                                                                                \
+    X(string, home_token_key, "home_token_key")                                                                        \
+    X(string, home_token_issuer, "home_token_issuer")                                                                  \
     X(string, trust, "trust")                                                                                          \
     X(opt(record(auth_forgejo_config)), forgejo_actions, "forgejo_actions")                                           \
     X(list(string), trusted_origins, "trusted_origins")                                                                \
@@ -686,14 +688,32 @@ struct auth_sshca_request {
     str principal;
     int64_t valid_after; // seconds since the epoch
     int64_t valid_before;
-    bool permit_pty;   // its one possible extension
+    bool permit_pty;   // its extensions: permit-pty,
+    bool permit_port_forwarding; // and permit-port-forwarding (the cluster's, as OpenBao's role gave it)
     str force_command; // its one possible critical option: "" for none, else one line
 };
 // A user certificate for r, appended to out as a -cert.pub line holds it:
-// "ssh-ed25519-cert-v01@openssh.com <base64>". Nothing else is ever in it: no forwarding, no X11,
-// no user rc.
+// "ssh-ed25519-cert-v01@openssh.com <base64>". Nothing else is ever in it: no X11, no agent forwarding,
+// no user rc, and port forwarding only when r says.
 STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct auth_sshca_request *r, struct buf *out,
                                    struct error *err);
+
+// --- The home services' tokens ix signs (hometoken.c; ix/auth-client's "Who signs") -------------
+
+struct auth_hometoken;
+// A signer for issuer over pem, a P-256 key in SEC1 (-----BEGIN EC PRIVATE KEY-----, its secret and curve alone, as
+// converge makes it). Never made here: a new key is a new trust anchor in every service.
+STATUS enum status auth_hometoken_read(str issuer, str pem, struct auth_hometoken **out, struct error *err);
+void auth_hometoken_free(struct auth_hometoken *h);
+str auth_hometoken_issuer(const struct auth_hometoken *h);
+// Its key as a JWKS (what <issuer>/.well-known/keys answers), and its discovery document, each appended to out.
+void auth_hometoken_jwks(const struct auth_hometoken *h, struct buf *out);
+void auth_hometoken_discovery(const struct auth_hometoken *h, struct buf *out);
+// An ES256 token for sub, addressed to aud, from now for ttl_s, appended to out: iss, sub, aud, iat, nbf, exp, a random
+// jti, then claims (strings) and json (JSON values written as they are). *exp is the exp it stamped.
+STATUS enum status auth_hometoken_sign(const struct auth_hometoken *h, str sub, str aud, int64_t now, int64_t ttl_s,
+                                       const struct auth_pair *claims, size_t count, const struct auth_pair *json,
+                                       size_t json_count, struct buf *out, int64_t *exp, struct error *err);
 
 typedef void auth_devices_log_fn(void *ctx, enum logline_level level, str msg, const struct logline_field *fields,
                                  size_t count);
@@ -741,6 +761,7 @@ struct auth_devices_options {
     struct auth_peers *peers;         // the other instance, by the trust file: adopt's vouch (nullptr: none)
     struct auth_sessions *sessions;   // a browser's, for the approval pages
     const struct auth_sshca *ssh_ca;  // nullptr when the config names no CA key
+    const struct auth_hometoken *home; // the home services' tokens' signer: nullptr when the config names none
     str tailscale_audience;           // "" when Tailscale's federation isn't set up
     // The devices whose assertion may decide an approval request or give break-glass, each by id
     // under its own name (auth_approver_devices for the live service); none when count is 0.
