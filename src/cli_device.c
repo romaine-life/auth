@@ -116,7 +116,7 @@ static void cli_squeeze(str value, struct buf *out) {
     bool space = false;
     for (size_t i = 0; i < value.len;) {
         size_t w = 1;
-        uint32_t r = auth_decode_rune(value, i, &w);
+        uint32_t r = utf8_decode(value, i, &w);
         if (cli_js_space(r)) {
             space = true;
         } else {
@@ -136,7 +136,7 @@ static str cli_trim(str value) {
     size_t end = 0;
     for (size_t i = 0; i < value.len;) {
         size_t w = 1;
-        if (!cli_js_space(auth_decode_rune(value, i, &w))) {
+        if (!cli_js_space(utf8_decode(value, i, &w))) {
             start = start < i ? start : i;
             end = i + w;
         }
@@ -151,7 +151,7 @@ size_t auth_js_cut(str s, size_t max) {
     size_t i = 0;
     while (i < s.len) {
         size_t w = 1;
-        uint32_t r = auth_decode_rune(s, i, &w);
+        uint32_t r = utf8_decode(s, i, &w);
         size_t u = r > 0xFFFF ? 2 : 1;
         if (units + u > max) {
             break;
@@ -559,7 +559,7 @@ static void cli_user_code_normal(str code, struct buf *out) {
     str t = cli_trim(code);
     for (size_t i = 0; i < t.len;) {
         size_t w = 1;
-        uint32_t r = auth_decode_rune(t, i, &w);
+        uint32_t r = utf8_decode(t, i, &w);
         if (!cli_js_space(r) && r != '-') {
             char ch = t.ptr[i];
             buf_put(out, w == 1 && ch >= 'a' && ch <= 'z' ? (str){&(char){(char)(ch - 'a' + 'A')}, 1}
@@ -584,7 +584,7 @@ STATUS static enum status cli_token(size_t bytes, struct buf *out, struct error 
     if (auth_random(random, bytes, err) != status_ok) {
         return status_failed;
     }
-    auth_base64(out, random, bytes, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)random, bytes});
     memset(random, 0, sizeof random);
     return status_ok;
 }
@@ -981,13 +981,11 @@ static void cli_page(struct auth_cli_device *d, const struct cli_page *p, struct
     }
     if (grant) {
         const struct auth_rec_cli_grant *g = &p->f->rec;
-        int64_t year = 0;
-        int month = 0, day = 0, hour = 0, minute = 0, second = 0;
-        auth_civil(g->expires_ms / 1000, &year, &month, &day, &hour, &minute, &second);
-        buf_format(&body, "<div class=\"admin-card\">\n          <div class=\"admin-head\">\n"
-                          "            <span class=\"email\">Requester</span>\n"
-                          "            <span class=\"since\">%02d:%02d UTC</span>\n          </div>\n"
-                          "          <div class=\"admin-grid\">", hour, minute);
+        buf_put(&body, STR("<div class=\"admin-card\">\n          <div class=\"admin-head\">\n"
+                           "            <span class=\"email\">Requester</span>\n"
+                           "            <span class=\"since\">"));
+        date_format(&body, date_of_ms(g->expires_ms), "15:04");
+        buf_put(&body, STR(" UTC</span>\n          </div>\n          <div class=\"admin-grid\">"));
         cli_page_row(&body, "Where", buf_str(&m.where), true);
         cli_page_row(&body, "Intended use", buf_str(&m.intended), true);
         cli_page_row(&body, "Misc identifier", buf_str(&m.misc), false);

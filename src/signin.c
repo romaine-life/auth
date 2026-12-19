@@ -23,7 +23,6 @@
 // (no app takes them until an admin approves them), with no photo: nothing reads one.
 #include <string.h>
 
-#include <psa/crypto.h>
 #include <serve.h>
 #include <yyjson.h>
 
@@ -163,7 +162,7 @@ STATUS static enum status signin_random(struct buf *out, struct error *err) {
     if (auth_random(bytes, sizeof bytes, err) != status_ok) {
         return status_failed;
     }
-    auth_base64(out, bytes, sizeof bytes, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)bytes, sizeof bytes});
     memset(bytes, 0, sizeof bytes);
     return status_ok;
 }

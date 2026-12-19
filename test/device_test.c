@@ -142,8 +142,8 @@ static void machine_key_new(struct machine_key *k) {
     (void)psa_export_public_key(k->id, point, sizeof point, &len);
     buf_init(&k->x, alloc_heap());
     buf_init(&k->y, alloc_heap());
-    auth_base64_put(&k->x, (str){(const char *)&point[1], 32}, true);
-    auth_base64_put(&k->y, (str){(const char *)&point[33], 32}, true);
+    base64_encode(&k->x, base64_url_raw, (str){(const char *)&point[1], 32});
+    base64_encode(&k->y, base64_url_raw, (str){(const char *)&point[33], 32});
 }
 
 static void machine_key_drop(struct machine_key *k) {
@@ -188,15 +188,15 @@ static void assertion_make(const struct machine_key *k, str device, const struct
                a->request_hash != nullptr ? a->request_hash : "", a->request_hash != nullptr ? "\"" : "");
     buf_drop(&sub);
     buf_init(out, alloc_heap());
-    auth_base64_put(out, buf_str(&header), true);
+    base64_encode(out, base64_url_raw, buf_str(&header));
     buf_put_byte(out, '.');
-    auth_base64_put(out, buf_str(&payload), true);
+    base64_encode(out, base64_url_raw, buf_str(&payload));
     uint8_t sig[64];
     size_t len = 0;
     (void)psa_sign_message(k->id, PSA_ALG_ECDSA(PSA_ALG_SHA_256), (const uint8_t *)out->ptr, out->len, sig, sizeof sig,
                            &len);
     buf_put_byte(out, '.');
-    auth_base64_put(out, (str){(const char *)sig, len}, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)sig, len});
     buf_drop(&payload);
     buf_drop(&header);
 }
@@ -807,7 +807,7 @@ TEST(a_granted_machine_gets_a_certificate_for_its_login) {
     CHECK_EQ(ssh_world_cert_read(buf_str(&cert), &user, &wire, &why), status_ok);
     struct buf der;
     buf_init(&der, alloc_heap());
-    CHECK(auth_base64_decode(str_slice(buf_str(&cert), str_find(buf_str(&cert), STR(" ")) + 1, SIZE_MAX), false, &der));
+    CHECK(base64_decode(&der, base64_standard, str_slice(buf_str(&cert), str_find(buf_str(&cert), STR(" ")) + 1, SIZE_MAX)));
     struct buf key_id;
     buf_init(&key_id, alloc_heap());
     buf_format(&key_id, "device:u1/nelsonpc/%.*s", (int)id.len, id.ptr);
@@ -1969,4 +1969,132 @@ TEST(a_vouched_owner_is_no_person_here) {
     lang_clear(alloc_heap(), &auth_rec_user_desc, &u);
     machine_key_drop(&k);
     adopt_close(&a);
+}
+
+// ---- a status request held open (?wait=N) until a decision tells it, or the wait ends
+
+// One request with a method, a path and a query of its own.
+static void ask(struct world *w, enum auth_device_route route, const char *method, str path, str query,
+                str authorization, str body, struct reply *r) {
+    struct auth_server_answer a = {};
+    buf_init(&a.body, alloc_heap());
+    struct auth_server_request req = {
+        .method = str_from(method), .path = path, .query = query, .authorization = authorization, .body = body};
+    auth_devices_answer(w->devices, route, &req, &a);
+    r->status = a.status;
+    r->body = a.body;
+    r->www_authenticate = a.www_authenticate;
+}
+
+// An administrator approving a request from the page, a little after the status request is held.
+struct decider {
+    struct world *w;
+    str page;
+    str bearer;
+    uint16_t status;
+};
+
+static void decide_later(void *arg) {
+    struct decider *d = arg;
+    struct retry_stop *never = retry_stop_new();
+    (void)retry_pause(never, 200);
+    retry_stop_free(never);
+    struct reply r;
+    ask(d->w, auth_device_azure_page, "POST", d->page, STR(""), d->bearer, STR("decision=approve"), &r);
+    d->status = r.status;
+    buf_drop(&r.body);
+}
+
+TEST(a_status_held_open_answers_once_decided_or_once_its_wait_ends) {
+    struct world w;
+    world_open(&w, "held", STR(""));
+    // The approval pages take a session or an administrator's token: the world's devices with sessions.
+    struct auth_sessions *sessions =
+        auth_sessions_new(&(struct auth_sessions_options){.store = w.store, .signer = w.signer, .log = quiet});
+    auth_devices_free(w.devices);
+    w.devices = auth_devices_new(&(struct auth_devices_options){
+        .store = w.store, .signer = w.signer, .users = w.users, .sessions = sessions, .log = quiet});
+    auth_devices_set_clock(w.devices, test_clock, nullptr);
+    put_user(&w, "u1", "admin", "{}");
+    struct machine_key k;
+    machine_key_new(&k);
+    struct buf device;
+    CHECK_EQ(enroll(&w, &k, "nelsonpc", &device), 200U);
+    struct reply r;
+    test_now += 5;
+    token(&w, &k, buf_str(&device), "machine", &fresh, &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf machine;
+    buf_init(&machine, alloc_heap());
+    struct buf jwt;
+    buf_init(&jwt, alloc_heap());
+    member(&r, "token", &jwt);
+    buf_drop(&r.body);
+    buf_format(&machine, "Bearer %.*s", (int)jwt.len, jwt.ptr);
+
+    ask(&w, auth_device_azure_request, "POST", STR("/api/azure-access/requests"), STR(""), buf_str(&machine),
+        STR("{\"minutes\":30,\"reason\":\"a test\"}"), &r);
+    CHECK_EQ(r.status, 200U);
+    struct buf id;
+    buf_init(&id, alloc_heap());
+    member(&r, "id", &id);
+    buf_drop(&r.body);
+    struct buf path;
+    buf_init(&path, alloc_heap());
+    buf_format(&path, "/api/azure-access/requests/%.*s", (int)id.len, id.ptr);
+    struct buf status;
+    buf_init(&status, alloc_heap());
+
+    // Undecided: held for the wait, then answered as it stands.
+    uint64_t start = platform_timer_ms();
+    ask(&w, auth_device_azure_status, "GET", buf_str(&path), STR("wait=0.3"), buf_str(&machine), STR(""), &r);
+    uint64_t held = platform_timer_ms() - start;
+    CHECK_EQ(r.status, 200U);
+    member(&r, "status", &status);
+    CHECK_STR_EQ(buf_str(&status), STR("pending"));
+    CHECK(held >= 250);
+    buf_drop(&r.body);
+    // No wait: answered at once.
+    ask(&w, auth_device_azure_status, "GET", buf_str(&path), STR(""), buf_str(&machine), STR(""), &r);
+    CHECK_EQ(r.status, 200U);
+    buf_drop(&r.body);
+
+    // Decided while held: answered then, long before its 20 s.
+    struct buf admin;
+    user_token(&w, "admin", nullptr, 0, &admin);
+    struct buf page;
+    buf_init(&page, alloc_heap());
+    buf_format(&page, "/azure-access/%.*s", (int)id.len, id.ptr);
+    struct decider d = {.w = &w, .page = buf_str(&page), .bearer = buf_str(&admin)};
+    struct platform_thread *t = nullptr;
+    struct error err;
+    CHECK(platform_thread_start(decide_later, &d, 0, "decider", &t, &err) == status_ok);
+    start = platform_timer_ms();
+    ask(&w, auth_device_azure_status, "GET", buf_str(&path), STR("wait=20"), buf_str(&machine), STR(""), &r);
+    held = platform_timer_ms() - start;
+    platform_thread_join(t);
+    CHECK_EQ(d.status, 200U);
+    CHECK_EQ(r.status, 200U);
+    member(&r, "status", &status);
+    CHECK_STR_EQ(buf_str(&status), STR("approved"));
+    CHECK(held < 10000);
+    buf_drop(&r.body);
+
+    // Another machine's request, or none: 404 at once, not held.
+    ask(&w, auth_device_azure_status, "GET", STR("/api/azure-access/requests/aza_none"), STR("wait=20"),
+        buf_str(&machine), STR(""), &r);
+    CHECK_EQ(r.status, 404U);
+    buf_drop(&r.body);
+
+    buf_drop(&page);
+    buf_drop(&admin);
+    buf_drop(&status);
+    buf_drop(&path);
+    buf_drop(&id);
+    buf_drop(&jwt);
+    buf_drop(&machine);
+    buf_drop(&device);
+    machine_key_drop(&k);
+    world_close(&w);
+    auth_sessions_free(sessions);
 }

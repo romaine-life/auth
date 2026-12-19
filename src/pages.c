@@ -285,13 +285,7 @@ static const struct {
 
 // t (Unix ms) as YYYY-MM-DD, with " HH:MM" when time.
 static void pages_date(struct buf *out, int64_t ms, bool time) {
-    int64_t year = 0;
-    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    auth_civil(ms / 1000, &year, &month, &day, &hour, &minute, &second);
-    buf_format(out, "%04lld-%02d-%02d", (long long)year, month, day);
-    if (time) {
-        buf_format(out, " %02d:%02d", hour, minute);
-    }
+    date_format(out, date_of_ms(ms), time ? "2006-01-02 15:04" : DATE_DAY);
 }
 
 // The dashboard's accounts, as rows; the first is the primary.
@@ -475,9 +469,9 @@ static void pages_fake_jwt(str claims, struct buf *out) {
     struct buf jwt;
     buf_init(&jwt, alloc_heap());
     const str header = STR("{\"alg\":\"RS256\",\"typ\":\"JWT\"}");
-    auth_base64(&jwt, (const uint8_t *)header.ptr, header.len, true);
+    base64_encode(&jwt, base64_url_raw, header);
     buf_put_byte(&jwt, '.');
-    auth_base64(&jwt, (const uint8_t *)claims.ptr, claims.len, true);
+    base64_encode(&jwt, base64_url_raw, claims);
     buf_put(&jwt, STR(".qV1F9b7yK3v2hN8r5sP1xZmL0aW3oI4cT6gQ7B8nE2dM_Y9jK1pR4sV8tU3wX5yA0bC2eF7gH9iJ"));
     str rest = buf_str(&jwt);
     while (rest.len >= 64) {
@@ -560,10 +554,7 @@ static void pages_dashboard(struct auth_pages *p, const struct auth_signed_in *i
     yyjson_doc_free(doc);
 
     pages_nexus_id(u->name, buf_str(&in->user), &nexus_id);
-    int64_t year = 0;
-    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    auth_civil(u->created_ms / 1000, &year, &month, &day, &hour, &minute, &second);
-    buf_format(&nexus_inc, "%02d·%02d·%04lld", day, month, (long long)year);
+    date_format(&nexus_inc, date_of_ms(u->created_ms), "02·01·2006");
 
     struct pages_accounts accounts = {.user = buf_str(&in->user)};
     buf_init(&accounts.rows, alloc_heap());

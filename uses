@@ -6,6 +6,8 @@ ix/base
 ix/auth-client
 # version answers with the release.
 ix/buildinfo
+# The waits for a decision held open, and for the sign-in's callback.
+ix/retry
 # The flags, read as Go's flag package reads them, and auth's answers read as JSON.
 ix/decl
 # The sign-in page opened in the person's browser through the world, and the store's records'

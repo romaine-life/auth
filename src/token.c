@@ -6,27 +6,6 @@
 #include <psa/crypto.h>
 #include <yyjson.h>
 
-// ---- base64url, in its one spelling
-
-bool auth_base64url_strict(str in, struct buf *out) {
-    size_t start = out->len;
-    if (!auth_base64_decode(in, true, out)) {
-        // The lenient decoder can leave what it read before the bad character.
-        out->len = start;
-        return false;
-    }
-    // Written back, it must be the same text: no stray bits after the last character.
-    struct buf again;
-    buf_init(&again, alloc_heap());
-    auth_base64_put(&again, str_slice(buf_str(out), start, SIZE_MAX), true);
-    bool same = str_eq(buf_str(&again), in);
-    buf_drop(&again);
-    if (!same) {
-        out->len = start;
-    }
-    return same;
-}
-
 // ---- yyjson over the heap
 
 static void *token_json_malloc(void *ctx, size_t size) {
@@ -329,8 +308,8 @@ STATUS static enum status token_keyset_read(str jwks, struct token_keyset *out, 
         buf_clear(&a);
         buf_clear(&b);
         if (str_eq(kty, STR("RSA")) && (alg.len == 0 || str_eq(alg, STR("RS256")))) {
-            if (!auth_base64url_strict(token_json_str(yyjson_obj_get(jwk, "n")), &a) ||
-                !auth_base64url_strict(token_json_str(yyjson_obj_get(jwk, "e")), &b) || a.len < 256 ||
+            if (!base64_decode(&a, base64_url_raw, token_json_str(yyjson_obj_get(jwk, "n"))) ||
+                !base64_decode(&b, base64_url_raw, token_json_str(yyjson_obj_get(jwk, "e"))) || a.len < 256 ||
                 b.len == 0) {
                 continue; // under 2048 bits, or not RSA's numbers
             }
@@ -340,8 +319,8 @@ STATUS static enum status token_keyset_read(str jwks, struct token_keyset *out, 
             buf_put(&key->kid, token_json_str(yyjson_obj_get(jwk, "kid")));
         } else if (str_eq(kty, STR("EC")) && str_eq(token_json_str(yyjson_obj_get(jwk, "crv")), STR("P-256")) &&
                    (alg.len == 0 || str_eq(alg, STR("ES256")))) {
-            if (!auth_base64url_strict(token_json_str(yyjson_obj_get(jwk, "x")), &a) ||
-                !auth_base64url_strict(token_json_str(yyjson_obj_get(jwk, "y")), &b) || a.len != 32 ||
+            if (!base64_decode(&a, base64_url_raw, token_json_str(yyjson_obj_get(jwk, "x"))) ||
+                !base64_decode(&b, base64_url_raw, token_json_str(yyjson_obj_get(jwk, "y"))) || a.len != 32 ||
                 b.len != 32) {
                 continue;
             }
@@ -748,9 +727,9 @@ STATUS enum status auth_trust_check_why(struct auth_trust *t, str jwt, struct au
     buf_init(&j.sig, alloc_heap());
     buf_init(&j.key, alloc_heap());
     enum status st = status_failed;
-    if (!auth_base64url_strict(str_slice(jwt, 0, dot1), &j.header) ||
-        !auth_base64url_strict(str_slice(rest, 0, dot2), &j.payload) ||
-        !auth_base64url_strict(signature, &j.sig)) {
+    if (!base64_decode(&j.header, base64_url_raw, str_slice(jwt, 0, dot1)) ||
+        !base64_decode(&j.payload, base64_url_raw, str_slice(rest, 0, dot2)) ||
+        !base64_decode(&j.sig, base64_url_raw, signature)) {
         error_set(err, "the token's parts aren't base64url");
     } else {
         st = token_check_parts(t, &j, str_slice(jwt, 0, dot1 + 1 + dot2), out, err);

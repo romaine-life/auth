@@ -7,7 +7,6 @@
 #include <language.h>
 #include <platform.h>
 #include <platform/process.h>
-#include <psa/crypto.h>
 
 #include "auth_internal.h"
 
@@ -295,7 +294,23 @@ struct client_callback {
     struct platform_mutex lock;
     struct buf code; // under lock
     atomic_bool have_code;
+    struct retry_ready *got;        // told once have_code is set, and once the sign-in's time ends
+    struct netclient_cancel *ctx;   // the sign-in's time
+    struct netclient_cancel *watch; // ctx's, cancelled too once the wait is over
 };
+
+// Whether the wait for the callback is over: a code came, or the sign-in's time ended.
+static bool client_code_or_end(void *arg) {
+    struct client_callback *cb = arg;
+    return atomic_load(&cb->have_code) || netclient_cancel_ended(cb->ctx) != netclient_ended_not;
+}
+
+// Tells the wait once the sign-in's time ends (a timeout, a Ctrl-C), or the wait is over.
+static void client_watch_end(void *arg) {
+    struct client_callback *cb = arg;
+    (void)netclient_cancel_wait(cb->watch);
+    retry_ready_tell(cb->got);
+}
 
 // One request to the callback server, as Go's mux and handler answered it, on the server's thread
 // for its connection.
@@ -313,6 +328,9 @@ static void client_callback_handle(void *ctx, struct serve_request *req) {
         atomic_store(&cb->have_code, true);
     }
     platform_mutex_unlock(&cb->lock);
+    if (status == 200) {
+        retry_ready_tell(cb->got);
+    }
     buf_drop(&code);
     // Go's http.Error sets nosniff; its 200 doesn't.
     struct serve_field nosniff = {STR("X-Content-Type-Options"), STR("nosniff")};
@@ -326,7 +344,7 @@ STATUS static enum status client_random_text(struct buf *out, struct error *err)
     if (platform_random(b, sizeof b, err) != status_ok) {
         return status_failed;
     }
-    auth_base64(out, b, sizeof b, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)b, sizeof b});
     return status_ok;
 }
 
@@ -347,24 +365,15 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
     buf_init(&cb->code, alloc_heap());
     platform_mutex_init(&cb->lock);
     atomic_init(&cb->have_code, false);
+    cb->got = retry_ready_new();
+    cb->ctx = ctx;
     bool listening = false;
     enum status st = status_failed;
     if (client_random_text(&verifier, err) != status_ok || client_random_text(&cb->state, err) != status_ok) {
         goto done;
     }
-    struct error crypto_err;
-    if (netclient_crypto_start(&crypto_err) != status_ok) {
-        error_set(err, "%s", crypto_err.text);
-        goto done;
-    }
-    uint8_t digest[32];
-    size_t digest_len = 0;
-    if (psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)verifier.ptr, verifier.len, digest, sizeof digest,
-                         &digest_len) != PSA_SUCCESS) {
-        error_set(err, "hashing the sign-in verifier failed");
-        goto done;
-    }
-    auth_base64(&challenge, digest, sizeof digest, true);
+    struct sha256_digest digest = sha256_str(buf_str(&verifier));
+    base64_encode(&challenge, base64_url_raw, (str){(const char *)digest.bytes, sizeof digest.bytes});
     // The first free of 8723..8782, with Go's ReadHeaderTimeout of five seconds for the request
     // and as long to write the answer.
     // Its door (doors.h) holds the ports.
@@ -391,12 +400,20 @@ enum status auth_human_login(struct authclient_credentials *c, struct error *err
         error_set(err, "cannot open the personal sign-in browser");
         goto done;
     }
-    while (!atomic_load(&cb->have_code)) {
-        if (netclient_cancel_ended(ctx) != netclient_ended_not) {
-            error_set(err, "personal sign-in timed out");
-            goto done;
-        }
-        (void)netclient_cancel_sleep(ctx, 50);
+    cb->watch = netclient_cancel_child(ctx);
+    struct platform_thread *watcher = nullptr;
+    struct error werr;
+    bool watching = platform_thread_start(client_watch_end, cb, 0, "auth-signin-wait", &watcher, &werr) == status_ok;
+    struct error waited; // its end is ctx's, told by the watcher
+    (void)retry_ready_wait(cb->got, STR("the sign-in's callback"), 180'000, nullptr, client_code_or_end, cb, &waited);
+    netclient_cancel_cancel(cb->watch);
+    if (watching) {
+        platform_thread_join(watcher);
+    }
+    netclient_cancel_unref(cb->watch);
+    if (!atomic_load(&cb->have_code)) {
+        error_set(err, "personal sign-in timed out");
+        goto done;
     }
     struct buf body;
     buf_init(&body, alloc_heap());
@@ -449,6 +466,7 @@ done:
         authclient_credentials_drop(c);
         authclient_credentials_init(c);
     }
+    retry_ready_free(cb->got);
     platform_mutex_finish(&cb->lock);
     buf_drop(&cb->state);
     buf_drop(&cb->code);

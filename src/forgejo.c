@@ -375,7 +375,7 @@ static void forgejo_read_claims(struct forgejo_call *c, str jwt) {
     buf_init(&json, alloc_heap());
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
-    yyjson_doc *doc = auth_base64_decode(payload, true, &json)
+    yyjson_doc *doc = base64_decode(&json, base64_url_raw, payload)
                           ? yyjson_read_opts((char *)json.ptr, json.len, YYJSON_READ_NOFLAG, &alc, nullptr)
                           : nullptr;
     yyjson_val *root = doc != nullptr ? yyjson_doc_get_root(doc) : nullptr;

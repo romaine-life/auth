@@ -18,7 +18,6 @@
 
 #include <authclient.h>
 #include <netclient.h>
-#include <psa/crypto.h>
 #include <serve.h>
 #include <yyjson.h>
 
@@ -331,7 +330,7 @@ STATUS static enum status approval_new_id(struct auth_device_call *c, const char
         return auth_device_internal(c);
     }
     buf_put(out, str_from(prefix));
-    auth_base64_put(out, (str){(const char *)random, bytes}, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)random, bytes});
     return status_ok;
 }
 
@@ -393,29 +392,20 @@ static uint64_t approval_wait_ms(const struct auth_device_call *c) {
     return s >= (double)APPROVAL_WAIT_MAX_S ? (uint64_t)APPROVAL_WAIT_MAX_S * 1000 : (uint64_t)(s * 1000);
 }
 
-// Waits for any decision, at most ms; how many have been made goes in *seen and is waited past.
-static void approval_wait_decision(struct auth_devices *d, uint64_t *seen, uint64_t ms) {
-    platform_mutex_lock(&d->decided_lock);
-    if (d->decisions == *seen) {
-        (void)platform_cond_wait_ms(&d->decided, &d->decided_lock, ms);
-    }
-    *seen = d->decisions;
-    platform_mutex_unlock(&d->decided_lock);
-}
-
-static uint64_t approval_decisions(struct auth_devices *d) {
-    platform_mutex_lock(&d->decided_lock);
-    uint64_t n = d->decisions;
-    platform_mutex_unlock(&d->decided_lock);
-    return n;
-}
-
 // Wakes every status request held open: one of theirs may be the one decided.
 static void approval_notify(struct auth_devices *d) {
-    platform_mutex_lock(&d->decided_lock);
-    d->decisions++;
-    platform_cond_broadcast(&d->decided);
-    platform_mutex_unlock(&d->decided_lock);
+    retry_ready_tell(d->decided);
+}
+
+// A status request held open (?wait=N): settled says, from the store, whether to answer now, at once
+// and again after each decision, until the wait ends. Its last reading is the answer.
+static void approval_hold(struct auth_device_call *c, uint64_t wait_ms, retry_check_fn *settled, void *look) {
+    if (wait_ms == 0) {
+        (void)settled(look);
+        return;
+    }
+    struct error waited; // the wait's end is no failure: the request is answered as it stands
+    (void)retry_ready_wait(c->d->decided, STR("a decision"), wait_ms, nullptr, settled, look, &waited);
 }
 
 // ---- Azure access and break-glass grants
@@ -606,6 +596,36 @@ STATUS static enum status approval_grant_request(struct auth_device_call *c, enu
     return st;
 }
 
+// A grant's request as it stands: whether it is no longer pending, or can't be answered (st).
+struct approval_grant_look {
+    struct auth_device_call *c;
+    enum auth_record r;
+    str id;
+    str subject; // the machine asking, which must be the one that asked
+    struct auth_rec_access_grant *g;
+    bool first;
+    enum status st;
+};
+
+static bool approval_grant_settled(void *ctx) {
+    struct approval_grant_look *l = ctx;
+    struct auth_device_call *c = l->c;
+    lang_clear(alloc_heap(), &auth_rec_access_grant_desc, l->g);
+    uint64_t version = 0;
+    bool found = false;
+    if (auth_store_get(c->d->store, l->r, l->id, l->g, &version, &found, &c->err) != status_ok) {
+        l->st = auth_device_internal(c);
+        return true;
+    }
+    if (l->first && (!found || !str_eq(l->g->machine_subject, l->subject))) {
+        error_set(&c->err, "no such request from this machine");
+        l->st = auth_device_refuse(c, 404, "not_found");
+        return true;
+    }
+    l->first = false;
+    return !str_eq(approval_status(l->g, c->now), STR("pending"));
+}
+
 // GET /api/azure-access/requests/<id> and /api/break-glass/requests/<id>, held open with ?wait=N
 // while it is pending, until it is decided or the wait ends.
 STATUS static enum status approval_grant_status(struct auth_device_call *c, enum auth_record r) {
@@ -616,29 +636,13 @@ STATUS static enum status approval_grant_status(struct auth_device_call *c, enum
     buf_init(&m.subject, alloc_heap());
     buf_init(&m.device, alloc_heap());
     str id = approval_path_id(c);
-    uint64_t wait_ms = approval_wait_ms(c);
-    uint64_t deadline = platform_timer_ms() + wait_ms;
-    uint64_t seen = approval_decisions(c->d);
     struct auth_rec_access_grant g = {};
+    struct approval_grant_look look = {.c = c, .r = r, .id = id, .g = &g, .first = true};
     enum status st = approval_machine(c, &m);
-    for (bool first = true; st == status_ok; first = false) {
-        lang_clear(alloc_heap(), &auth_rec_access_grant_desc, &g);
-        uint64_t version = 0;
-        bool found = false;
-        if (auth_store_get(c->d->store, r, id, &g, &version, &found, &c->err) != status_ok) {
-            st = auth_device_internal(c);
-            break;
-        }
-        if (first && (!found || !str_eq(g.machine_subject, buf_str(&m.subject)))) {
-            error_set(&c->err, "no such request from this machine");
-            st = auth_device_refuse(c, 404, "not_found");
-            break;
-        }
-        uint64_t now = platform_timer_ms();
-        if (!str_eq(approval_status(&g, c->now), STR("pending")) || now >= deadline) {
-            break;
-        }
-        approval_wait_decision(c->d, &seen, deadline - now);
+    if (st == status_ok) {
+        look.subject = buf_str(&m.subject);
+        approval_hold(c, approval_wait_ms(c), approval_grant_settled, &look);
+        st = look.st;
     }
     if (st == status_ok) {
         approval_grant_json(c, r, id, &g, &c->out->body);
@@ -961,6 +965,37 @@ static void approval_agent_json(struct auth_device_call *c, str id, const struct
     auth_json_end(&j);
 }
 
+// An agent device's request as it stands, as a grant's (approval_grant_look).
+struct approval_agent_look {
+    struct auth_device_call *c;
+    str id;
+    str subject;
+    struct auth_rec_agent_device_request *q;
+    bool first;
+    enum status st;
+};
+
+static bool approval_agent_settled(void *ctx) {
+    struct approval_agent_look *l = ctx;
+    struct auth_device_call *c = l->c;
+    lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, l->q);
+    uint64_t version = 0;
+    bool found = false;
+    if (approval_id_ok(l->id, "adr_") &&
+        auth_store_get(c->d->store, auth_record_agent_device_request, l->id, l->q, &version, &found, &c->err) !=
+            status_ok) {
+        l->st = auth_device_internal(c);
+        return true;
+    }
+    if (l->first && (!found || !str_eq(l->q->machine_subject, l->subject))) {
+        error_set(&c->err, "no such request from this machine");
+        l->st = auth_device_refuse(c, 404, "not_found");
+        return true;
+    }
+    l->first = false;
+    return !str_eq(approval_agent_status(l->q, c->now), STR("pending"));
+}
+
 // GET /api/agent-devices/requests/<id>, held open as a grant's is.
 STATUS static enum status approval_agent_status_route(struct auth_device_call *c) {
     c->refused = "agent device request refused";
@@ -969,31 +1004,13 @@ STATUS static enum status approval_agent_status_route(struct auth_device_call *c
     buf_init(&m.subject, alloc_heap());
     buf_init(&m.device, alloc_heap());
     str id = approval_path_id(c);
-    uint64_t wait_ms = approval_wait_ms(c);
-    uint64_t deadline = platform_timer_ms() + wait_ms;
-    uint64_t seen = approval_decisions(c->d);
     struct auth_rec_agent_device_request q = {};
+    struct approval_agent_look look = {.c = c, .id = id, .q = &q, .first = true};
     enum status st = approval_machine(c, &m);
-    for (bool first = true; st == status_ok; first = false) {
-        lang_clear(alloc_heap(), &auth_rec_agent_device_request_desc, &q);
-        uint64_t version = 0;
-        bool found = false;
-        if (approval_id_ok(id, "adr_") &&
-            auth_store_get(c->d->store, auth_record_agent_device_request, id, &q, &version, &found, &c->err) !=
-                status_ok) {
-            st = auth_device_internal(c);
-            break;
-        }
-        if (first && (!found || !str_eq(q.machine_subject, buf_str(&m.subject)))) {
-            error_set(&c->err, "no such request from this machine");
-            st = auth_device_refuse(c, 404, "not_found");
-            break;
-        }
-        uint64_t now = platform_timer_ms();
-        if (!str_eq(approval_agent_status(&q, c->now), STR("pending")) || now >= deadline) {
-            break;
-        }
-        approval_wait_decision(c->d, &seen, deadline - now);
+    if (st == status_ok) {
+        look.subject = buf_str(&m.subject);
+        approval_hold(c, approval_wait_ms(c), approval_agent_settled, &look);
+        st = look.st;
     }
     if (st == status_ok) {
         approval_agent_json(c, id, &q, &c->out->body);
@@ -1008,25 +1025,13 @@ STATUS static enum status approval_agent_status_route(struct auth_device_call *c
 
 // The hex SHA-256 of a request's fields as Go marshals a map of strings (sorted keys): what an
 // approver's assertion carries as request_hash, written by the client's own code.
-STATUS static enum status approval_hash(struct auth_device_call *c, const struct authclient_fields *fields,
-                                        struct buf *out) {
+static void approval_hash(const struct authclient_fields *fields, struct buf *out) {
     struct buf json;
     buf_init(&json, alloc_heap());
     authclient_fields_json(fields, &json);
-    uint8_t digest[32];
-    size_t len = 0;
-    enum status st = status_ok;
-    if (netclient_crypto_start(&c->err) != status_ok ||
-        psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len) !=
-            PSA_SUCCESS) {
-        error_set(&c->err, "the request couldn't be hashed");
-        st = auth_device_internal(c);
-    }
-    for (size_t i = 0; st == status_ok && i < len; i++) {
-        buf_format(out, "%02x", digest[i]);
-    }
+    struct sha256_digest d = sha256_str(buf_str(&json));
+    hex_encode(out, (str){(const char *)d.bytes, sizeof d.bytes});
     buf_drop(&json);
-    return st;
 }
 
 // The approver: the assertion's device, one on the approver list under its own name, whose sponsor
@@ -1250,7 +1255,7 @@ STATUS static enum status approval_decide(struct auth_device_call *c) {
         authclient_fields_set(&fields, STR("decision"), decision);
         authclient_fields_set(&fields, STR("id"), id);
         authclient_fields_set(&fields, STR("kind"), kind);
-        st = approval_hash(c, &fields, &hash);
+        approval_hash(&fields, &hash);
         authclient_fields_drop(&fields);
     }
     struct auth_rec_device dev = {};
@@ -1351,7 +1356,7 @@ STATUS static enum status approval_give(struct auth_device_call *c) {
         authclient_fields_set(&fields, STR("kind"), STR("break-glass"));
         authclient_fields_set(&fields, STR("minutes"), buf_str(&mins));
         authclient_fields_set(&fields, STR("session"), buf_str(&session));
-        st = approval_hash(c, &fields, &hash);
+        approval_hash(&fields, &hash);
         authclient_fields_drop(&fields);
     }
     struct auth_rec_device dev = {};
@@ -1459,10 +1464,8 @@ static void approval_page_text(struct auth_device_call *c, uint16_t status, str 
 
 // A time as "HH:MM UTC".
 static void approval_hhmm(struct buf *out, int64_t ms) {
-    int64_t year = 0;
-    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    auth_civil(ms / 1000, &year, &month, &day, &hour, &minute, &second);
-    buf_format(out, "%02d:%02d UTC", hour, minute);
+    date_format(out, date_of_ms(ms), "15:04");
+    buf_put(out, STR(" UTC"));
 }
 
 static void approval_row(struct buf *grid, const char *label, str value) {
@@ -1752,11 +1755,9 @@ static void approval_thumbprint(str jwk, struct buf *out) {
         auth_json_str(&j, members[i], auth_device_json_str(yyjson_obj_get(root, members[i])));
     }
     auth_json_end(&j);
-    uint8_t digest[32];
-    size_t len = 0;
-    if (yyjson_is_obj(root) && psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest,
-                                                sizeof digest, &len) == PSA_SUCCESS) {
-        auth_base64(out, digest, len, true);
+    if (yyjson_is_obj(root)) {
+        struct sha256_digest d = sha256_str(buf_str(&json));
+        base64_encode(out, base64_url_raw, (str){(const char *)d.bytes, sizeof d.bytes});
     }
     buf_drop(&json);
     yyjson_doc_free(doc);

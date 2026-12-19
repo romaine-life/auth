@@ -717,7 +717,7 @@ void auth_cluster_session(str flagged, str from_env, struct buf *out) {
 void auth_exec_credential(const struct auth_cluster_token *t, struct buf *out) {
     struct buf expiry;
     buf_init(&expiry, alloc_heap());
-    auth_rfc3339(&expiry, t->expires_at);
+    date_format(&expiry, (struct date_moment){.unix = t->expires_at}, DATE_RFC3339);
     struct buf status;
     buf_init(&status, alloc_heap());
     struct auth_json s;

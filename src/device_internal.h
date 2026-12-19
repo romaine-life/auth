@@ -39,13 +39,11 @@ struct auth_devices {
     size_t cap;
     // The approval routes (approvals.c): where decide's and give's assertions are addressed, the
     // devices that may sign them (id, then name, each ending in a NUL), and a decision's signal to
-    // the status requests held open: decisions counts them, under decided_lock.
+    // the status requests held open (retry_ready_tell).
     struct buf decide_url;
     struct buf give_url;
     struct buf approvers;
-    struct platform_mutex decided_lock;
-    struct platform_cond decided;
-    uint64_t decisions;
+    struct retry_ready *decided;
 };
 
 struct auth_device_call {

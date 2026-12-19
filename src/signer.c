@@ -95,21 +95,13 @@ STATUS static enum status signer_make(str issuer, psa_key_id_t key, struct auth_
     struct buf thumb;
     buf_init(&thumb, alloc_heap());
     buf_put(&thumb, STR("{\"e\":\""));
-    auth_base64_put(&thumb, buf_str(&s->e), true);
+    base64_encode(&thumb, base64_url_raw, buf_str(&s->e));
     buf_put(&thumb, STR("\",\"kty\":\"RSA\",\"n\":\""));
-    auth_base64_put(&thumb, buf_str(&s->n), true);
+    base64_encode(&thumb, base64_url_raw, buf_str(&s->n));
     buf_put(&thumb, STR("\"}"));
-    uint8_t digest[32];
-    size_t dlen = 0;
-    psa_status_t st = psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)thumb.ptr, thumb.len, digest, sizeof digest,
-                                       &dlen);
+    struct sha256_digest d = sha256_str(buf_str(&thumb));
     buf_drop(&thumb);
-    if (st != PSA_SUCCESS) {
-        error_set(err, "SHA-256 failed");
-        auth_signer_free(s);
-        return status_failed;
-    }
-    auth_base64_put(&s->kid, (str){(const char *)digest, dlen}, true);
+    base64_encode(&s->kid, base64_url_raw, (str){(const char *)d.bytes, sizeof d.bytes});
     *out = s;
     return status_ok;
 }
@@ -196,7 +188,7 @@ STATUS enum status auth_signer_pem(const struct auth_signer *s, struct buf *out,
     der.len = len;
     struct buf b64;
     buf_init(&b64, alloc_heap());
-    auth_base64_put(&b64, buf_str(&der), false);
+    base64_encode(&b64, base64_standard, buf_str(&der));
     buf_put(out, STR("-----BEGIN RSA PRIVATE KEY-----\n"));
     for (size_t i = 0; i < b64.len; i += 64) {
         buf_put(out, str_slice(buf_str(&b64), i, 64));
@@ -227,9 +219,9 @@ void auth_signer_jwk(const struct auth_signer *s, struct buf *out) {
     buf_put(out, STR("{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":"));
     auth_json_string(out, buf_str(&s->kid));
     buf_put(out, STR(",\"n\":\""));
-    auth_base64_put(out, buf_str(&s->n), true);
+    base64_encode(out, base64_url_raw, buf_str(&s->n));
     buf_put(out, STR("\",\"e\":\""));
-    auth_base64_put(out, buf_str(&s->e), true);
+    base64_encode(out, base64_url_raw, buf_str(&s->e));
     buf_put(out, STR("\"}"));
 }
 
@@ -319,9 +311,7 @@ STATUS enum status auth_signer_sign_json(const struct auth_signer *s, str sub, s
     auth_json_string(&payload, aud);
     buf_format(&payload, ",\"iat\":%lld,\"nbf\":%lld,\"exp\":%lld,\"jti\":\"", (long long)now, (long long)now,
                (long long)(now + ttl_s));
-    for (size_t i = 0; i < sizeof random; i++) {
-        buf_format(&payload, "%02x", random[i]);
-    }
+    hex_encode(&payload, (str){(const char *)random, sizeof random});
     buf_put_byte(&payload, '"');
     for (size_t i = 0; i < count; i++) {
         buf_put_byte(&payload, ',');
@@ -337,9 +327,9 @@ STATUS enum status auth_signer_sign_json(const struct auth_signer *s, str sub, s
     }
     buf_put_byte(&payload, '}');
     size_t start = out->len;
-    auth_base64_put(out, buf_str(&header), true);
+    base64_encode(out, base64_url_raw, buf_str(&header));
     buf_put_byte(out, '.');
-    auth_base64_put(out, buf_str(&payload), true);
+    base64_encode(out, base64_url_raw, buf_str(&payload));
     buf_drop(&payload);
     buf_drop(&header);
     uint8_t sig[PSA_SIGNATURE_MAX_SIZE];
@@ -352,7 +342,7 @@ STATUS enum status auth_signer_sign_json(const struct auth_signer *s, str sub, s
         return status_failed;
     }
     buf_put_byte(out, '.');
-    auth_base64_put(out, (str){(const char *)sig, sig_len}, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)sig, sig_len});
     *exp = now + ttl_s;
     return status_ok;
 }

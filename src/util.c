@@ -60,46 +60,6 @@ enum status auth_fail(struct error *err, str text) {
 
 // --- UTF-8 and Go's spaces -------------------------------------------------------------------------
 
-uint32_t auth_decode_rune(str s, size_t at, size_t *width) {
-    uint8_t c = (uint8_t)s.ptr[at];
-    *width = 1;
-    if (c < 0x80) {
-        return c;
-    }
-    size_t n = 0;
-    uint32_t r = 0;
-    uint8_t lo = 0x80;
-    uint8_t hi = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF) {
-        n = 2;
-        r = c & 0x1Fu;
-    } else if (c >= 0xE0 && c <= 0xEF) {
-        n = 3;
-        r = c & 0x0Fu;
-        lo = c == 0xE0 ? 0xA0 : 0x80;
-        hi = c == 0xED ? 0x9F : 0xBF;
-    } else if (c >= 0xF0 && c <= 0xF4) {
-        n = 4;
-        r = c & 0x07u;
-        lo = c == 0xF0 ? 0x90 : 0x80;
-        hi = c == 0xF4 ? 0x8F : 0xBF;
-    } else {
-        return 0xFFFD;
-    }
-    if (at + n > s.len) {
-        return 0xFFFD;
-    }
-    for (size_t i = 1; i < n; i++) {
-        uint8_t b = (uint8_t)s.ptr[at + i];
-        if (b < (i == 1 ? lo : 0x80) || b > (i == 1 ? hi : 0xBF)) {
-            return 0xFFFD;
-        }
-        r = (r << 6) | (b & 0x3Fu);
-    }
-    *width = n;
-    return r;
-}
-
 // Go's unicode.IsSpace.
 static bool util_is_space(uint32_t r) {
     switch (r) {
@@ -125,25 +85,8 @@ static bool util_is_space(uint32_t r) {
 
 // The width of the space at s[at], or 0 when none starts there.
 static size_t util_space_at(str s, size_t at) {
-    size_t w = 1;
-    uint32_t r = auth_decode_rune(s, at, &w);
-    if (r == 0xFFFD && w == 1) {
-        return 0;
-    }
-    return util_is_space(r) ? w : 0;
-}
-
-void auth_lossy_utf8(str s, struct buf *out) {
-    for (size_t i = 0; i < s.len;) {
-        size_t width = 1;
-        uint32_t r = auth_decode_rune(s, i, &width);
-        if (r == 0xFFFD && width == 1) {
-            buf_put(out, STR("\xEF\xBF\xBD"));
-        } else {
-            buf_put(out, str_slice(s, i, width));
-        }
-        i += width;
-    }
+    size_t w = 0;
+    return util_is_space(utf8_decode(s, at, &w)) ? w : 0;
 }
 
 str auth_trim_space(str s) {
@@ -157,16 +100,11 @@ str auth_trim_space(str s) {
     }
     size_t end = s.len;
     while (end > start) {
-        // The last rune's start: back over continuation bytes, at most three.
-        size_t at = end - 1;
-        while (at > start && end - at < 4 && ((uint8_t)s.ptr[at] & 0xC0) == 0x80) {
-            at--;
-        }
-        size_t w = util_space_at(s, at);
-        if (w == 0 || at + w != end) {
+        size_t w = 0;
+        if (!util_is_space(utf8_decode_last(str_slice(s, start, end - start), end - start, &w))) {
             break;
         }
-        end = at;
+        end -= w;
     }
     return str_slice(s, start, end - start);
 }
@@ -182,7 +120,7 @@ void auth_fields(str s, struct decl_strs *list, struct allocator *a) {
         size_t start = i;
         while (i < s.len && util_space_at(s, i) == 0) {
             size_t rw = 1;
-            (void)auth_decode_rune(s, i, &rw);
+            (void)utf8_decode(s, i, &rw);
             i += rw;
         }
         *DECL_PUSH(*list, a) = str_slice(s, start, i - start);
@@ -227,8 +165,6 @@ void auth_to_lower(struct buf *out, str s) {
 
 // --- Go's net/url ------------------------------------------------------------------------------------
 
-static const char util_upper_hex[] = "0123456789ABCDEF";
-
 static bool util_unreserved(uint8_t b) {
     return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' ||
            b == '.' || b == '~';
@@ -236,8 +172,7 @@ static bool util_unreserved(uint8_t b) {
 
 static void util_percent(struct buf *out, uint8_t b) {
     buf_put_byte(out, '%');
-    buf_put_byte(out, util_upper_hex[b >> 4]);
-    buf_put_byte(out, util_upper_hex[b & 0xF]);
+    hex_encode_upper(out, (str){(const char *)&b, 1});
 }
 
 void auth_query_escape(struct buf *out, str s) {
@@ -264,25 +199,12 @@ void auth_path_escape(struct buf *out, str s) {
     }
 }
 
-static int util_hex_value(char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
 bool auth_query_unescape(str s, struct buf *out) {
     for (size_t i = 0; i < s.len;) {
         char c = s.ptr[i];
         if (c == '%') {
-            int h = i + 1 < s.len ? util_hex_value(s.ptr[i + 1]) : -1;
-            int l = i + 2 < s.len ? util_hex_value(s.ptr[i + 2]) : -1;
+            int h = i + 1 < s.len ? hex_digit_value(s.ptr[i + 1]) : -1;
+            int l = i + 2 < s.len ? hex_digit_value(s.ptr[i + 2]) : -1;
             if (h < 0 || l < 0) {
                 return false;
             }
@@ -302,16 +224,14 @@ bool auth_query_unescape(str s, struct buf *out) {
 // --- Go's %q -----------------------------------------------------------------------------------------
 
 void auth_go_quote(struct buf *out, str s) {
-    static const char hex[] = "0123456789abcdef";
     buf_put_byte(out, '"');
     for (size_t i = 0; i < s.len;) {
         size_t w = 1;
-        uint32_t r = auth_decode_rune(s, i, &w);
+        uint32_t r = utf8_decode(s, i, &w);
         if (r == 0xFFFD && w == 1) {
             uint8_t b = (uint8_t)s.ptr[i];
             buf_put(out, STR("\\x"));
-            buf_put_byte(out, hex[b >> 4]);
-            buf_put_byte(out, hex[b & 0xF]);
+            hex_encode(out, (str){(const char *)&b, 1});
             i++;
             continue;
         }
@@ -346,8 +266,7 @@ void auth_go_quote(struct buf *out, str s) {
         default:
             if (r < 0x20 || r == 0x7F) {
                 buf_put(out, STR("\\x"));
-                buf_put_byte(out, hex[r >> 4]);
-                buf_put_byte(out, hex[r & 0xF]);
+                hex_encode(out, (str){(const char *)&(uint8_t){(uint8_t)r}, 1});
             } else if (r >= 0x80 && r < 0xA0) {
                 buf_format(out, "\\u%04x", (unsigned)r);
             } else {
@@ -362,147 +281,13 @@ void auth_go_quote(struct buf *out, str s) {
 
 // --- Time ------------------------------------------------------------------------------------------
 
-void auth_civil(int64_t t, int64_t *year, int *month, int *day, int *hour, int *minute, int *second) {
-    int64_t days = t / 86400;
-    int64_t rem = t % 86400;
-    if (rem < 0) {
-        rem += 86400;
-        days--;
-    }
-    *hour = (int)(rem / 3600);
-    *minute = (int)(rem % 3600 / 60);
-    *second = (int)(rem % 60);
-    // Howard Hinnant's civil_from_days.
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    int64_t doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    int64_t mp = (5 * doy + 2) / 153;
-    *day = (int)(doy - (153 * mp + 2) / 5 + 1);
-    *month = (int)(mp < 10 ? mp + 3 : mp - 9);
-    *year = yoe + era * 400 + (*month <= 2 ? 1 : 0);
-}
-
 void auth_format_unix(struct buf *out, int64_t t) {
-    int64_t local = t + platform_utc_offset(t);
-    int64_t year = 0;
-    int month = 0;
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    auth_civil(local, &year, &month, &day, &hour, &minute, &second);
-    int h12 = hour % 12;
-    buf_format(out, "%d:%02d %s", h12 == 0 ? 12 : h12, minute, hour < 12 ? "AM" : "PM");
-}
-
-void auth_rfc3339(struct buf *out, int64_t t) {
-    int64_t year = 0;
-    int month = 0;
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    auth_civil(t, &year, &month, &day, &hour, &minute, &second);
-    buf_format(out, "%04lld-%02d-%02dT%02d:%02d:%02dZ", (long long)year, month, day, hour, minute, second);
-}
-
-// --- base64 ------------------------------------------------------------------------------------------
-
-static const char util_b64_std[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static const char util_b64_url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-void auth_base64(struct buf *out, const uint8_t *data, size_t len, bool url) {
-    const char *alphabet = url ? util_b64_url : util_b64_std;
-    size_t i = 0;
-    for (; i + 3 <= len; i += 3) {
-        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
-        buf_put_byte(out, alphabet[(v >> 18) & 63]);
-        buf_put_byte(out, alphabet[(v >> 12) & 63]);
-        buf_put_byte(out, alphabet[(v >> 6) & 63]);
-        buf_put_byte(out, alphabet[v & 63]);
-    }
-    size_t left = len - i;
-    if (left == 0) {
-        return;
-    }
-    uint32_t v = (uint32_t)data[i] << 16;
-    if (left == 2) {
-        v |= (uint32_t)data[i + 1] << 8;
-    }
-    buf_put_byte(out, alphabet[(v >> 18) & 63]);
-    buf_put_byte(out, alphabet[(v >> 12) & 63]);
-    if (left == 2) {
-        buf_put_byte(out, alphabet[(v >> 6) & 63]);
-    }
-    if (!url) {
-        buf_put(out, left == 2 ? STR("=") : STR("=="));
-    }
-}
-
-void auth_base64_put(struct buf *out, str bytes, bool url) {
-    auth_base64(out, (const uint8_t *)bytes.ptr, bytes.len, url);
-}
-
-static int util_b64_value(char c, bool url) {
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    if (c == (url ? '-' : '+')) {
-        return 62;
-    }
-    if (c == (url ? '_' : '/')) {
-        return 63;
-    }
-    return -1;
-}
-
-bool auth_base64_decode(str s, bool url, struct buf *out) {
-    size_t n = s.len;
-    if (!url) {
-        if (n % 4 != 0) {
-            return false;
-        }
-        size_t pad = 0;
-        while (pad < 2 && n > 0 && s.ptr[n - 1] == '=') {
-            n--;
-            pad++;
-        }
-        if (pad > 0 && (n + pad) % 4 != 0) {
-            return false;
-        }
-    }
-    if (n % 4 == 1) {
-        return false;
-    }
-    uint32_t acc = 0;
-    int bits = 0;
-    for (size_t i = 0; i < n; i++) {
-        int v = util_b64_value(s.ptr[i], url);
-        if (v < 0) {
-            return false;
-        }
-        acc = (acc << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            buf_put_byte(out, (char)((acc >> bits) & 0xFF));
-        }
-    }
-    return true;
+    date_format(out, (struct date_moment){.unix = t, .offset = platform_utc_offset(t)}, "3:04 PM");
 }
 
 // --- JSON as Go's encoding/json writes it ------------------------------------------------------------
 
 void auth_json_string(struct buf *out, str s) {
-    static const char hex[] = "0123456789abcdef";
     buf_put_byte(out, '"');
     for (size_t i = 0; i < s.len;) {
         uint8_t c = (uint8_t)s.ptr[i];
@@ -535,14 +320,13 @@ void auth_json_string(struct buf *out, str s) {
                 break;
             default:
                 buf_put(out, STR("u00"));
-                buf_put_byte(out, hex[c >> 4]);
-                buf_put_byte(out, hex[c & 0xF]);
+                hex_encode(out, (str){(const char *)&(uint8_t){(uint8_t)c}, 1});
                 break;
             }
             continue;
         }
         size_t w = 1;
-        uint32_t r = auth_decode_rune(s, i, &w);
+        uint32_t r = utf8_decode(s, i, &w);
         if (r == 0xFFFD && w == 1) {
             buf_put(out, STR("\\ufffd"));
         } else if (r == 0x2028 || r == 0x2029) {

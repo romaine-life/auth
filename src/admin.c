@@ -578,7 +578,7 @@ static void admin_upstream(str content_type, str body, struct buf *out) {
     } else {
         struct buf lossy;
         buf_init(&lossy, alloc_heap());
-        auth_lossy_utf8(body, &lossy);
+        utf8_lossy(&lossy, body, utf8_lossy_go);
         auth_json_string(out, buf_str(&lossy));
         buf_drop(&lossy);
     }

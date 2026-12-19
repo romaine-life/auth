@@ -48,7 +48,7 @@ STATUS enum status auth_sshca_read(str pem, struct auth_sshca **out, struct erro
     }
     struct buf der;
     buf_init(&der, alloc_heap());
-    bool ok = auth_base64_decode(buf_str(&b64), false, &der) && der.len == SSHCA_DER &&
+    bool ok = base64_decode(&der, base64_standard, buf_str(&b64)) && der.len == SSHCA_DER &&
               memcmp(der.ptr, sshca_pkcs8_prefix, sizeof sshca_pkcs8_prefix) == 0;
     enum status st = status_ok;
     if (!ok) {
@@ -104,7 +104,7 @@ void auth_sshca_public_line(const struct auth_sshca *ca, str issuer, struct buf 
     buf_init(&blob, alloc_heap());
     sshca_key_blob(&blob, ca->public_key);
     buf_put(out, STR("ssh-ed25519 "));
-    auth_base64_put(out, buf_str(&blob), false);
+    base64_encode(out, base64_standard, buf_str(&blob));
     // Named for its instance: the issuer without its scheme, each / a -, then -ssh-ca
     // (auth.romaine.life-ssh-ca; home's ix.romaine.life-auth-ssh-ca), so a host trusting both CAs
     // (AUT-21 Ruling 6) tells their lines apart.
@@ -186,7 +186,7 @@ STATUS enum status auth_sshca_sign(const struct auth_sshca *ca, const struct aut
     sshca_string(&list, (str){(const char *)sig, sizeof sig});
     sshca_string(&body, buf_str(&list));
     buf_put(out, STR("ssh-ed25519-cert-v01@openssh.com "));
-    auth_base64_put(out, buf_str(&body), false);
+    base64_encode(out, base64_standard, buf_str(&body));
     buf_drop(&list);
     buf_drop(&body);
     return status_ok;

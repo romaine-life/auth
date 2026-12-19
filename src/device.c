@@ -22,7 +22,6 @@
 #include <string.h>
 
 #include <netclient.h>
-#include <psa/crypto.h>
 #include <authclient.h>
 #include <yyjson.h>
 
@@ -98,8 +97,7 @@ struct auth_devices *auth_devices_new(const struct auth_devices_options *o) {
         buf_put_byte(&d->approvers, '\0');
     }
     platform_mutex_init(&d->lock);
-    platform_mutex_init(&d->decided_lock);
-    platform_cond_init(&d->decided);
+    d->decided = retry_ready_new();
     return d;
 }
 
@@ -113,8 +111,7 @@ void auth_devices_free(struct auth_devices *d) {
     if (d->cap > 0) {
         ALLOC_DROP(alloc_heap(), d->jtis, d->cap);
     }
-    platform_cond_finish(&d->decided);
-    platform_mutex_finish(&d->decided_lock);
+    retry_ready_free(d->decided);
     platform_mutex_finish(&d->lock);
     buf_drop(&d->approvers);
     buf_drop(&d->give_url);
@@ -286,17 +283,9 @@ STATUS enum status auth_device_identity_of(struct auth_device_call *c, str owner
     buf_init(&m->name, alloc_heap());
     buf_format(&m->id, "device:%.*s/%.*s", (int)owner.len, owner.ptr, (int)name.len, name.ptr);
     buf_format(&m->name, "Machine: %.*s", (int)name.len, name.ptr);
-    uint8_t digest[32];
-    size_t digest_len = 0;
-    if (netclient_crypto_start(&c->err) != status_ok ||
-        psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)m->id.ptr, m->id.len, digest, sizeof digest, &digest_len) !=
-            PSA_SUCCESS) {
-        error_set(&c->err, "the machine's email couldn't be hashed");
-        return auth_device_internal(c);
-    }
-    for (size_t i = 0; i < digest_len; i++) {
-        buf_format(&m->email, "%02x", digest[i]);
-    }
+    (void)c;
+    struct sha256_digest d = sha256_str(buf_str(&m->id));
+    hex_encode(&m->email, (str){(const char *)d.bytes, sizeof d.bytes});
     buf_put(&m->email, STR("@service.machine.romaine.life"));
     return status_ok;
 }
@@ -382,7 +371,7 @@ static yyjson_doc *device_signed_claims(str jwt) {
     buf_init(&json, alloc_heap());
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
-    yyjson_doc *doc = auth_base64url_strict(str_slice(rest, 0, str_find(rest, STR("."))), &json)
+    yyjson_doc *doc = base64_decode(&json, base64_url_raw, str_slice(rest, 0, str_find(rest, STR("."))))
                           ? yyjson_read_opts((char *)json.ptr, json.len, YYJSON_READ_NOFLAG, &alc, nullptr)
                           : nullptr;
     buf_drop(&json);
@@ -595,7 +584,7 @@ STATUS static enum status device_enroll(struct auth_device_call *c) {
     struct auth_device_identity m = {};
     if (st == status_ok) {
         buf_put(&id, STR("dev_"));
-        auth_base64_put(&id, (str){(const char *)random, sizeof random}, true);
+        base64_encode(&id, base64_url_raw, (str){(const char *)random, sizeof random});
         st = auth_device_identity_of(c, sub, name, &m);
     }
     if (st == status_ok) {
@@ -656,19 +645,10 @@ STATUS static enum status device_request_hash(struct auth_device_call *c, yyjson
     }
     struct buf json;
     buf_init(&json, alloc_heap());
-    uint8_t digest[32];
-    size_t len = 0;
     if (st == status_ok) {
         authclient_fields_json(&fields, &json);
-        if (netclient_crypto_start(&c->err) != status_ok ||
-            psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)json.ptr, json.len, digest, sizeof digest, &len) !=
-            PSA_SUCCESS) {
-            error_set(&c->err, "the request couldn't be hashed");
-            st = auth_device_internal(c);
-        }
-    }
-    for (size_t i = 0; st == status_ok && i < len; i++) {
-        buf_format(out, "%02x", digest[i]);
+        struct sha256_digest d = sha256_str(buf_str(&json));
+        hex_encode(out, (str){(const char *)d.bytes, sizeof d.bytes});
     }
     buf_drop(&json);
     authclient_fields_drop(&fields);
@@ -697,7 +677,7 @@ STATUS enum status auth_device_check_assertion(struct auth_device_call *c, yyjso
     yyjson_alc alc;
     auth_yyjson_alc(&alc);
     yyjson_doc *hdoc = nullptr;
-    if (auth_base64url_strict(str_slice(a, 0, str_find(a, STR("."))), &header)) {
+    if (base64_decode(&header, base64_url_raw, str_slice(a, 0, str_find(a, STR("."))))) {
         hdoc = yyjson_read_opts(header.ptr, header.len, YYJSON_READ_NOFLAG, &alc, nullptr);
     }
     buf_drop(&header);
@@ -1310,7 +1290,7 @@ STATUS static enum status device_adopt(struct auth_device_call *c) {
     struct auth_device_identity m = {};
     if (st == status_ok) {
         buf_put(&id, STR("dev_"));
-        auth_base64_put(&id, (str){(const char *)random, sizeof random}, true);
+        base64_encode(&id, base64_url_raw, (str){(const char *)random, sizeof random});
         st = auth_device_identity_of(c, owner, name, &m);
     }
     if (st == status_ok) {
@@ -1742,7 +1722,7 @@ STATUS static enum status device_cloud_ssh(struct auth_device_call *c, str jwt, 
     struct buf json;
     buf_init(&json, alloc_heap());
     yyjson_doc *doc = nullptr;
-    if (auth_base64_decode(payload, true, &json)) {
+    if (base64_decode(&json, base64_url_raw, payload)) {
         yyjson_alc alc;
         auth_yyjson_alc(&alc);
         doc = yyjson_read_opts((char *)json.ptr, json.len, YYJSON_READ_NOFLAG, &alc, nullptr);

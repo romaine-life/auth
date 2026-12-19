@@ -149,19 +149,6 @@ static bool import_column(const struct import_row *r, const char *name, str *raw
     return false;
 }
 
-static int import_hex(char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
 // A field of COPY's text format, unescaped into out (cleared first): \b \f \n \r \t \v, \ and
 // one to three octal digits, \x and one or two hex digits, and any other character after a
 // backslash as itself.
@@ -184,8 +171,8 @@ static void import_unescape(str raw, struct buf *out) {
         case 'x': {
             int v = 0;
             size_t n = 0;
-            while (n < 2 && i + 1 < raw.len && import_hex(raw.ptr[i + 1]) >= 0) {
-                v = v * 16 + import_hex(raw.ptr[++i]);
+            while (n < 2 && i + 1 < raw.len && hex_digit_value(raw.ptr[i + 1]) >= 0) {
+                v = v * 16 + hex_digit_value(raw.ptr[++i]);
                 n++;
             }
             buf_put_byte(out, n > 0 ? (char)v : 'x');
@@ -255,17 +242,6 @@ static bool import_digits(str s, size_t at, size_t n, int64_t *out) {
     return true;
 }
 
-// Days from 1970-01-01 to y-m-d in the proleptic Gregorian calendar (Howard Hinnant's
-// days_from_civil).
-static int64_t import_days(int64_t y, int64_t m, int64_t d) {
-    y -= m <= 2;
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
-}
-
 // A timestamp as Postgres writes one, "2026-05-01 12:34:56.123456", with an offset ("+00",
 // "-07:30") when the column has a time zone, into ms since 1970 UTC; 0 for NULL. A column without
 // one holds UTC, as the TypeScript service wrote it.
@@ -320,7 +296,7 @@ STATUS static enum status import_ms(struct import_field *f, const char *column, 
     if (at != raw.len) {
         return import_fail(f, column, "has more after its timestamp");
     }
-    int64_t secs = import_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - offset_s;
+    int64_t secs = date_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - offset_s;
     *ms = secs * 1000 + frac_ms;
     return status_ok;
 }

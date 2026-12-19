@@ -25,7 +25,6 @@
 #include <string.h>
 
 #include <netclient.h>
-#include <psa/crypto.h>
 
 #include "auth/records.h"
 #include "auth_internal.h"
@@ -440,7 +439,7 @@ STATUS static enum status oidc_secret(struct buf *secret, struct buf *key, struc
     uint8_t bytes[OIDC_SECRET_BYTES];
     enum status st = auth_random(bytes, sizeof bytes, err);
     if (st == status_ok) {
-        auth_base64(secret, bytes, sizeof bytes, true);
+        base64_encode(secret, base64_url_raw, (str){(const char *)bytes, sizeof bytes});
         memset(bytes, 0, sizeof bytes);
         st = auth_hash_key(buf_str(secret), key, err);
     }
@@ -692,7 +691,7 @@ static bool oidc_credentials(const struct auth_server_request *req, struct oidc_
     buf_init(&decoded, alloc_heap());
     buf_init(&id, alloc_heap());
     buf_init(&secret, alloc_heap());
-    bool ok = auth_base64_decode(auth_trim_space(str_slice(auth, 6, auth.len)), false, &decoded);
+    bool ok = base64_decode(&decoded, base64_standard, auth_trim_space(str_slice(auth, 6, auth.len)));
     size_t colon = ok ? str_find(buf_str(&decoded), STR(":")) : 0;
     ok = ok && colon < decoded.len && auth_query_unescape(str_slice(buf_str(&decoded), 0, colon), &id) &&
          auth_query_unescape(str_slice(buf_str(&decoded), colon + 1, decoded.len), &secret) && id.len > 0 &&
@@ -723,27 +722,21 @@ static bool oidc_credentials(const struct auth_server_request *req, struct oidc_
 
 // Whether secret's SHA-256, in lowercase hex, is stored: how the TypeScript service's
 // hashClientSecret kept a client's secret. Compared in constant time.
-STATUS static enum status oidc_secret_ok(str secret, str stored, bool *ok, struct error *err) {
-    *ok = false;
-    uint8_t digest[32];
-    size_t len = 0;
-    if (netclient_crypto_start(err) != status_ok ||
-        psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)secret.ptr, secret.len, digest, sizeof digest, &len) !=
-            PSA_SUCCESS) {
-        error_set(err, "a client secret couldn't be hashed");
-        return status_failed;
-    }
-    static const char hex[] = "0123456789abcdef";
-    if (stored.len == 2 * sizeof digest) {
-        uint8_t diff = 0;
-        for (size_t i = 0; i < sizeof digest; i++) {
-            diff |= (uint8_t)((uint8_t)stored.ptr[2 * i] ^ (uint8_t)hex[digest[i] >> 4]);
-            diff |= (uint8_t)((uint8_t)stored.ptr[2 * i + 1] ^ (uint8_t)hex[digest[i] & 15]);
+static bool oidc_secret_ok(str secret, str stored) {
+    struct sha256_digest d = sha256_str(secret);
+    struct buf hex;
+    buf_init(&hex, alloc_heap());
+    hex_encode(&hex, (str){(const char *)d.bytes, sizeof d.bytes});
+    uint8_t diff = 0;
+    if (stored.len == hex.len) {
+        for (size_t i = 0; i < hex.len; i++) {
+            diff |= (uint8_t)((uint8_t)stored.ptr[i] ^ (uint8_t)hex.ptr[i]);
         }
-        *ok = diff == 0;
     }
-    memset(digest, 0, sizeof digest);
-    return status_ok;
+    bool ok = stored.len == hex.len && diff == 0;
+    buf_drop(&hex);
+    memset(d.bytes, 0, sizeof d.bytes);
+    return ok;
 }
 
 // The client, authenticated (the plugin's validateClientCredentials): nullptr when it is, else the
@@ -752,7 +745,6 @@ static const char *oidc_client_auth(struct auth_oidc *p, str id, const struct oi
                                     struct auth_rec_oauth_client *c, bool *failed, struct error *err) {
     *failed = false;
     bool found = false;
-    bool ok = false;
     str secret = az(params, TK_CLIENT_SECRET);
     if (oidc_client(p, id, c, &found, err) != status_ok) {
         *failed = true;
@@ -771,11 +763,7 @@ static const char *oidc_client_auth(struct auth_oidc *p, str id, const struct oi
         return "public client, client secret should not be received";
     }
     if (secret.len > 0) {
-        if (oidc_secret_ok(secret, c->client_secret, &ok, err) != status_ok) {
-            *failed = true;
-            return "";
-        }
-        if (!ok) {
+        if (!oidc_secret_ok(secret, c->client_secret)) {
             return "invalid client_secret";
         }
     }

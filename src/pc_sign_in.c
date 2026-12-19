@@ -119,27 +119,14 @@ static bool pc_split(str text, char sep, size_t *starts, size_t *lens, size_t ma
     return true;
 }
 
-static int pc_hex(char ch) {
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-    if (ch >= 'a' && ch <= 'f') {
-        return ch - 'a' + 10;
-    }
-    if (ch >= 'A' && ch <= 'F') {
-        return ch - 'A' + 10;
-    }
-    return -1;
-}
-
 // s with its %XX escapes decoded (JavaScript's decodeURIComponent: '+' stays '+'), appended to
 // out; false for a broken escape or a byte that isn't printable ASCII or a line break.
 static bool pc_percent_decode(str s, struct buf *out) {
     for (size_t i = 0; i < s.len; i++) {
         int ch = (unsigned char)s.ptr[i];
         if (ch == '%') {
-            int hi = i + 2 < s.len ? pc_hex(s.ptr[i + 1]) : -1;
-            int lo = i + 2 < s.len ? pc_hex(s.ptr[i + 2]) : -1;
+            int hi = i + 2 < s.len ? hex_digit_value(s.ptr[i + 1]) : -1;
+            int lo = i + 2 < s.len ? hex_digit_value(s.ptr[i + 2]) : -1;
             if (hi < 0 || lo < 0) {
                 return false;
             }
@@ -218,7 +205,7 @@ static bool pc_certificate_key(str pem, struct authclient_p256 *key) {
     }
     struct buf der;
     buf_init(&der, alloc_heap());
-    bool ok = auth_base64_decode(buf_str(&b64), false, &der);
+    bool ok = base64_decode(&der, base64_standard, buf_str(&b64));
     if (ok) {
         // authclient_pc_cert_parse starts its out whatever it finds.
         struct authclient_pc_cert_read cert;
@@ -245,7 +232,7 @@ static bool pc_coordinate(yyjson_val *v, uint8_t out[32]) {
     }
     struct buf bytes;
     buf_init(&bytes, alloc_heap());
-    bool ok = s.len > 0 && auth_base64_decode(s, true, &bytes);
+    bool ok = s.len > 0 && base64_decode(&bytes, base64_url_raw, s);
     size_t skip = 0;
     while (ok && bytes.len - skip > 32 && bytes.ptr[skip] == 0) {
         skip++;
@@ -398,7 +385,7 @@ static void pc_code(struct auth_pc *p, const struct auth_server_request *req, st
             st = auth_random(bytes, sizeof bytes, &err);
         }
         if (st == status_ok) {
-            auth_base64(&code, bytes, sizeof bytes, true);
+            base64_encode(&code, base64_url_raw, (str){(const char *)bytes, sizeof bytes});
             memset(bytes, 0, sizeof bytes);
             st = auth_hash_key(buf_str(&code), &key, &err);
         }

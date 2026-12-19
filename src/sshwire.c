@@ -277,7 +277,7 @@ static enum auth_key_kind wire_authorized_key_body(str b, uint8_t key[32]) {
     struct buf blob;
     buf_init(&blob, alloc_heap());
     enum auth_key_kind kind = auth_key_none;
-    if (auth_base64_decode(str_slice(b, 0, i), false, &blob)) {
+    if (base64_decode(&blob, base64_standard, str_slice(b, 0, i))) {
         kind = auth_parse_public_key(buf_str(&blob), key);
     }
     buf_drop(&blob);

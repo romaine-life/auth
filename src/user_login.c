@@ -268,7 +268,7 @@ static void user_login_start(struct auth_user_login *u, const struct auth_server
         int64_t now = u->now(u->now_ctx);
         enum status st = auth_random(bytes, sizeof bytes, &err);
         if (st == status_ok) {
-            auth_base64(&code, bytes, sizeof bytes, true);
+            base64_encode(&code, base64_url_raw, (str){(const char *)bytes, sizeof bytes});
             for (size_t i = 0; i < sizeof bytes; i++) {
                 bytes[i] = 0;
             }

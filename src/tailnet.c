@@ -63,7 +63,7 @@ STATUS static enum status tailnet_call(str path, str bearer, str content_type, s
         (void)auth_read_up_to(res, 500, &data, &read_err);
         struct buf text;
         buf_init(&text, alloc_heap());
-        auth_lossy_utf8(buf_str(&data), &text);
+        utf8_lossy(&text, buf_str(&data), utf8_lossy_go);
         str line = netclient_response_status_line(res);
         str msg = auth_trim_space(buf_str(&text));
         error_set(err, "POST %.*s: %.*s %.*s", (int)path.len, path.ptr, (int)line.len, line.ptr, (int)msg.len,

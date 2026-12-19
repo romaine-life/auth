@@ -89,7 +89,7 @@ static bool ix_key_signed_by(str signed_text, str by, str public_key) {
     psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_VERIFY_MESSAGE);
     psa_set_key_algorithm(&attrs, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
     psa_key_id_t id = 0;
-    bool is = auth_base64_decode(public_key, true, &point) && auth_base64_decode(by, true, &signature) &&
+    bool is = base64_decode(&point, base64_url_raw, public_key) && base64_decode(&signature, base64_url_raw, by) &&
               point.len == IX_KEY_PUBLIC &&
               psa_import_key(&attrs, (const uint8_t *)point.ptr, point.len, &id) == PSA_SUCCESS &&
               psa_verify_message(id, PSA_ALG_ECDSA(PSA_ALG_SHA_256), (const uint8_t *)signed_text.ptr,
@@ -110,7 +110,7 @@ STATUS static enum status ix_key_signature(psa_key_id_t key, str text, struct bu
         error_set(err, "ix's key didn't sign: PSA status %d", (int)st);
         return status_failed;
     }
-    auth_base64(out, signature, len, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)signature, len});
     return status_ok;
 }
 
@@ -177,7 +177,7 @@ static bool ix_key_public(psa_key_id_t key, struct buf *out) {
     uint8_t point[IX_KEY_PUBLIC];
     size_t len = 0;
     bool got = psa_export_public_key(key, point, sizeof point, &len) == PSA_SUCCESS;
-    auth_base64(out, point, len, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)point, len});
     return got;
 }
 
@@ -363,7 +363,7 @@ STATUS static enum status ix_family_sign(struct auth_ix_key *k, str public_key, 
         buf_clear(&k->family);
         buf_put(&k->family, buf_str(&text));
         buf_put_byte(&k->family, ' ');
-        auth_base64(&k->family, signature, sizeof signature, true);
+        base64_encode(&k->family, base64_url_raw, (str){(const char *)signature, sizeof signature});
     } else {
         error_set(err, "the PC's device key (%.*s) didn't sign for this lineage's first ix: %.*s", (int)k->of.device_key.len,
                   k->of.device_key.ptr, (int)error_text(err).len, error_text(err).ptr);
@@ -382,10 +382,10 @@ static bool ix_family_device(const struct auth_ix_key *k, str pc, struct buf *ou
         buf_put(&point, buf_str(&given));
     } else if (has) {
         buf_put_byte(&point, 4);
-        has = auth_base64_decode(buf_str(&given), true, &point) && point.len == IX_KEY_PUBLIC;
+        has = base64_decode(&point, base64_url_raw, buf_str(&given)) && point.len == IX_KEY_PUBLIC;
     }
     if (has) {
-        auth_base64(out, (const uint8_t *)point.ptr, point.len, true);
+        base64_encode(out, base64_url_raw, buf_str(&point));
     }
     buf_drop(&point);
     buf_drop(&given);
@@ -783,7 +783,7 @@ static bool ix_known_line(str line, str *pc, uint64_t *generation, str *public_k
     }
     struct buf point;
     buf_init(&point, alloc_heap());
-    bool key = auth_base64_decode(*public_key, true, &point) && point.len == 65 && point.ptr[0] == 4;
+    bool key = base64_decode(&point, base64_url_raw, *public_key) && point.len == 65 && point.ptr[0] == 4;
     buf_drop(&point);
     return key && pc->len > 0 && *generation > 0;
 }

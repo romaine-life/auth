@@ -2,6 +2,9 @@
 #ifndef AUTH_INTERNAL_H
 #define AUTH_INTERNAL_H
 
+#include <base/codec.h>
+#include <base/dates.h>
+#include <base/utf8.h>
 #include <authclient.h>
 #include <decl.h>
 #include <house.h>
@@ -10,6 +13,7 @@
 #include <netclient.h>
 #include <auth_doors.h>
 #include <platform.h>
+#include <retry.h>
 #include <serve.h>
 #include <stdint.h>
 
@@ -47,10 +51,6 @@ bool auth_ended(struct netclient_cancel *c, struct error *err);
 
 // --- Go's text (gostrings, gotime, net/url) ----------------------------------------------------
 
-// Go's utf8.DecodeRuneInString at s[at]: U+FFFD of width 1 where it isn't UTF-8.
-uint32_t auth_decode_rune(str s, size_t at, size_t *width);
-// Rust's String::from_utf8_lossy, appended to out.
-void auth_lossy_utf8(str s, struct buf *out);
 str auth_trim_space(str s);
 // Go's strings.Fields, each appended to list (its strings point into s).
 void auth_fields(str s, struct decl_strs *list, struct allocator *a);
@@ -68,19 +68,6 @@ bool auth_query_unescape(str s, struct buf *out);
 void auth_go_quote(struct buf *out, str s);
 // A Unix time as the PC's clock shows it, Go's "3:04 PM", appended to out.
 void auth_format_unix(struct buf *out, int64_t t);
-// A Unix time in UTC as Go's RFC 3339 ("2006-01-02T15:04:05Z"), appended to out.
-void auth_rfc3339(struct buf *out, int64_t t);
-// The civil date and time of a Unix time in UTC.
-void auth_civil(int64_t t, int64_t *year, int *month, int *day, int *hour, int *minute, int *second);
-
-// --- base64 -----------------------------------------------------------------------------------
-
-void auth_base64(struct buf *out, const uint8_t *data, size_t len, bool url);
-// bytes, as auth_base64 writes them.
-void auth_base64_put(struct buf *out, str bytes, bool url);
-// Go's base64.StdEncoding (url false: padding required) or RawURLEncoding (url true: none); stray
-// bits after the last character are allowed. False where it isn't base64.
-bool auth_base64_decode(str s, bool url, struct buf *out);
 
 // --- JSON as Go's encoding/json writes it ------------------------------------------------------
 
@@ -1129,9 +1116,6 @@ STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *
 
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------
 
-// in decoded into out as base64url without padding (RFC 7515's), in its one text only: false for
-// anything else, stray bits after the last character included, so a token has one spelling.
-bool auth_base64url_strict(str in, struct buf *out);
 // yyjson's allocator over the heap.
 void auth_yyjson_alc(struct yyjson_alc *alc);
 // An RSA public key (PKCS#1 RSAPublicKey, DER) from its modulus and exponent (big-endian), and its

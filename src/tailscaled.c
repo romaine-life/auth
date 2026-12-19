@@ -39,7 +39,7 @@ static void localapi_refusal(struct netclient_response *res, struct error *err) 
     if (yyjson_is_str(e)) {
         buf_put(&msg, (str){yyjson_get_str(e), yyjson_get_len(e)});
     } else {
-        auth_lossy_utf8(auth_trim_space(buf_str(&data)), &msg);
+        utf8_lossy(&msg, auth_trim_space(buf_str(&data)), utf8_lossy_go);
     }
     yyjson_doc_free(doc);
     if (netclient_response_status(res) == 403) {

@@ -27,7 +27,6 @@
 #include <string.h>
 
 #include <netclient.h>
-#include <psa/crypto.h>
 #include <serve.h>
 #include <yyjson.h>
 
@@ -391,15 +390,9 @@ static bool session_token_form(str token) {
 
 // The record's key for token: its SHA-256 as base64url.
 STATUS enum status auth_hash_key(str token, struct buf *key, struct error *err) {
-    uint8_t digest[32];
-    size_t len = 0;
-    if (netclient_crypto_start(err) != status_ok ||
-        psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)token.ptr, token.len, digest, sizeof digest, &len) !=
-            PSA_SUCCESS) {
-        error_set(err, "a session's token couldn't be hashed");
-        return status_failed;
-    }
-    auth_base64(key, digest, len, true);
+    (void)err;
+    struct sha256_digest d = sha256_str(token);
+    base64_encode(key, base64_url_raw, (str){(const char *)d.bytes, sizeof d.bytes});
     return status_ok;
 }
 
@@ -458,7 +451,7 @@ STATUS enum status auth_sessions_start(struct auth_sessions *s, str user, struct
         st = auth_random(random, sizeof random, err);
     }
     if (st == status_ok) {
-        auth_base64(&token, random, sizeof random, true);
+        base64_encode(&token, base64_url_raw, (str){(const char *)random, sizeof random});
         st = auth_hash_key(buf_str(&token), &key, err);
     }
     int64_t now = s->now(s->now_ctx);
@@ -573,12 +566,9 @@ STATUS static enum status session_find(struct auth_sessions *s, const struct aut
 // ---- the answers
 
 static void session_iso(struct buf *out, int64_t ms) {
-    int64_t year = 0;
-    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    int64_t t = ms >= 0 ? ms / 1000 : (ms - 999) / 1000;
-    auth_civil(t, &year, &month, &day, &hour, &minute, &second);
-    buf_format(out, "\"%04lld-%02d-%02dT%02d:%02d:%02d.%03dZ\"", (long long)year, month, day, hour, minute, second,
-               (int)(ms - t * 1000));
+    buf_put_byte(out, '"');
+    date_format(out, date_of_ms(ms), "2006-01-02T15:04:05.000Z07:00");
+    buf_put_byte(out, '"');
 }
 
 static void session_time(struct auth_json *j, const char *key, int64_t ms) {

@@ -47,34 +47,29 @@ static void sign(str sub, str aud, int64_t ttl, const struct auth_pair *claims, 
     CHECK(auth_signer_sign(test_signer(), sub, aud, ttl, claims, count, out, &err) == status_ok);
 }
 
-TEST(base64_written_and_base64url_read_strictly) {
-    struct buf out;
-    buf_init(&out, alloc_heap());
-    str cases[] = {STR(""), STR("f"), STR("fo"), STR("foo"), STR("foob"), STR("fooba"), STR("foobar")};
-    const char *std[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
-    const char *url[] = {"", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"};
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        buf_clear(&out);
-        auth_base64_put(&out, cases[i], false);
-        CHECK_STR_EQ(buf_str(&out), str_from(std[i]));
-        buf_clear(&out);
-        auth_base64_put(&out, cases[i], true);
-        CHECK_STR_EQ(buf_str(&out), str_from(url[i]));
-        buf_clear(&out);
-        CHECK(auth_base64url_strict(str_from(url[i]), &out));
-        CHECK_STR_EQ(buf_str(&out), cases[i]);
-    }
-    buf_clear(&out);
-    auth_base64_put(&out, STR("\xfb\xff"), true);
-    CHECK_STR_EQ(buf_str(&out), STR("-_8"));
-    // Stray bits after the last character ("Zh" is "Zg" with one set) make a second spelling.
-    const char *bad_url[] = {"Z", "Zg=", "Zh", "a+b", "a/b", "a b"};
-    for (size_t i = 0; i < sizeof bad_url / sizeof bad_url[0]; i++) {
-        buf_clear(&out);
-        CHECK(!auth_base64url_strict(str_from(bad_url[i]), &out));
-        CHECK_EQ(out.len, (size_t)0);
-    }
-    buf_drop(&out);
+TEST(a_token_with_a_second_spelling_is_refused) {
+    struct auth_trust *t = auth_trust_new(nullptr, nullptr);
+    auth_trust_set_clock(t, test_clock, nullptr);
+    auth_trust_signer(t, test_signer(), STR("source"));
+    struct auth_token token;
+    auth_token_init(&token, alloc_heap());
+    struct error err;
+    struct buf jwt;
+    buf_init(&jwt, alloc_heap());
+    sign(STR("change:42"), STR("source"), 600, nullptr, 0, &jwt);
+    CHECK(auth_trust_check(t, buf_str(&jwt), &token, &err) == status_ok);
+    auth_token_drop(&token);
+    auth_token_init(&token, alloc_heap());
+    // A 256-byte signature leaves four bits unused in its last character (A, Q, g or w): one set is
+    // the next character, the same bytes spelled a second way, which base64url refuses.
+    char *last = &jwt.ptr[jwt.len - 1];
+    CHECK(*last == 'A' || *last == 'Q' || *last == 'g' || *last == 'w');
+    (*last)++;
+    CHECK(auth_trust_check(t, buf_str(&jwt), &token, &err) == status_failed);
+    CHECK(str_find(error_text(&err), STR("base64url")) < SIZE_MAX);
+    buf_drop(&jwt);
+    auth_token_drop(&token);
+    auth_trust_free(t);
 }
 
 TEST(rsa_public_keys_are_der_both_ways) {
@@ -228,11 +223,11 @@ static void replace_part(struct buf *jwt, int part, str text) {
     struct buf out;
     buf_init(&out, alloc_heap());
     if (part == 0) {
-        auth_base64_put(&out, text, true);
+        base64_encode(&out, base64_url_raw, text);
         buf_put(&out, str_slice(all, d1, SIZE_MAX));
     } else {
         buf_put(&out, str_slice(all, 0, d1 + 1));
-        auth_base64_put(&out, text, true);
+        base64_encode(&out, base64_url_raw, text);
         buf_put(&out, str_slice(all, d2, SIZE_MAX));
     }
     buf_clear(jwt);
@@ -319,9 +314,9 @@ static void ec_key(struct buf *jwk, psa_key_id_t *out) {
     CHECK_EQ(psa_export_public_key(id, point, sizeof point, &len), PSA_SUCCESS);
     CHECK_EQ(len, (size_t)65);
     buf_put(jwk, STR("{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"ec-1\",\"x\":\""));
-    auth_base64_put(jwk, (str){(const char *)&point[1], 32}, true);
+    base64_encode(jwk, base64_url_raw, (str){(const char *)&point[1], 32});
     buf_put(jwk, STR("\",\"y\":\""));
-    auth_base64_put(jwk, (str){(const char *)&point[33], 32}, true);
+    base64_encode(jwk, base64_url_raw, (str){(const char *)&point[33], 32});
     buf_put(jwk, STR("\"}"));
     *out = id;
 }
@@ -329,16 +324,16 @@ static void ec_key(struct buf *jwk, psa_key_id_t *out) {
 // A token of payload signed ES256 with key, kid "ec-1", in out.
 static void es256(psa_key_id_t key, str payload, struct buf *out) {
     buf_clear(out);
-    auth_base64_put(out, STR("{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"typ\":\"JWT\"}"), true);
+    base64_encode(out, base64_url_raw, STR("{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"typ\":\"JWT\"}"));
     buf_put_byte(out, '.');
-    auth_base64_put(out, payload, true);
+    base64_encode(out, base64_url_raw, payload);
     uint8_t sig[64];
     size_t len = 0;
     CHECK_EQ(psa_sign_message(key, PSA_ALG_ECDSA(PSA_ALG_SHA_256), (const uint8_t *)out->ptr, out->len, sig, sizeof sig,
                               &len),
              PSA_SUCCESS);
     buf_put_byte(out, '.');
-    auth_base64_put(out, (str){(const char *)sig, len}, true);
+    base64_encode(out, base64_url_raw, (str){(const char *)sig, len});
 }
 
 TEST(an_outside_issuers_keys_are_read_through_fetch_and_again_only_for_a_new_key) {
