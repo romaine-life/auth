@@ -120,7 +120,7 @@ auth has no OpenProject audience: OpenProject answers at home only, so
 `romaine-auth token --audience openproject` and `romaine-auth op` read the machine's own
 OpenProject client from ix's secrets (`devices/<device>/openproject/client_id` and
 `client_secret`, through auth-client, which ix gives its secrets at its start) and sign in to
-OpenProject directly. homesvc's `machine-account`
+OpenProject directly. homesvc's `machine-account` (genesis's `genesis_homesvc` since 2026-12-19)
 provisions those clients, a distinct OpenProject administrator account per machine
 (Nelson's current permission choice).
 
