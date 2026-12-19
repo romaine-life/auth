@@ -8,8 +8,7 @@
 // device:<owner>/<name>, made on first use with the role "service" and kept: an administrator can
 // disable it, and its grants (apps) stay across re-enrolling.
 //
-// The audiences served here are machine (the platform's own token, 15 minutes), source (ix/source's
-// git, 10), tailscale (Tailscale's federation, 5, when the config names its audience) and ssh (an
+// The audiences served here are machine (the platform's own token, 15 minutes), tailscale (Tailscale's federation, 5, when the config names its audience) and ssh (an
 // OpenSSH certificate from auth's CA, 10, for a login the machine's grants name; its fields bound to
 // the assertion by request_hash). azure and home-cluster-break-glass are refused until piece 7
 // brings their grants, before the assertion is spent.
@@ -53,11 +52,10 @@ static const struct device_audience device_audiences[] = {
     {"azure", 10 * 60, false},
     {"home-cluster-break-glass", 10 * 60, false},
     {"tailscale", 5 * 60, true},
-    {"source", 10 * 60, true},
 };
 
 // The audiences an agent's device (agent-*) may ask for.
-static const char *const device_agent_audiences[] = {"machine", "ssh", "source"};
+static const char *const device_agent_audiences[] = {"machine", "ssh"};
 
 
 static int64_t device_system_now(void *ctx) {
@@ -972,9 +970,9 @@ static void device_token_answer(struct auth_device_call *c, str token, int64_t e
     auth_json_end(&j);
 }
 
-// The token the audience asks for, for the machine m of owner, from its device name.
+// The token the audience asks for, for the machine m, from its device name.
 STATUS static enum status device_mint(struct auth_device_call *c, const struct device_audience *target,
-                                      const struct auth_device_identity *m, str owner, str name, str apps) {
+                                      const struct auth_device_identity *m, str name, str apps) {
     struct buf token;
     buf_init(&token, alloc_heap());
     int64_t exp = 0;
@@ -993,11 +991,6 @@ STATUS static enum status device_mint(struct auth_device_call *c, const struct d
         st = auth_signer_sign_json(c->d->signer, subject, auth_signer_issuer(c->d->signer), target->ttl_s, claims,
                                    sizeof claims / sizeof claims[0], json, 1, &token, &exp, &c->err);
         audience = STR("");
-    } else if (str_eq(audience, STR("source"))) {
-        const struct auth_pair claims[] = {
-            {STR("purpose"), STR("machine")}, {STR("device"), name}, {STR("owner_sub"), owner}};
-        st = auth_signer_sign_json(c->d->signer, subject, audience, target->ttl_s, claims,
-                                   sizeof claims / sizeof claims[0], nullptr, 0, &token, &exp, &c->err);
     } else {
         // tailscale: the tailnet's trust credential matches machine:* and gives its tags.
         audience = buf_str(&c->d->tailscale_audience);
@@ -1213,7 +1206,7 @@ STATUS static enum status device_token(struct auth_device_call *c) {
     if (st == status_ok) {
         st = str_eq(str_from(target->name), STR("ssh"))
                  ? device_ssh(c, target, body, &m, dev.name, buf_str(&dev_id), buf_str(&apps))
-                 : device_mint(c, target, &m, dev.user, dev.name, buf_str(&apps));
+                 : device_mint(c, target, &m, dev.name, buf_str(&apps));
     }
     buf_drop(&apps);
     if (m.id.a != nullptr) {
@@ -1229,7 +1222,7 @@ STATUS static enum status device_token(struct auth_device_call *c) {
 // The machine token jwt from the other instance, vouched for "device-adopt" into token, and the
 // device it names: owner and name, the subject's middle and its device claim. The owner is the
 // subject's middle, device:<owner>/<name>: the machine token carries no owner_sub (auth-service
-// machineTokenInput; only its source token does). An agent device is refused: it is enrolled on an
+// machineTokenInput). An agent device is refused: it is enrolled on an
 // administrator's approval, never adopted.
 STATUS static enum status device_vouched_machine(struct auth_device_call *c, str jwt, struct auth_token *token,
                                                  str *owner, str *name) {

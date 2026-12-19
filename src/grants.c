@@ -1157,10 +1157,6 @@ STATUS static enum status agent_adopt(const struct auth_registration *r, struct 
         buf_drop(&dir);
         buf_drop(&cached);
     }
-    if (st == status_ok) {
-        // git signs in to source with the agent device's tokens (git_credential.c).
-        st = auth_git_credential_register(err);
-    }
     return st;
 }
 

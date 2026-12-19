@@ -388,11 +388,7 @@ TEST(source_and_tailscale_tokens_are_their_audiences_own) {
     struct buf v;
     buf_init(&v, alloc_heap());
     token(&w, &k, buf_str(&id), "source", &(struct assertion){.life = 60, .jti = "s1"}, &r);
-    CHECK_EQ(r.status, 200U);
-    member(&r, "audience", &v);
-    CHECK_STR_EQ(buf_str(&v), STR("source"));
-    member(&r, "subject", &v);
-    CHECK_STR_EQ(buf_str(&v), STR("device:u1/treadmill"));
+    CHECK_EQ(r.status, 400U);
     buf_drop(&r.body);
 
     token(&w, &k, buf_str(&id), "tailscale", &(struct assertion){.life = 60, .jti = "t1"}, &r);
@@ -676,7 +672,7 @@ TEST(a_disabled_machine_a_demoted_owner_and_an_agents_audience_are_refused) {
     CHECK_EQ(r.status, 403U);
     CHECK(says(&r, "audience_not_allowed"));
     buf_drop(&r.body);
-    token(&w, &k, STR("dev_agent"), "source", &(struct assertion){.life = 60, .jti = "a2"}, &r);
+    token(&w, &k, STR("dev_agent"), "machine", &(struct assertion){.life = 60, .jti = "a2"}, &r);
     CHECK_EQ(r.status, 200U);
     buf_drop(&r.body);
 

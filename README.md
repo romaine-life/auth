@@ -131,8 +131,8 @@ tokens until their original 24-hour expiry.
 
 ## Tokens: the library (ORD-1174)
 
-`include/auth_token.h` is the C side's token library, moved here from ix/source (ORD-1173) so that
-auth and source share one copy. It checks JWTs (RS256 and ES256) against the issuers a program
+`include/auth_token.h` is the C side's token library, moved here from ix/source (ORD-1173),
+which is gone. It checks JWTs (RS256 and ES256) against the issuers a program
 trusts (`auth_trust`: an issuer's JWKS read through the host's fetch, re-read only for a key it lacks, or given inline),
 says what a checked token may do (`auth_rules`: grants by issuer, claim patterns and targets, plus
 targets anyone may read), and signs RS256 tokens as an issuer of its own (`auth_signer`: its JWKS and
@@ -330,7 +330,7 @@ in `src/server.c`). Nobody signs in there with a browser: its callers are the PC
 with stays open, each call checking its own proof: the device routes (`enroll`, `token`, `adopt`,
 `user/adopt`, `grants`, the admin's grants) and the approvals. Everything the cloud's
 auth shows a stranger is a 404, `/health` too (kb ix-takes-no-anonymous-calls): the pages, the browser sign-ins, the CLI's bot tokens, `/metrics`,
-`/ready`, discovery, `/api/ssh/ca` and the public keys, which source and the PCs have in their own builds.
+`/ready`, discovery, `/api/ssh/ca` and the public keys, which the PCs have in their own builds.
 
 At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
 own: the program routes the name `auth` to `auth_run`, and the release tool deploys it to both PCs
@@ -370,8 +370,7 @@ declared for upstairspc only:
 - the firewall rule `ix auth`: TCP 9420 from the house's PCs alone: the LAN, 192.168.50.0/24, and
   the PCs' own tailnet addresses; never the AKS front door's connector.
 
-Nothing outside the house calls it: its clients are the PCs, sessions, SSH certificates and
-source's tokens, and it works with no internet (kb auth-one-c-program-two-deployments). So it is
+Nothing outside the house calls it: its clients are the PCs, sessions and SSH certificates, and it works with no internet (kb auth-one-c-program-two-deployments). So it is
 not behind ix.romaine.life's front door. Clients reach it at upstairspc's tailnet name, never the bare
 LAN name: the adopts below carry cloud bearer tokens, good at auth.romaine.life too, which the LAN
 would carry in clear and the tailnet's WireGuard encrypts (hub ruling 2026-12-14, kb
@@ -965,21 +964,6 @@ for the home PCs). The key carries that tag and the restated prefs advertise it 
 node, which advertises none, takes it; a node already advertising other tags is refused with both
 named and left as it is; and with no tag in its settings (`auth_run`, this repo's own program),
 join refuses.
-
-## Signing git in to source (ORD-1173)
-
-`romaine-auth git-credential get|store|erase` is git's credential helper for source, the
-world's git service at `https://ix.romaine.life` (`src/git_credential.c`). On `get` for that
-host over https it asks the device-token exchange for audience `source`, a ten-minute token
-whose `aud` is `source` alone, and answers git `username=x-access-token` with the token as the
-password; source's access file grants on its `purpose`, `device` and `owner_sub` claims. Any
-other host, `store` and `erase` get no answer, and it refuses to write a token to a terminal.
-The token lasts minutes and is fetched on every fetch or push, so git's config lists this
-helper alone for that host (an empty entry first, clearing helpers read before it), and nothing
-saves it. That config is part of registering: `enroll` and `agent-device adopt` write the
-`[credential "https://ix.romaine.life"]` section into the account's `.gitconfig` (replacing any
-section of that name, leaving the rest), and `git-credential register` writes it for an account
-registered before them.
 
 ## CLI-approved bot-token flow
 
