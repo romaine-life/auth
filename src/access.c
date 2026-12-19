@@ -283,16 +283,6 @@ struct auth_peers {
     struct auth_access_file *file;
 };
 
-// The home instance's trust file, built in from release/trust.json: auth.romaine.life's keys, inline,
-// and the grants the consumer moves (AUT-21 10c to 10f) add.
-static const char trust_declared[] = {
-#embed "../release/trust.json"
-};
-
-str auth_trust_declared(void) {
-    return (str){trust_declared, sizeof trust_declared};
-}
-
 static const struct auth_access_shape peers_shape = {.what = "the trust file", .targets = "vouches"};
 
 enum status auth_peers_load(str path, struct auth_peers **out, struct error *err) {

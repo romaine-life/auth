@@ -33,9 +33,6 @@ enum : size_t { SERVER_HEADERS = 24 };
 // How often expired sessions are swept.
 enum : uint64_t { SERVER_SWEEP_MS = 60 * 60 * 1000 };
 
-// How long a pause gives the requests in hand: within what a move gives the apps (MOVE_HOLD_MS, 10 s).
-enum : uint64_t { SERVER_PAUSE_MS = 8'000 };
-
 struct auth_server {
     struct auth_server_config config;
     struct auth_signer *signer;
@@ -63,20 +60,9 @@ struct auth_server {
     struct serve_server pc_http; // PC sign-in's port, when the config names it
     bool pc_serving;
     struct logline_logger log; // the config's log file, when it names one
-    // What ends server_wait: auth_cancel() for `auth serve` (SIGINT, SIGTERM, the service's stop),
-    // or the role's own, which no signal reaches (auth_role_stop).
+    // What ends server_wait: auth_cancel() for `auth serve` (SIGINT, SIGTERM, the service's stop).
     struct netclient_cancel *stop;
-    // In the house program's one process (auth_role_start): each line goes to platform_log_fields,
-    // which the root writes to its log, never to the config's file or standard output.
-    bool platform_log;
     atomic_uint_fast64_t answered[SERVER_CLASSES];
-    struct auth_part *part; // its save and its host in the world; nullptr for `auth serve`
-    // A pause for a move (auth_role_pause) and the sweep, the one other user of the store, meet here.
-    struct platform_mutex pause_lock;
-    struct platform_cond swept;
-    bool sweeping; // under pause_lock
-    bool paused;   // under pause_lock: the store is closed, or about to be
-    bool broken;   // under pause_lock: the store didn't open again
 };
 
 STATUS enum status auth_server_config_read(str json, struct auth_server_config *out, struct error *err) {
@@ -438,8 +424,6 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
     *s = (struct auth_server){.config = *config};
     *config = (struct auth_server_config){};
     logline_logger_open(&s->log, buf_str(&s->config.log));
-    platform_mutex_init(&s->pause_lock);
-    platform_cond_init(&s->swept);
     buf_init(&s->jwks, alloc_heap());
     if (server_signer(buf_str(&s->config.issuer), buf_str(&s->config.signer_key), s->config.signer_key_generate,
                       &s->signer, err) != status_ok ||
@@ -598,8 +582,6 @@ void auth_server_free(struct auth_server *s) {
     auth_sshca_free(s->ssh_ca);
     logline_close(&s->log);
     auth_store_close(s->store);
-    platform_cond_finish(&s->swept);
-    platform_mutex_finish(&s->pause_lock);
     auth_signer_free(s->signer);
     buf_drop(&s->jwks);
     decl_drop(&auth_server_config_decl, &s->config);
@@ -609,18 +591,6 @@ void auth_server_free(struct auth_server *s) {
 // One logline line: to the config's file, or standard output.
 static void server_log(struct auth_server *s, enum logline_level level, str msg, const struct logline_field *fields,
                        size_t count) {
-    if (s->platform_log) {
-        struct platform_log_field few[16];
-        struct platform_log_field *pf = count <= 16 ? few : ALLOC(alloc_heap(), struct platform_log_field, count);
-        for (size_t i = 0; i < count; i++) {
-            pf[i] = (struct platform_log_field){.key = fields[i].key, .value = fields[i].value, .present = true};
-        }
-        platform_log_fields(level, msg, pf, count);
-        if (pf != few) {
-            ALLOC_DROP(alloc_heap(), pf, count);
-        }
-        return;
-    }
     if (logline_path(&s->log).len > 0) {
         logline_log(&s->log, level, msg, fields, count);
         return;
@@ -724,40 +694,6 @@ void auth_answer_field(struct auth_server_answer *out, str name, str value) {
     buf_put_byte(&out->fields, '\n');
 }
 
-// Whether ix's auth has anything at path. In ix nobody signs in with a browser: no provider is set up, and
-// its callers are the PCs, which sign in with their device keys. So it has the calls that prove their caller
-// (a machine's signed assertion, or a token auth signed), and nothing for a stranger, not even /health; the
-// pages, the metrics, discovery and the keys are the cloud's alone, whose visitors are strangers until
-// they have signed in (kb ix-takes-no-anonymous-calls). Source and the PCs have ix's public keys in their
-// own builds.
-static bool server_in_ix(str path) {
-    static const char *const calls[] = {
-        "/api/auth/device/enroll", // each device route by the token or assertion it carries (device.c)
-        "/api/auth/device/token",
-        "/api/auth/device/adopt",
-        "/api/auth/user/adopt",
-        "/api/auth/device/grants",
-        "/api/admin/machines/grants",
-        "/api/break-glass/active", // and each approval by the machine's token or the person's (approvals.c)
-        "/api/approvals/decide",
-        "/api/approvals/give",
-    };
-    static const char *const requests[] = {"/api/azure-access/requests", "/api/break-glass/requests",
-                                           "/api/agent-devices/requests"};
-    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
-        if (str_eq(path, str_from(calls[i]))) {
-            return true;
-        }
-    }
-    for (size_t i = 0; i < sizeof requests / sizeof requests[0]; i++) {
-        str base = str_from(requests[i]);
-        if (str_starts_with(path, base) && (path.len == base.len || path.ptr[base.len] == '/')) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void server_route(struct auth_server *s, const struct auth_server_request *req, struct auth_server_answer *out) {
     static const str text = STR("text/plain; charset=utf-8");
     str method = req->method;
@@ -845,12 +781,6 @@ static void server_route(struct auth_server *s, const struct auth_server_request
         if (str_eq(path, str_from(oidc_routes[i].path))) {
             oidc_route = i;
         }
-    }
-    if (s->part != nullptr && !server_in_ix(path)) {
-        out->status = 404;
-        out->content_type = text;
-        buf_put(&out->body, STR("not found\n"));
-        return;
     }
     if (str_eq(path, STR(AUTH_PC_CODE_PATH))) {
         // Never here, whatever the Host: a request on this port can come from anything that
@@ -1110,14 +1040,11 @@ void auth_server_answer_drop(struct auth_server_answer *a) {
     buf_drop(&a->body);
 }
 
-// The door for which (doors.h), or the socket a move handed across for it. The config's port and address are the
-// door's own on the house (9420 on every address); any other is a test's or a test world's, on loopback at its port.
+// The door for which (doors.h). The config's port and address are the door's own (9420 on every address); any
+// other is a test's, on loopback at its port.
 STATUS static enum status server_door(struct auth_server *s, enum auth_port which, uint16_t port,
                                       struct decl_door_open *out, struct error *err) {
     str bind = buf_str(&s->config.bind);
-    if (auth_part_take(s->part, which, port, bind, out)) {
-        return status_ok;
-    }
     if (which == auth_port_pc) {
         return auth_door_pc_sign_in(&(struct decl_door_test){.port = port}, out, err);
     }
@@ -1146,11 +1073,6 @@ STATUS enum status auth_server_start(struct auth_server *s, struct error *err) {
             return status_failed;
         }
         s->pc_serving = true;
-    }
-    if (auth_part_serving(s->part, &s->http, s->pc_serving ? &s->pc_http : nullptr, (uint16_t)s->config.port,
-                          s->pc_serving ? (uint16_t)s->config.pc_sign_in.value.port : 0, buf_str(&s->config.bind),
-                          err) != status_ok) {
-        return status_failed;
     }
     struct buf url;
     buf_init(&url, alloc_heap());
@@ -1198,28 +1120,8 @@ static void server_sweep_one(struct auth_server *s, const char *what, enum statu
     buf_drop(&msg);
 }
 
-// Whether the sweep has the store to itself and a move's pause waits for it; not while one holds it
-// (the next sweep does the work).
-static bool server_sweep_begin(struct auth_server *s) {
-    platform_mutex_lock(&s->pause_lock);
-    s->sweeping = !s->paused;
-    bool go = s->sweeping;
-    platform_mutex_unlock(&s->pause_lock);
-    return go;
-}
-
-static void server_sweep_end(struct auth_server *s) {
-    platform_mutex_lock(&s->pause_lock);
-    s->sweeping = false;
-    platform_cond_broadcast(&s->swept);
-    platform_mutex_unlock(&s->pause_lock);
-}
-
 // Deletes the expired sessions and sign-ins.
 static void server_sweep(struct auth_server *s) {
-    if (!server_sweep_begin(s)) {
-        return;
-    }
     uint32_t removed = 0;
     struct error err;
     enum status st = auth_sessions_sweep(s->sessions, &removed, &err);
@@ -1238,7 +1140,6 @@ static void server_sweep(struct auth_server *s) {
     removed = 0;
     st = auth_oidc_sweep(s->oidc, &removed, &err);
     server_sweep_one(s, "OAuth code and token", st, removed, &err);
-    server_sweep_end(s);
 }
 
 // The server's work: expired sessions swept, now and hourly, until s->stop ends; then the open
@@ -1261,10 +1162,10 @@ static void server_service_stop(void *ctx) {
     netclient_cancel_cancel(s->stop);
 }
 
-// `serve`'s args (--config FILE) read, the server made and serving, ending when stop does; in the
-// one process (platform_log), its lines go to platform_log_fields. On failure nothing is left.
-STATUS static enum status server_open(const str *args, size_t count, struct netclient_cancel *stop, bool platform_log,
-                                      struct auth_part *part, struct auth_server **out, struct error *err) {
+// `serve`'s args (--config FILE) read, the server made and serving, ending when stop does. On failure nothing is
+// left.
+STATUS static enum status server_open(const str *args, size_t count, struct netclient_cancel *stop,
+                                      struct auth_server **out, struct error *err) {
     *out = nullptr;
     if (count != 2 || !str_eq(args[0], STR("--config"))) {
         error_set(err, "serve --config FILE");
@@ -1281,22 +1182,11 @@ STATUS static enum status server_open(const str *args, size_t count, struct netc
     if (st != status_ok) {
         return status_failed;
     }
-    // In the one process every line goes to the host's log (platform_log_fields). A log file in
-    // the config would be opened and never written, so it's refused rather than left empty (the
-    // home instance's log, AUT-21).
-    if (platform_log && config.log.len > 0) {
-        auth_server_config_drop(&config);
-        error_set(err, "the config names a log, but in the house program auth's lines go to the program's log: "
-                       "leave \"log\" out");
-        return status_failed;
-    }
     struct auth_server *s = nullptr;
     if (auth_server_new(&config, &s, err) != status_ok) {
         return status_failed;
     }
     s->stop = stop;
-    s->platform_log = platform_log;
-    s->part = part;
     if (auth_server_start(s, err) != status_ok) {
         auth_server_free(s);
         return status_failed;
@@ -1307,7 +1197,7 @@ STATUS static enum status server_open(const str *args, size_t count, struct netc
 
 STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *err) {
     struct auth_server *s = nullptr;
-    if (server_open(args, count, auth_cancel(), false, nullptr, &s, err) != status_ok) {
+    if (server_open(args, count, auth_cancel(), &s, err) != status_ok) {
         return status_failed;
     }
     // As the Windows service "auth" when the Service Control Manager started it (at home, on
@@ -1318,113 +1208,4 @@ STATUS enum status auth_cmd_serve(const str *args, size_t count, struct error *e
     }
     auth_server_free(s);
     return status_ok;
-}
-
-// --- The house program's auth role (include/auth.h) ---------------------------------------------
-
-struct auth_role {
-    struct auth_server *server;
-    // Its own: no signal handler, no service; only auth_role_stop ends it.
-    struct netclient_cancel *stop;
-    struct auth_part *part; // nullptr: auth_role_start's, with no save
-};
-
-STATUS static enum status role_start(const str *args, size_t count, const struct auth_role_host *host,
-                                     struct auth_role **out, struct error *err) {
-    *out = nullptr;
-    struct auth_part *part = nullptr;
-    if (host != nullptr && auth_part_open(host, &part, err) != status_ok) {
-        return status_failed;
-    }
-    struct auth_role *r = ALLOC(alloc_heap(), struct auth_role, 1);
-    *r = (struct auth_role){.stop = netclient_cancel_new(), .part = part};
-    if (server_open(args, count, r->stop, true, part, &r->server, err) != status_ok) {
-        auth_part_close(part);
-        netclient_cancel_unref(r->stop);
-        ALLOC_DROP(alloc_heap(), r, 1);
-        return status_failed;
-    }
-    *out = r;
-    return status_ok;
-}
-
-STATUS enum status auth_role_start(const str *args, size_t count, struct auth_role **out, struct error *err) {
-    return role_start(args, count, nullptr, out, err);
-}
-
-STATUS enum status auth_role_start_in(const str *args, size_t count, const struct auth_role_host *host,
-                                      struct auth_role **out, struct error *err) {
-    return role_start(args, count, host, out, err);
-}
-
-bool auth_role_pause(struct auth_role *r, struct buf *why) {
-    struct auth_server *s = r->server;
-    uint64_t deadline = platform_timer_ms() + SERVER_PAUSE_MS;
-    struct error err;
-    struct serve_server *servers[AUTH_PORTS] = {&s->http, s->pc_serving ? &s->pc_http : nullptr};
-    for (size_t i = 0; i < AUTH_PORTS; i++) {
-        uint64_t now = platform_timer_ms();
-        if (servers[i] != nullptr && serve_pause(servers[i], now < deadline ? deadline - now : 0, &err) != status_ok) {
-            buf_put(why, error_text(&err));
-            return false;
-        }
-    }
-    platform_mutex_lock(&s->pause_lock);
-    s->paused = true;
-    while (s->sweeping && platform_timer_ms() < deadline) {
-        (void)platform_cond_wait_ms(&s->swept, &s->pause_lock, deadline - platform_timer_ms());
-    }
-    bool sweeping = s->sweeping;
-    platform_mutex_unlock(&s->pause_lock);
-    if (sweeping) {
-        buf_put(why, STR("still removing expired records"));
-        return false;
-    }
-    auth_store_pause(s->store);
-    return true;
-}
-
-void auth_role_resume(struct auth_role *r) {
-    struct auth_server *s = r->server;
-    struct error err;
-    if (auth_store_paused(s->store) && auth_store_resume(s->store, &err) != status_ok) {
-        // It can't answer without its store: it ends, saying why.
-        const struct logline_field fields[] = {{STR("error"), error_text(&err)}};
-        server_log(s, logline_level_error, STR("the store didn't open again after a pause"), fields, 1);
-        platform_mutex_lock(&s->pause_lock);
-        s->broken = true;
-        platform_mutex_unlock(&s->pause_lock);
-        netclient_cancel_cancel(r->stop);
-        auth_part_ended(r->part);
-        return;
-    }
-    platform_mutex_lock(&s->pause_lock);
-    s->paused = false;
-    platform_mutex_unlock(&s->pause_lock);
-    serve_resume(&s->http);
-    if (s->pc_serving) {
-        serve_resume(&s->pc_http);
-    }
-}
-
-int auth_role_wait(struct auth_role *r) {
-    int code = server_wait(r->server);
-    platform_mutex_lock(&r->server->pause_lock);
-    bool broken = r->server->broken;
-    platform_mutex_unlock(&r->server->pause_lock);
-    return broken ? 1 : code;
-}
-
-void auth_role_stop(struct auth_role *r) {
-    netclient_cancel_cancel(r->stop);
-}
-
-void auth_role_free(struct auth_role *r) {
-    if (r == nullptr) {
-        return;
-    }
-    auth_server_free(r->server);
-    auth_part_close(r->part);
-    netclient_cancel_unref(r->stop);
-    ALLOC_DROP(alloc_heap(), r, 1);
 }

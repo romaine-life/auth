@@ -2,9 +2,10 @@
 // outside ix. The build makes the only code that opens them (<auth_doors.h>), and ix.exe says them in its record.
 #define AUTH_DOORS(IN, OUT, KEEPS)                                                                                 \
     IN(home, network, 9420, DECL_DOOR_BY_DEVICE_KEY | DECL_DOOR_BY_TOKEN | DECL_DOOR_BOOTSTRAP,                    \
-       "the house's PCs over the tailnet, whose addresses alone the firewall lets in: a device's signed "          \
-       "assertion, or a token sign-in signed",                                                                     \
-       "the home sign-in on the services PC: a device adopted, its grants, its tokens, until the cloud's cutover") \
+       "nobody in ix: no part of ix opens it. It is auth's server's own port, which romaine-life/auth-service "    \
+       "builds into auth.romaine.life's server from this code (AUT-21)",                                            \
+       "auth.romaine.life's sign-in, outside ix; ix signs nothing for outside tools (kb "                            \
+       "absorbed-systems-during-genesis)")                                                                          \
     IN(pc_sign_in, loopback, 0, DECL_DOOR_BY_GATEWAY,                                                              \
        "the gateway's PC sign-in listener; on loopback alone until the house's config names it",                   \
        "a PC's sign-in code, the one thing it answers")                                                            \
@@ -31,5 +32,4 @@
     OUT(tailscaled,                                                                                                \
         "http://local-tailscaled.sock unix:/var/run/tailscale/tailscaled.sock "                                    \
         "unix:\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled",                                \
-        DECL_DOOR_BY_SAME_USER, "this PC's tailscaled, its LocalAPI over its socket or named pipe")                \
-    KEEPS(store, disk, "the home sign-in's store, signer key and SSH CA, in ix's home")
+        DECL_DOOR_BY_SAME_USER, "this PC's tailscaled, its LocalAPI over its socket or named pipe")

@@ -25,42 +25,6 @@ struct auth_settings {
 int auth_run(const str *args, size_t count);
 int auth_run_with(const struct auth_settings *settings, const str *args, size_t count);
 
-// ---- auth's server in this process, as `romaine-auth serve <args>` runs it: the house program's
-// auth role. No exit, no signal handler and no Windows service on this path (those stay with
-// `serve`); its log lines go to platform_log_fields. It may be started again after it ends.
-struct auth_role;
-// Reads args as `serve` takes them, without the word "serve" (--config FILE), reads the config and
-// starts serving. On failure nothing is left running and err says why.
-STATUS enum status auth_role_start(const str *args, size_t count, struct auth_role **out, struct error *err);
-// Waits until it has stopped: auth_role_stop, or its own end. Its exit code: 0 for a clean stop.
-int auth_role_wait(struct auth_role *r);
-// From any thread, at most once, before or during wait: makes auth_role_wait return soon.
-void auth_role_stop(struct auth_role *r);
-// After wait has returned: frees it, finishing the open requests. nullptr is ignored.
-void auth_role_free(struct auth_role *r);
-
-// ---- auth as a part of the world (ix.md 7): its save, and its pause for a move
-
-// What the role says to whoever runs it, each called from any of its threads (ix/entry's entry_app_up
-// and entry_app_wake).
-struct auth_role_host {
-    void *ctx;
-    void (*up)(void *ctx);    // it serves
-    void (*ended)(void *ctx); // it stopped by itself: auth_role_wait returns soon
-    str save;                 // its save's path; empty: auth's in the world's saves folder
-};
-// auth_role_start for host (copied), with a save: on the ports a move handed across when there are
-// any. auth_role_start keeps no save and can't be moved.
-STATUS enum status auth_role_start_in(const str *args, size_t count, const struct auth_role_host *host,
-                                      struct auth_role **out, struct error *err);
-// For a move: takes no more requests, with the ports still open, finishes the ones in hand and closes
-// the store, which the next build opens. False, with why, when requests don't end in time.
-// auth_role_resume follows, unless the move went through.
-bool auth_role_pause(struct auth_role *r, struct buf *why);
-// The move is off: the store opened again, with what the next build may have written, and requests
-// taken again, the ones who waited first. Neither is called once auth_role_stop has been.
-void auth_role_resume(struct auth_role *r);
-
 // ---- Calls for an app in the one process (ORD-442's Q1): what approve, deny and give do, as
 // records, printing nothing. An app reads these, never romaine-auth's text (ORD-684).
 

@@ -486,23 +486,8 @@ STATUS enum status auth_server_new(struct auth_server_config *config, struct aut
 // Stops it, when it was started, and gives back what it holds.
 void auth_server_free(struct auth_server *s);
 
-// --- auth as a part of the world (part.c) ---------------------------------------------------------
-
+// The two ports auth's server listens at: its main one, and PC sign-in's when the config names it.
 enum auth_port : uint8_t { auth_port_main, auth_port_pc };
-#define AUTH_PORTS 2U
-// Its save, and who runs it. nullptr for `auth serve`, which has neither; each call below then does
-// nothing.
-struct auth_part;
-// Opens and reads host's save.
-STATUS enum status auth_part_open(const struct auth_role_host *host, struct auth_part **out, struct error *err);
-void auth_part_close(struct auth_part *p);
-// The socket a move handed across for the port and address asked for, into out: false when there is none.
-bool auth_part_take(struct auth_part *p, enum auth_port which, uint16_t port, str bind, struct decl_door_open *out);
-// auth serves, at main and at pc (nullptr: none), as the config's ports and address ask: the sockets kept for a
-// move, the save written, and the host told.
-STATUS enum status auth_part_serving(struct auth_part *p, struct serve_server *main, struct serve_server *pc,
-                                     uint16_t main_port, uint16_t pc_port, str bind, struct error *err);
-void auth_part_ended(struct auth_part *p);
 
 // --- The other instance (access.c, ORD-1174) -----------------------------------------------------
 //
@@ -520,9 +505,6 @@ void auth_part_ended(struct auth_part *p);
 //                "vouches": ["azure-federation"], "access": "read"}]}
 struct auth_peers;
 
-// The home instance's trust file as this release declares it (release/trust.json, built in): what
-// `trust --write FILE` writes whole, each release, for the house program's auth role (AUT-21).
-str auth_trust_declared(void);
 
 // The trust file at path; an issuer whose keys are a URL in place of a key set is refused.
 STATUS enum status auth_peers_load(str path, struct auth_peers **out, struct error *err);

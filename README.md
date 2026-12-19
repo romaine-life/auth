@@ -318,108 +318,24 @@ record was read at; a stale one is refused, and the caller reads again.
 The signing key isn't a record: it stays in `signer_key`, which no other app reads. Providers'
 tokens on accounts, sessions and OAuth tokens aren't kept: everyone signs in once more at cutover.
 
-### At home: the house program's `auth` role (AUT-21 10b)
+### Not at home: ix runs no sign-in (SES-1020, 2026-12-18)
 
-**As a part of the world** (ix.md 7), auth is started with `auth_role_start_in` and keeps a save
-(`src/part.c`, `gen/auth_save/`): its listening sockets, which a move hands to the next build.
-`auth_role_pause` finishes the requests in hand with the ports still open and closes the store, which
-the next build opens. `auth_role_resume` opens it again when the move is refused.
+ix's auth signs nothing for anyone outside ix (kb `absorbed-systems-during-genesis`, TWO PKIs: each ix is its own
+trust root, and the outside world has its own, auth.romaine.life, OpenBao and the cloud SSH CA; neither issues for
+the other). So ix runs no auth server. The house program's `auth` role is gone from ix/roles, and with it the role's
+API here (`auth_role_*`), its save (`src/part.c`, `gen/auth_save/`), `server_in_ix`, `trust --write` and the trust
+file built in (`release/trust.json`). What converge set up for it on upstairspc goes with it: `config.json`,
+`trust.json`, the signer key, the SSH CA key and the store under ix's home, and genesis's `ix auth` firewall rule
+(TCP 9420). bs-ssh asks auth.romaine.life alone for its certificate (genesis `bs/`).
 
-**In ix it answers only callers that prove who they are** (kb ix-takes-no-anonymous-calls; `server_in_ix`
-in `src/server.c`). Nobody signs in there with a browser: its callers are the PCs. What a sign-in begins
-with stays open, each call checking its own proof: the device routes (`enroll`, `token`, `adopt`,
-`user/adopt`, `grants`, the admin's grants) and the approvals. Everything the cloud's
-auth shows a stranger is a 404, `/health` too (kb ix-takes-no-anonymous-calls): the pages, the browser sign-ins, the CLI's bot tokens, `/metrics`,
-`/ready`, discovery, `/api/ssh/ca` and the public keys, which the PCs have in their own builds.
+What ix keeps of auth is ix's own identity alone: its key, the lineage statements, and the proof on the ixes' link
+(`include/auth_ix_key.h`, `src/ix_key.c`).
 
-At home auth is a role of the house program (SES-1014's ruling, ORD-1195), not a release of its
-own: the program routes the name `auth` to `auth_run`, and the release tool deploys it to both PCs
-with the rest. It serves on upstairspc at the root of its own listener, port 9420, with the issuer
-`https://ix.romaine.life/auth` and the public URL `http://upstairspc.taileb0dfc.ts.net:9420`,
-upstairspc's name on the tailnet (AUT-21). The issuer is
-the tokens' `iss` alone: an identifier, never fetched or resolved. Every address auth gives a
-browser or client (discovery's endpoints, sign-in's redirect_uri, `/cli`, the approval pages'
-links, the assertions' URLs, the session cookie's Secure) comes from `public_url`. Started by
-Windows' Service Control Manager, `serve` runs as the service `auth` until its stop (ix/platform's
-`platform_service_run`); otherwise it runs until SIGINT or SIGTERM.
-
-What the house program's home-sync steps set up on upstairspc (house-program-shell, ORD-1198),
-declared for upstairspc only:
-
-- the role `auth` in the house program's one process, as the PC's user, from
-  `D:\Programs\anvil\auth\config.json` (the root's src/main.c). Its folder is `D:\Programs\anvil\auth`,
-  in the house program's home. It was `D:\auth` until v0.1.19, but D:'s top level is Nelson's (kb
-  pc-drive-layout). converge's roles carried its signer key and store over;
-- `D:\Programs\anvil\auth\config.json`: `{"issuer": "https://ix.romaine.life/auth", "public_url":
-  "http://upstairspc.taileb0dfc.ts.net:9420", "bind": "0.0.0.0", "port": 9420, "signer_key":
-  "D:\Programs\anvil\auth\signer.pem", "store": "D:\Programs\anvil\auth\store",
-  "trust": "D:\Programs\anvil\auth\trust.json"}`. It names no `log`: in the house program auth's
-  lines go to the program's log (kb world-owns-every-log), and a role's config that names one is
-  refused, since the file would be opened and never written. The store is the
-  house's records layer over that folder (`house_host` of one member) until the house's one log is
-  born;
-- the trust file, written whole each release by `romaine-auth trust --write FILE` from the one built
-  into the program (`release/trust.json`), as `source access --write` writes source's: nobody edits
-  it by hand. It names auth.romaine.life's issuer, its public keys inline (its JWKS as it stands),
-  and what its tokens may vouch for here. Its grants: `home-pcs` (10c) lets a cloud
-  machine token (`purpose: machine`) vouch for `device-adopt`; `home-users` and `home-admins` (10d)
-  let a person's token (`role` user, admin) vouch for `user-adopt`; 10e and 10f add theirs. When
-  the cloud's key changes, a new release carries its new key set;
-- the signer key `D:\Programs\anvil\auth\signer.pem`, made once and never again: a new key would leave every
-  holder of a token from the old one unable to check it;
-- the firewall rule `ix auth`: TCP 9420 from the house's PCs alone: the LAN, 192.168.50.0/24, and
-  the PCs' own tailnet addresses; never the AKS front door's connector.
-
-Nothing outside the house calls it: its clients are the PCs, sessions and SSH certificates, and it works with no internet (kb auth-one-c-program-two-deployments). So it is
-not behind ix.romaine.life's front door. Clients reach it at upstairspc's tailnet name, never the bare
-LAN name: the adopts below carry cloud bearer tokens, good at auth.romaine.life too, which the LAN
-would carry in clear and the tailnet's WireGuard encrypts (hub ruling 2026-12-14, kb
-auth-home-tokens-tailnet-only); ix/auth-client refuses a home URL that is neither https nor on the
-tailnet. Port 9420, never through public DNS. Its issuer, `https://ix.romaine.life/auth`, is an
-identifier only.
-
-A PC gets its home device with no person, by `POST /api/auth/device/adopt` (AUT-21 10c): `token`,
-its current machine token from auth.romaine.life, which the trust file must let vouch for
-`device-adopt`; `public_key_jwk`, its device key's public half; and `assertion`, an ES256 JWT that
-key signs, whose `kid`, `iss` and `sub` are the token's `sub` (`device:<owner>/<name>`) and whose
-`aud` is this instance's `<public_url>/api/auth/device/adopt`, at most five minutes long, its `jti`
-used once. The device's name and owner are the token's, so a token for nelsonpc adopts only
-nelsonpc; an agent device isn't adopted. It answers as enroll does (`device_id`, `name`,
-`token_url`, `machine_subject`), revoking a live device of that owner with that name. It writes one
-device record and the machine's account and gives no access: a token for it still needs its owner
-to be an approved user here. The route is interim: the PCs hold a registration at each instance
-until the cloud's C cutover (AUT-21 #22447), which removes it.
-
-The owner of a device adopted here takes their user record the same way, by `POST
-/api/auth/user/adopt` (AUT-21 10d): `token`, their own token from auth.romaine.life, which the
-trust file's `home-users` and `home-admins` grants let vouch for `user-adopt`. Only a person
-approved there (role `user` or `admin`, no `device` claim, not a bot's or a service's token) who
-owns a live device here; anyone else is refused (`no_device`). The role here is never looser than
-the cloud's: a new record takes the cloud's role, a record already here is lowered to it when the
-cloud's is lower and is never raised, and a role here that is neither (a disabled account) stays.
-It answers `subject` and `role`. Interim, as adopt: the cloud's C cutover removes it.
-
-An adopted machine's SSH grants (`apps.ssh`) are the cloud's, never its own (AUT-21 Ruling 5):
-adopt copies them from the machine token it vouches for, and `POST /api/auth/device/grants` with
-`{token}`, the machine's current token from auth.romaine.life vouched for `device-adopt`, writes
-them over the machine's here, removals included. converge's device step sends it every run. It
-needs no assertion, since replayed it only writes what the cloud says, and it reads the grants from
-the token's own payload. Each grant is checked as an administrator's would be. Grants are edited in
-one place, the cloud, and no administrator sets them here. It answers `subject` and `apps`.
-Interim, as adopt.
-
-An adopted machine's owner needs no record here for the machine exchange (AUT-21 Ruling 7). The
-cloud mints a machine token only for an approved owner, so adopt and each grants re-sync record its
-vouch for that owner (`auth.owner-vouch`, as of the token's `iat`). The exchange then passes on an
-approved person here (admin or user) or, with no record of them, a vouch under an hour old. A
-record here with any other role (disabled) refuses whatever the cloud vouched. With no record and no
-fresh vouch, home doesn't know and says so: 409 `owner_unvouched`, which auth-client takes as home
-out of reach and asks the cloud, which refuses a disabled owner itself. The vouch makes no one a
-person here: enroll, sign-in, personal tokens and sponsorship still need a record. Interim, as adopt.
-
-Neither instance needs the other up. Each one's trust file holds the other's public keys inline,
-never a URL to fetch them from, so the cloud never reaches into the house. Rotating a signer key is
-then a change to the trust file on both sides.
+The server code stays, because [romaine-life/auth-service](https://forgejo.romaine.life/romaine-life/auth-service)
+builds auth.romaine.life's server from it (AUT-21): sign-in, tokens, the SSH CA, devices, grants, the store, and
+the two instances' trust file (`auth_peers`, the config's `trust`; the cloud names none). So do the door its main
+port opens through (`home` in `doors.h`), and the adopt, user-adopt, grants and owner-vouch routes, which only a home
+instance answered. Nothing in ix opens that door or serves those routes.
 
 ## Where it runs
 
@@ -428,8 +344,7 @@ chart or tofu stack: a world member ships no deployed service (kb world-members-
 The cloud deployment is [romaine-life/auth-service](https://forgejo.romaine.life/romaine-life/auth-service),
 auth's split (AUT-19). That repository builds this program's Linux image from ix/auth at the
 version the world's list names, and holds the chart, the tofu and the TypeScript service the
-program replaces (AUT-21, ORD-1174). At home the program is the house program's `auth` role
-(AUT-21 10b). Sections here that name a `.ts` file, a `k8s/` path or a Postgres table describe that
+program replaces (AUT-21, ORD-1174). ix runs none of it (above). Sections here that name a `.ts` file, a `k8s/` path or a Postgres table describe that
 TypeScript service, whose code and chart are in auth-service.
 
 ## Endpoints

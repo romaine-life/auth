@@ -22,7 +22,7 @@ ix/netclient
 ix/platform
 # The sign-in's callback on loopback (ORD-557), and auth's own server.
 ix/serve
-# auth's save (its ports, handed across a move).
+# ix's own key's save and the ixes it knows (ix_key.c).
 ix/save
 # The PC sign-in certificate's SHA-256 and the PSA crypto netclient readies; tokens' RS256 and
 # ES256 checks and the signer's RSA key (token.c, signer.c).
