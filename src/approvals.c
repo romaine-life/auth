@@ -398,12 +398,8 @@ static void approval_notify(struct auth_devices *d) {
 }
 
 // A status request held open (?wait=N): settled says, from the store, whether to answer now, at once
-// and again after each decision, until the wait ends. Its last reading is the answer.
+// and again after each decision, until the wait ends. A wait of 0 is one look. Its last reading is the answer.
 static void approval_hold(struct auth_device_call *c, uint64_t wait_ms, retry_check_fn *settled, void *look) {
-    if (wait_ms == 0) {
-        (void)settled(look);
-        return;
-    }
     struct error waited; // the wait's end is no failure: the request is answered as it stands
     (void)retry_ready_wait(c->d->decided, STR("a decision"), wait_ms, nullptr, settled, look, &waited);
 }
