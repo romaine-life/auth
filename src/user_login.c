@@ -19,6 +19,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "base/ascii.h"
 
 enum : int64_t {
     USER_LOGIN_CODE_LIFE_S = 5 * 60,
@@ -118,7 +119,7 @@ const char *auth_user_login_redirect_problem(str uri) {
     if (sep == uri.len || sep == 0) {
         return "redirect_uri must be an absolute URL";
     }
-    if (!auth_equal_fold_ascii(str_slice(uri, 0, sep), STR("http"))) {
+    if (!ascii_same_fold(str_slice(uri, 0, sep), STR("http"))) {
         return "redirect_uri must use http";
     }
     if (str_find(uri, STR("#")) < uri.len) {
@@ -164,7 +165,7 @@ const char *auth_user_login_redirect_problem(str uri) {
     if (number < 1 || number > 65535 || number == 80) {
         return "redirect_uri must include an explicit port";
     }
-    if (!auth_equal_fold_ascii(host, STR("localhost")) && !str_eq(host, STR("127.0.0.1")) &&
+    if (!ascii_same_fold(host, STR("localhost")) && !str_eq(host, STR("127.0.0.1")) &&
         !str_eq(host, STR("[::1]"))) {
         return "redirect_uri must target localhost, 127.0.0.1, or ::1";
     }

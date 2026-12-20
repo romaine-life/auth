@@ -28,6 +28,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "base/ascii.h"
 
 // A flow lasts ten minutes; its cookie, as Better Auth's state cookie, five.
 enum : int64_t { SIGNIN_LIFE_S = 10 * 60, SIGNIN_COOKIE_S = 5 * 60 };
@@ -494,7 +495,7 @@ static bool signin_person_of(struct auth_signin *s, const struct auth_signin_pro
     }
     (void)auth_token_claim(t, STR("email"), &person->email);
     (void)auth_token_claim(t, STR("name"), &person->name);
-    auth_to_lower(&person->email_lower, person->email);
+    ascii_to_lower(&person->email_lower, person->email);
     // Google's email_verified; Microsoft's when it sends one, else the email among its verified
     // ones (optional claims), as Better Auth's providers read them.
     if (auth_token_claim(t, STR("email_verified"), &v)) {

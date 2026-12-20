@@ -838,7 +838,7 @@ STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *
         buf_init(&line, alloc_heap());
         buf_put(&line, STR("import: "));
         auth_import_summary(&counts, &line);
-        auth_println(buf_str(&line));
+        platform_stdout_line(buf_str(&line));
         buf_drop(&line);
     }
     buf_drop(&keys);

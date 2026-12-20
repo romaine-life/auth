@@ -40,7 +40,7 @@ void auth_print_pending(str kind, str id, str approve_url, int64_t request_expir
         auth_json_str(&j, "scope", scope);
     }
     auth_json_end(&j);
-    auth_println(buf_str(&out));
+    platform_stdout_line(buf_str(&out));
     buf_drop(&out);
 }
 
@@ -123,7 +123,7 @@ enum status auth_run_wait(str kind, const str *args, size_t count, auth_wait_fn 
         auth_json_i64(&j, "grantExpiresAt", d.grant_expires_at);
         auth_json_i64(&j, "requestExpiresAt", d.request_expires_at);
         auth_json_end(&j);
-        auth_println(buf_str(&out));
+        platform_stdout_line(buf_str(&out));
         buf_drop(&out);
     } else if (st == status_ok) {
         str status = buf_str(&d.status);
@@ -514,7 +514,7 @@ STATUS static enum status bg_print_grants(str session, const struct grants_list 
             grants_write_grant(&out, &grants->items[i]);
         }
         buf_put_byte(&out, ']');
-        auth_println(buf_str(&out));
+        platform_stdout_line(buf_str(&out));
         buf_drop(&out);
         return status_ok;
     }
@@ -584,7 +584,7 @@ STATUS static enum status bg_cmd_status(const str *args, size_t count, struct er
         struct buf out;
         buf_init(&out, alloc_heap());
         grants_write_grant(&out, found);
-        auth_println(buf_str(&out));
+        platform_stdout_line(buf_str(&out));
         buf_drop(&out);
     } else {
         grants_print_line(str_eq(buf_str(&found->kind), STR("azure")) ? STR("Azure grant") : STR("Break-glass grant"),
@@ -700,7 +700,7 @@ enum status auth_cmd_give(const str *args, size_t count, struct error *err) {
         auth_json_str(&j, "session", buf_str(&g.session));
         auth_json_i64(&j, "grantExpiresAt", g.grant_expires_at);
         auth_json_end(&j);
-        auth_println(buf_str(&out));
+        platform_stdout_line(buf_str(&out));
         buf_drop(&out);
     }
     decl_drop(&auth_given_decl, &g);
@@ -791,7 +791,7 @@ enum status auth_cmd_cluster(const str *args, size_t count, struct error *err) {
         struct buf out;
         buf_init(&out, alloc_heap());
         auth_exec_credential(&t, &out);
-        auth_println(buf_str(&out));
+        platform_stdout_line(buf_str(&out));
         buf_drop(&out);
     }
     decl_drop(&auth_cluster_token_decl, &t);
@@ -830,7 +830,7 @@ STATUS static enum status agent_wait_decided(str id, struct auth_decided *d, str
 // Go's writeJSON: json as one line on standard output, or written to path for the other account.
 STATUS static enum status agent_write_json(str path, str json, struct error *err) {
     if (path.len == 0) {
-        auth_println(json);
+        platform_stdout_line(json);
         return status_ok;
     }
     struct buf data;

@@ -7,18 +7,9 @@
 #include <yyjson.h>
 
 #include "auth_internal.h"
+#include "base/utf8.h"
 
 // --- Output and errors ---------------------------------------------------------------------------
-
-void auth_println(str text) {
-    struct buf line;
-    buf_init(&line, alloc_heap());
-    buf_put(&line, text);
-    buf_put_byte(&line, '\n');
-    struct error err;
-    (void)platform_stdout_write(buf_str(&line), &err);
-    buf_drop(&line);
-}
 
 void auth_eprint(str text) {
     struct error err;
@@ -32,7 +23,7 @@ void auth_printlnf(const char *format, ...) {
     va_start(args, format);
     buf_vformat(&line, format, args);
     va_end(args);
-    auth_println(buf_str(&line));
+    platform_stdout_line(buf_str(&line));
     buf_drop(&line);
 }
 
@@ -60,33 +51,10 @@ enum status auth_fail(struct error *err, str text) {
 
 // --- UTF-8 and Go's spaces -------------------------------------------------------------------------
 
-// Go's unicode.IsSpace.
-static bool util_is_space(uint32_t r) {
-    switch (r) {
-    case '\t':
-    case '\n':
-    case '\v':
-    case '\f':
-    case '\r':
-    case ' ':
-    case 0x85:
-    case 0xA0:
-    case 0x1680:
-    case 0x2028:
-    case 0x2029:
-    case 0x202F:
-    case 0x205F:
-    case 0x3000:
-        return true;
-    default:
-        return r >= 0x2000 && r <= 0x200A;
-    }
-}
-
 // The width of the space at s[at], or 0 when none starts there.
 static size_t util_space_at(str s, size_t at) {
     size_t w = 0;
-    return util_is_space(utf8_decode(s, at, &w)) ? w : 0;
+    return utf8_is_space(utf8_decode(s, at, &w)) ? w : 0;
 }
 
 str auth_trim_space(str s) {
@@ -101,7 +69,7 @@ str auth_trim_space(str s) {
     size_t end = s.len;
     while (end > start) {
         size_t w = 0;
-        if (!util_is_space(utf8_decode_last(str_slice(s, start, end - start), end - start, &w))) {
+        if (!utf8_is_space(utf8_decode_last(str_slice(s, start, end - start), end - start, &w))) {
             break;
         }
         end -= w;
@@ -133,33 +101,6 @@ void auth_join(struct buf *out, const str *items, size_t count, str sep) {
             buf_put(out, sep);
         }
         buf_put(out, items[i]);
-    }
-}
-
-bool auth_equal_fold_ascii(str a, str b) {
-    if (a.len != b.len) {
-        return false;
-    }
-    for (size_t i = 0; i < a.len; i++) {
-        char x = a.ptr[i];
-        char y = b.ptr[i];
-        if (x >= 'A' && x <= 'Z') {
-            x = (char)(x - 'A' + 'a');
-        }
-        if (y >= 'A' && y <= 'Z') {
-            y = (char)(y - 'A' + 'a');
-        }
-        if (x != y) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void auth_to_lower(struct buf *out, str s) {
-    for (size_t i = 0; i < s.len; i++) {
-        char c = s.ptr[i];
-        buf_put_byte(out, c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c);
     }
 }
 

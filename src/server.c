@@ -598,7 +598,7 @@ static void server_log(struct auth_server *s, enum logline_level level, str msg,
     struct buf line;
     buf_init(&line, alloc_heap());
     logline_format(&line, logline_now(), platform_process_id(), level, msg, fields, count);
-    auth_println(buf_str(&line));
+    platform_stdout_line(buf_str(&line));
     buf_drop(&line);
 }
 

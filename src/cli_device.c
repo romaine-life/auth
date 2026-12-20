@@ -24,6 +24,7 @@
 #include "auth/records.h"
 #include "auth_internal.h"
 #include "auth_token.h"
+#include "base/ascii.h"
 
 enum : int64_t {
     CLI_EXPIRES_S = 10 * 60,
@@ -667,7 +668,7 @@ STATUS static enum status cli_previous(struct auth_cli_device *d, struct buf *ou
         buf_init(&misc, alloc_heap());
         buf_init(&lower, alloc_heap());
         cli_squeeze(buf_str(&m.misc), &misc);
-        auth_to_lower(&lower, buf_str(&misc));
+        ascii_to_lower(&lower, buf_str(&misc));
         buf_put_byte(&lower, '\n');
         bool again = false;
         str rest = buf_str(&seen);

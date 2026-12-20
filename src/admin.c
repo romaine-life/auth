@@ -13,6 +13,7 @@
 #include "auth/records.h"
 #include "auth_internal.h"
 #include "auth_token.h"
+#include "base/ascii.h"
 
 struct auth_admin {
     struct auth_store *store;
@@ -251,7 +252,7 @@ static bool admin_email_each(void *ctx, str key, uint64_t version, const void *m
     (void)version;
     struct admin_email_find *f = ctx;
     const struct auth_rec_user *u = msg;
-    f->found = auth_equal_fold_ascii(u->email, f->email);
+    f->found = ascii_same_fold(u->email, f->email);
     return !f->found;
 }
 
@@ -262,7 +263,7 @@ static void admin_enroll(struct auth_admin *a, const struct auth_server_request 
         buf_init(bufs[i], alloc_heap());
     }
     admin_form(req->body, "email", &raw);
-    auth_to_lower(&email, auth_trim_space(buf_str(&raw)));
+    ascii_to_lower(&email, auth_trim_space(buf_str(&raw)));
     buf_clear(&raw);
     admin_form(req->body, "name", &raw);
     buf_put(&name, auth_trim_space(buf_str(&raw)));

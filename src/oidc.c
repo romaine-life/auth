@@ -28,6 +28,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "base/ascii.h"
 
 enum : int64_t {
     OIDC_CODE_LIFE_S = 10 * 60,          // the plugin's codeExpiresIn
@@ -683,7 +684,7 @@ static bool oidc_credentials(const struct auth_server_request *req, struct oidc_
                              struct auth_server_answer *out) {
     *basic = false;
     str auth = req->authorization;
-    if (auth.len < 6 || !auth_equal_fold_ascii(str_slice(auth, 0, 6), STR("Basic "))) {
+    if (auth.len < 6 || !ascii_same_fold(str_slice(auth, 0, 6), STR("Basic "))) {
         return true;
     }
     *basic = true;
@@ -1283,7 +1284,7 @@ static void oidc_refresh_grant(struct auth_oidc *p, struct oidc_param *params, s
 
 static bool oidc_form(str content_type) {
     str form = STR("application/x-www-form-urlencoded");
-    if (content_type.len < form.len || !auth_equal_fold_ascii(str_slice(content_type, 0, form.len), form)) {
+    if (content_type.len < form.len || !ascii_same_fold(str_slice(content_type, 0, form.len), form)) {
         return false;
     }
     return content_type.len == form.len || content_type.ptr[form.len] == ';' || content_type.ptr[form.len] == ' ';
@@ -1468,7 +1469,7 @@ static void oidc_bearer_refused(struct auth_server_answer *out, const char *erro
 
 static void oidc_userinfo(struct auth_oidc *p, const struct auth_server_request *req, struct auth_server_answer *out) {
     str auth = req->authorization;
-    str token = auth.len > 7 && auth_equal_fold_ascii(str_slice(auth, 0, 7), STR("Bearer "))
+    str token = auth.len > 7 && ascii_same_fold(str_slice(auth, 0, 7), STR("Bearer "))
                     ? auth_trim_space(str_slice(auth, 7, auth.len))
                     : STR("");
     struct auth_rec_oauth_access access = {};

@@ -32,6 +32,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "base/ascii.h"
 
 enum : int64_t {
     SESSION_LIFE_S = 7 * 24 * 60 * 60, // Better Auth's expiresIn
@@ -403,7 +404,7 @@ bool auth_sessions_service_email(str email) {
     }
     str domain = str_slice(email, at + 1, email.len);
     for (size_t i = 0; i < sizeof session_service_domains / sizeof session_service_domains[0]; i++) {
-        if (auth_equal_fold_ascii(domain, str_from(session_service_domains[i]))) {
+        if (ascii_same_fold(domain, str_from(session_service_domains[i]))) {
             return true;
         }
     }

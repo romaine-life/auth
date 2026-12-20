@@ -264,7 +264,7 @@ STATUS enum status auth_cmd_make_key(const str *args, size_t count, struct error
         buf_init(&line, alloc_heap());
         logline_format(&line, logline_now(), platform_process_id(), logline_level_info, STR("signing key made"),
                        fields, sizeof fields / sizeof fields[0]);
-        auth_println(buf_str(&line));
+        platform_stdout_line(buf_str(&line));
         buf_drop(&line);
     }
     buf_drop(&kid);

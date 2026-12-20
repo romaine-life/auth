@@ -28,6 +28,7 @@
 
 #include "auth/records.h"
 #include "auth_internal.h"
+#include "base/ascii.h"
 
 enum : int64_t { PC_CODE_LIFE_S = 60 };
 enum : size_t { PC_CODE_BYTES = 32 };
@@ -171,7 +172,7 @@ bool auth_pc_xfcc_certificate(str header, struct buf *pem) {
             }
             value = str_slice(value, 1, value.len - 2);
         }
-        if (!auth_equal_fold_ascii(key, STR("cert"))) {
+        if (!ascii_same_fold(key, STR("cert"))) {
             continue;
         }
         if (found || !pc_percent_decode(value, pem)) {

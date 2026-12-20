@@ -25,8 +25,6 @@ struct yyjson_val;
 
 // --- Output and errors (lib.rs) ----------------------------------------------------------------
 
-// Go's fmt.Println to standard output; a failed write is ignored, as Go ignores it.
-void auth_println(str text);
 // Go's fmt.Fprint(os.Stderr, ...).
 void auth_eprint(str text);
 // The same, formatted.
@@ -56,9 +54,6 @@ str auth_trim_space(str s);
 void auth_fields(str s, struct decl_strs *list, struct allocator *a);
 // Go's strings.Join, appended to out.
 void auth_join(struct buf *out, const str *items, size_t count, str sep);
-// Go's strings.EqualFold for ASCII, and ToLower, appended to out.
-bool auth_equal_fold_ascii(str a, str b);
-void auth_to_lower(struct buf *out, str s);
 // Go's url.QueryEscape and url.PathEscape, appended to out.
 void auth_query_escape(struct buf *out, str s);
 void auth_path_escape(struct buf *out, str s);

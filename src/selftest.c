@@ -83,6 +83,6 @@ STATUS enum status auth_cmd_self_test(struct error *err) {
     if (st != status_ok) {
         return self_test_fail(err, step, &why);
     }
-    auth_println(STR("self-test: ok"));
+    platform_stdout_line(STR("self-test: ok"));
     return status_ok;
 }

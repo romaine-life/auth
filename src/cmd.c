@@ -39,7 +39,7 @@ void auth_op_path(str arg, struct buf *out) {
 static void cmd_version(void) {
     str version = buildinfo_tag();
     if (version.len == 0) {
-        auth_println(STR("romaine-auth: development build, not from CI"));
+        platform_stdout_line(STR("romaine-auth: development build, not from CI"));
         return;
     }
     auth_printlnf("romaine-auth %.*s", (int)version.len, version.ptr);
@@ -123,7 +123,7 @@ STATUS static enum status cmd_pc_cert(size_t count, struct error *err) {
     if (authclient_pc_cert_install(&installed, &e) != status_ok) {
         return auth_from_client(&e, err);
     }
-    auth_println(installed ? STR("installed") : STR("current"));
+    platform_stdout_line(installed ? STR("installed") : STR("current"));
     return status_ok;
 }
 
@@ -162,7 +162,7 @@ STATUS static enum status cmd_whoami(const str *args, size_t count, struct error
     auth_json_str(&j, "role", buf_str(&c.role));
     auth_json_str(&j, "subject", buf_str(&c.sub));
     auth_json_end(&j);
-    auth_println(buf_str(&out));
+    platform_stdout_line(buf_str(&out));
     buf_drop(&out);
     authclient_claims_drop(&c);
     return status_ok;
@@ -250,7 +250,7 @@ STATUS static enum status cmd_tailnet(const struct auth_settings *settings, cons
     buf_init(&message, alloc_heap());
     enum status st = auth_join_tailnet(settings->tailnet_tag, f.force, &message, err);
     if (st == status_ok) {
-        auth_println(buf_str(&message));
+        platform_stdout_line(buf_str(&message));
     }
     buf_drop(&message);
     return st;
@@ -358,7 +358,7 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
         if (auth_user_login(err) != status_ok) {
             return status_failed;
         }
-        auth_println(STR("Personal sign-in saved."));
+        platform_stdout_line(STR("Personal sign-in saved."));
         return status_ok;
     }
     if (str_eq(name, STR("whoami"))) {
