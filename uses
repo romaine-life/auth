@@ -1,37 +1,13 @@
-# What romaine-auth builds against (pipeline-templates suites/c/uses.mjs): a world component as
-# <owner/repo>, an outside library by its name on the world's list (ix/ix release/outside.pin).
+# What ix/auth builds against in ix: ix's own key alone (include/auth_ix_key.h, src/ix_key.c). A world
+# component as <owner/repo>, an outside library by its name on the world's list (ix/ix release/outside.pin).
 ix/base
-# The machine's key, its assertions and token exchange, the credential files, and OpenBao as
-# the machine.
+# The link's view of who an ix is (authclient_link.h), which auth_ix_key_who fills.
 ix/auth-client
-# version answers with the release.
-ix/buildinfo
-# The waits for a decision held open, and for the sign-in's callback.
-ix/retry
-# The flags, read as Go's flag package reads them, and auth's answers read as JSON.
-ix/decl
-# The sign-in page opened in the person's browser through the world, and the store's records'
-# messages, generated from gen/auth/records.proto, and their codec.
-ix/language
-# The store: auth's records on the house's records layer, one member over a folder (house_host).
-ix/house
-# platform's headers name logline's levels in their log calls, so romaine-auth reads logline's
-# header through them; the server's request lines (server.c).
-ix/logline
-# Every call to auth, Tailscale and OpenBao, built for slow, lossy links, and PSA's SHA-256.
-ix/netclient
-# Files, the sign-in callback's listener, the outside programs' door, signals and the clock.
+# The chip's lock and signature, the clock, files and the mutexes.
 ix/platform
-# The sign-in's callback on loopback (ORD-557), and auth's own server.
-ix/serve
-# ix's own key's save and the ixes it knows (ix_key.c).
-ix/save
-# The PC sign-in certificate's SHA-256 and the PSA crypto netclient readies; tokens' RS256 and
-# ES256 checks and the signer's RSA key (token.c, signer.c).
+# PSA's crypto readied (netclient_crypto_start) for the key's P-256.
+ix/netclient
 mbedtls
-# The ssh command's Ed25519 key pair and its files, the code nas-admin's and phone's keys use.
-ix/ssh-world
-# A raw JSON value written back as Go writes it, and tokens and key sets read.
-yyjson
-# The SSH CA's ed25519 signature over the certificates it issues (sshca.c), as ix/ssh-world signs.
-monocypher
+# The key's save and the ixes it knows, and their messages generated from gen/*/save.proto.
+ix/save
+ix/language

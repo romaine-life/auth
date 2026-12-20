@@ -1,11 +1,11 @@
 // ix's own key (auth_ix_key.h).
-#include "auth_internal.h"
-
 #include "auth_ix_key.h"
 
 #include <inttypes.h>
 #include <string.h>
 
+#include <base/codec.h>
+#include <language.h>
 #include <mbedtls/platform_util.h>
 #include <netclient.h>
 #include <platform.h>
