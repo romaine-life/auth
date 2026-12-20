@@ -1093,7 +1093,7 @@ STATUS enum status auth_cmd_self_test(struct error *err);
 
 // import (import.c): the TypeScript service's Postgres, as pg_dump's plain format writes it, into
 // an empty store, once (ORD-1174, cutover). What it carries and drops is in import.c's head.
-#define AUTH_IMPORT_TABLES 16U
+#define AUTH_IMPORT_TABLES 17U
 struct auth_import_counts {
     uint32_t carried[AUTH_RECORD_COUNT];
     uint32_t previous_keys;
@@ -1107,6 +1107,8 @@ STATUS enum status auth_import(struct auth_store *store, str dump, struct buf *p
                                struct auth_import_counts *counts, struct error *err);
 // One line: each record type's count, the keys, and each dropped table's rows.
 void auth_import_summary(const struct auth_import_counts *c, struct buf *out);
+// `import --dump FILE --store DIR --previous-keys FILE`: DIR missing or empty, or refused before
+// the store is opened, its files untouched; FILE written only when the import succeeds.
 STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *err);
 
 // --- Tokens: what token.c and signer.c share (include/auth_token.h) ----------------------------

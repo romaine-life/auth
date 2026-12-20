@@ -11,11 +11,19 @@
 // reads only each key's id and public JWK, which it writes out as the config's previous_keys, so
 // tokens the TypeScript service signed still check until they run out (seven days at most,
 // mint-jwt-helpers.ts MAX_TTL_SECONDS). The private key column is never read: the cloud signs
-// with a key of its own (make-key).
+// with a key of its own (make-key). continue_request is dropped too: a session's ask to go on after
+// its PRs land (AGT-83), a decision nothing reads since the TypeScript service took the continue
+// kind out (AUT-17, auth 3e5e1ba), its table left behind only because the service made it at
+// startup and never dropped it; a pending one expired in thirty minutes, and auth has no such kind.
 //
 // Any other table with rows stops the import, as does a carried table missing a column it reads, an
 // account at a provider other than Microsoft or Google, or one that holds a password: each would be
 // data lost without a word.
+//
+// It goes into a store folder that is missing or empty, and refuses any other before it opens the
+// store, so a refused import leaves the folder's files as they were. An import that stops part way
+// leaves what it put: it is run again into a new folder, which takes the store's place only once an
+// import into it has succeeded.
 #include <string.h>
 #include <yyjson.h>
 
@@ -52,6 +60,7 @@ static const struct import_table import_tables[] = {
     {"oauth_access_token", import_drop},
     {"oauth_refresh_token", import_drop},
     {"oauth_consent", import_drop},
+    {"continue_request", import_drop},
     {"__drizzle_migrations", import_drop},
 };
 #define IMPORT_TABLE_COUNT (sizeof import_tables / sizeof import_tables[0])
@@ -789,6 +798,23 @@ void auth_import_summary(const struct auth_import_counts *c, struct buf *out) {
     }
 }
 
+// The store's folder, before the store is opened (which writes its files): missing or empty, or
+// the import is refused with nothing written.
+STATUS static enum status import_store_empty(str dir, struct error *err) {
+    struct platform_buf_list names;
+    platform_buf_list_init(&names, alloc_heap());
+    enum status st = platform_dir_list(dir, &names, err);
+    if (st == status_ok && names.len > 0) {
+        error_set(err,
+                  "the store's folder %.*s already holds files: the import goes into an empty store, once (import "
+                  "into a new folder, and put it in the store's place when the import succeeds)",
+                  (int)dir.len, dir.ptr);
+        st = status_failed;
+    }
+    platform_buf_list_drop(&names);
+    return st;
+}
+
 STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *err) {
     static const char usage[] = "import --dump FILE --store DIR --previous-keys FILE";
     str dump_path = {};
@@ -812,6 +838,9 @@ STATUS enum status auth_cmd_import(const str *args, size_t count, struct error *
     }
     if (dump_path.len == 0 || store_dir.len == 0 || keys_path.len == 0) {
         error_set(err, "%s", usage);
+        return status_failed;
+    }
+    if (import_store_empty(store_dir, err) != status_ok) {
         return status_failed;
     }
     struct buf dump;
