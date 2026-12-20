@@ -592,14 +592,6 @@ static uint64_t ix_who_knows(void *ctx, str pc) {
     return generation;
 }
 
-// The first line of what *left has left, taken from it.
-static str ix_key_line(str *left) {
-    size_t end = str_find(*left, STR("\n"));
-    str line = str_slice(*left, 0, end);
-    *left = end < left->len ? str_slice(*left, end + 1, left->len - end - 1) : STR("");
-    return line;
-}
-
 // What is signed to prove who this is: nothing else the key signs begins so.
 static void ix_key_proof(uint64_t generation, str claim, struct buf *out) {
     buf_format(out, "ix-proof %" PRIu64 "\n%.*s", generation, (int)claim.len, claim.ptr);
@@ -623,7 +615,7 @@ STATUS static enum status ix_who_show(void *ctx, uint64_t since, str claim, stru
         buf_put(&text, buf_str(&k->before));
         buf_put(&text, buf_str(&k->statement));
         for (str left = buf_str(&text); left.len > 0;) {
-            str line = ix_key_line(&left);
+            str line = str_cut(&left, STR("\n"));
             struct ix_key_said said;
             if (ix_key_read(line, &said) && said.generation > since) {
                 buf_put(out, line);
@@ -644,7 +636,7 @@ STATUS static enum status ix_who_show(void *ctx, uint64_t since, str claim, stru
 // Follows the statements in left from *generation and *public_key on, to the last one's.
 static bool ix_key_follow(str left, str pc, uint64_t *generation, str *public_key) {
     while (left.len > 0) {
-        str line = ix_key_line(&left);
+        str line = str_cut(&left, STR("\n"));
         struct ix_key_said said;
         if (!ix_key_read(line, &said) || !str_eq(said.pc, pc) || said.generation != *generation + 1 ||
             !ix_key_signed_by(said.signed_text, said.signature, *public_key)) {
@@ -664,15 +656,15 @@ STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth
 STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
                                           str shown, str claim, struct error *err) {
     str left = shown;
-    str proof = ix_key_line(&left);
+    str proof = str_cut(&left, STR("\n"));
     str family = left;
     while (family.len > 0 && !str_starts_with(family, STR("ix-family "))) {
-        (void)ix_key_line(&family);
+        (void)str_cut(&family, STR("\n"));
     }
     str statements = str_slice(left, 0, left.len - family.len);
     statements = statements.len > 0 && statements.ptr[statements.len - 1] == '\n' ? str_slice(statements, 0, statements.len - 1)
                                                                                  : statements;
-    str line = ix_key_line(&family);
+    str line = str_cut(&family, STR("\n"));
     str first = {};
     if (line.len == 0) {
         error_set(err, "no ix of that PC is known here");
@@ -707,7 +699,7 @@ STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct aut
         return ix_family_check(k, saved, pc, shown, claim, err);
     }
     str left = shown;
-    str proof = ix_key_line(&left);
+    str proof = str_cut(&left, STR("\n"));
     size_t space = str_find(proof, STR(" "));
     uint64_t says = 0;
     for (size_t i = 0; i < space && i < 19; i++) {
@@ -794,7 +786,7 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     str public_key;
     uint64_t generation = 0;
     for (str left = said; left.len > 0;) {
-        if (!ix_known_line(ix_key_line(&left), &pc, &generation, &public_key)) {
+        if (!ix_known_line(str_cut(&left, STR("\n")), &pc, &generation, &public_key)) {
             error_set(err, "what it says of the ixes it knows doesn't read");
             return status_failed;
         }
@@ -802,7 +794,7 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     enum status s = status_ok;
     platform_mutex_lock(&k->lock);
     for (str left = said; left.len > 0 && s == status_ok;) {
-        (void)ix_known_line(ix_key_line(&left), &pc, &generation, &public_key);
+        (void)ix_known_line(str_cut(&left, STR("\n")), &pc, &generation, &public_key);
         struct auth_ix_known_save *saved = nullptr;
         if (str_eq(pc, k->of.pc)) {
             continue;
