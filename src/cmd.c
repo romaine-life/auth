@@ -6,7 +6,7 @@
 #include "auth_internal.h"
 
 #define USAGE                                                                                                          \
-    "use enroll NAME, pc-cert, user-login, whoami [--human], token --out FILE [--audience openproject], home-token "  \
+    "use enroll NAME, pc-cert, user-login, whoami [--human], token --out FILE [--audience NAME], home-token "         \
     "--role ROLE --out FILE, ssh [-t] --user USER HOST [COMMAND...], azure "                                      \
     "request --reason TEXT [--session ID] [--minutes N] [--no-wait] | azure wait ID [--json] | azure login, "         \
     "break-glass request --reason TEXT --session ID --scope TEXT [--minutes N] [--no-wait] | break-glass wait ID "    \
@@ -14,27 +14,6 @@
     "--minutes N, approve|deny --kind break-glass|azure-access|agent-device ID, agent-device "                        \
     "key|request|wait|registration|adopt, cluster token [--session ID], tailnet join [--force], serve --config "      \
     "FILE, or version"
-
-void auth_op_path(str arg, struct buf *out) {
-    bool drive = arg.len >= 3 &&
-                 ((arg.ptr[0] >= 'A' && arg.ptr[0] <= 'Z') || (arg.ptr[0] >= 'a' && arg.ptr[0] <= 'z')) &&
-                 arg.ptr[1] == ':' && arg.ptr[2] == '/';
-    if (!drive) {
-        buf_put(out, arg);
-        return;
-    }
-    str rest = str_slice(arg, 3, arg.len - 3);
-    // `.` stops at a line break; the lazy match takes the first /api/v3/ before one.
-    str line = str_slice(rest, 0, str_find(rest, STR("\n")));
-    size_t at = str_find(line, STR("/api/v3/"));
-    if (at == line.len) {
-        buf_put(out, arg);
-        return;
-    }
-    buf_put(out, STR("/api/v3/"));
-    size_t after = at + STR("/api/v3/").len;
-    buf_put(out, str_slice(rest, after, rest.len - after));
-}
 
 static void cmd_version(void) {
     str version = buildinfo_tag();
@@ -55,31 +34,6 @@ static void cmd_version(void) {
     if (built.len > 0) {
         auth_printlnf("built %.*s", (int)built.len, built.ptr);
     }
-}
-
-// Go's requestBody: an API call's body from the file named, or stdin for --body-stdin, so a secret
-// never goes on the command line. None is an empty body.
-STATUS static enum status cmd_request_body(const str *args, size_t count, struct buf *out, struct error *err) {
-    if (count == 0) {
-        return status_ok;
-    }
-    if (str_eq(args[0], STR("--body-stdin"))) {
-        size_t limit = (size_t)10 << 20;
-        char chunk[16384];
-        while (out->len < limit) {
-            size_t want = limit - out->len < sizeof chunk ? limit - out->len : sizeof chunk;
-            size_t got = 0;
-            if (platform_tty_read_stdin(chunk, want, &got, err) != status_ok) {
-                return status_failed;
-            }
-            if (got == 0) {
-                break;
-            }
-            buf_put(out, (str){chunk, got});
-        }
-        return status_ok;
-    }
-    return platform_file_read(args[0], out, err);
 }
 
 STATUS static enum status cmd_grant(const str *args, size_t count, struct error *err) {
@@ -198,21 +152,14 @@ STATUS static enum status cmd_token(const str *args, size_t count, struct error 
         error_set(err, "token requires --out FILE; credentials are never printed");
         return status_failed;
     }
-    // OpenProject answers at home only: its token comes from the machine's own client in ix's
-    // secrets (auth-client's, from the wad), as `op` gets it, never from auth.romaine.life's exchange (OPADMIN-23).
     struct authclient_credentials result;
     struct authclient_error e;
-    enum status st;
-    if (str_eq(f.audience, STR("openproject"))) {
-        st = authclient_read_openproject_credentials(auth_cancel(), &result, &e);
-    } else {
-        struct authclient_fields fields = {0};
-        if (f.audience.len > 0) {
-            authclient_fields_set(&fields, STR("audience"), f.audience);
-        }
-        st = authclient_exchange(auth_cancel(), &fields, &result, &e);
-        authclient_fields_drop(&fields);
+    struct authclient_fields fields = {0};
+    if (f.audience.len > 0) {
+        authclient_fields_set(&fields, STR("audience"), f.audience);
     }
+    enum status st = authclient_exchange(auth_cancel(), &fields, &result, &e);
+    authclient_fields_drop(&fields);
     if (st != status_ok) {
         return auth_from_client(&e, err);
     }
@@ -287,53 +234,6 @@ STATUS static enum status cmd_home_token(const str *args, size_t count, struct e
     return st;
 }
 
-// An API call's answer on stdout as it came, whether or not the call then failed.
-STATUS static enum status cmd_answer(enum status st, const struct buf *out, const struct authclient_error *e,
-                              struct error *err) {
-    struct error ignored;
-    if (out->len > 0) {
-        (void)platform_stdout_write(buf_str(out), &ignored);
-    }
-    return st == status_ok ? status_ok : auth_from_client(e, err);
-}
-
-STATUS static enum status cmd_op(const str *args, size_t count, struct error *err) {
-    if (count < 3 ||
-        (!str_eq(args[1], STR("get")) && !str_eq(args[1], STR("post")) && !str_eq(args[1], STR("patch")))) {
-        error_set(err, "op get|post|patch /api/v3/PATH [BODY-FILE]");
-        return status_failed;
-    }
-    struct buf path;
-    buf_init(&path, alloc_heap());
-    auth_op_path(args[2], &path);
-    if (!str_starts_with(buf_str(&path), STR("/api/v3/"))) {
-        buf_drop(&path);
-        error_set(err, "an OpenProject API path is required");
-        return status_failed;
-    }
-    struct buf body;
-    buf_init(&body, alloc_heap());
-    enum status st = cmd_request_body(&args[3], count - 3, &body, err);
-    if (st == status_ok) {
-        struct buf method;
-        struct buf out;
-        buf_init(&method, alloc_heap());
-        buf_init(&out, alloc_heap());
-        for (size_t i = 0; i < args[1].len; i++) {
-            char c = args[1].ptr[i];
-            buf_put_byte(&method, c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c);
-        }
-        struct authclient_error e;
-        st = authclient_openproject_request(auth_cancel(), buf_str(&method), buf_str(&path), buf_str(&body), &out, &e);
-        st = cmd_answer(st, &out, &e, err);
-        buf_drop(&method);
-        buf_drop(&out);
-    }
-    buf_drop(&body);
-    buf_drop(&path);
-    return st;
-}
-
 STATUS static enum status cmd_run(const struct auth_settings *settings, const str *args, size_t count,
                                   struct error *err) {
     if (count == 0) {
@@ -393,9 +293,6 @@ STATUS static enum status cmd_run(const struct auth_settings *settings, const st
     }
     if (str_eq(name, STR("ssh"))) {
         return auth_cmd_ssh(&args[1], count - 1, err);
-    }
-    if (str_eq(name, STR("op"))) {
-        return cmd_op(args, count, err);
     }
     if (str_eq(name, STR("--self-test")) && count == 1) {
         return auth_cmd_self_test(err);

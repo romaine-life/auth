@@ -345,11 +345,6 @@ STATUS enum status auth_tailscaled_state(str socket, struct netclient_cancel *ca
 STATUS enum status auth_tailscaled_up(str socket, struct netclient_cancel *cancel, str prefs, str key, str tag,
                                       bool force, bool have_node_key, struct error *err);
 
-// --- The command line (cmd.c) -------------------------------------------------------------------
-
-// Go's opPath: Git Bash's C:/Program Files/Git/api/v3/x back to /api/v3/x, appended to out.
-void auth_op_path(str arg, struct buf *out);
-
 // --- The OS's own calls (os.c) -----------------------------------------------------------------
 
 bool auth_os_windows(void);

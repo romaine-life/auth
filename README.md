@@ -49,7 +49,7 @@ matters.
 Home tools sign in as their machine with
 [auth-client](https://forgejo.romaine.life/ix/auth-client), the library that was
 this repository's `client` package (AUT-14). It holds the machine key, its assertions, auth's
-token exchange, home tokens and OpenProject credentials. `romaine-auth`'s own
+token exchange and home tokens. `romaine-auth`'s own
 commands are the C program here (`src/*.c`), built on auth-client, so a release of this
 repository reaches no other tool. The machine key is the Windows TPM key; there is no
 plaintext key fallback, and on Linux and macOS a command that needs the key answers that
@@ -67,7 +67,6 @@ romaine-auth user-login
 romaine-auth whoami --human
 romaine-auth ssh --user nelson nelsonpc hostname
 romaine-auth ssh -t --user nelson nelsonpc ordos -L at session attach
-romaine-auth op get /api/v3/users/me
 romaine-auth home-token --role shows --out FILE
 romaine-auth version
 ```
@@ -85,7 +84,7 @@ also runs clang-tidy and the house checker. The differences from the Rust are li
 ORD-369. One difference from the Go: a `grant` file's string escapes are sent as Go escapes
 the characters, where Go's Marshal kept them as written.
 
-Every call `romaine-auth` and auth-client make to auth, OpenBao, OpenProject or Tailscale
+Every call `romaine-auth` and auth-client make to auth, OpenBao or Tailscale
 goes through [netclient](https://forgejo.romaine.life/ix/netclient), the home
 tools' client for slow, lossy links (a hotel Wi-Fi at 250 ms and heavy loss, with the
 tunnel home up). No call has a total-duration cap. Connecting and the TLS handshake are
@@ -96,11 +95,9 @@ doubling to 30 seconds) for up to ten minutes, each retry printing
 `slow link to <host>: <short error>, retrying (n) in <d>` to stderr, and a call that never
 gets through fails naming the host and how long it was tried. A request is resent only
 when that cannot repeat an action: a failure before any byte of it was written is resent
-whatever the method, and a later one only for GET, HEAD, OPTIONS, PUT or DELETE, or a
-request the code marks `netclient.Idempotent` (only the OpenProject client-credentials
-grant, which just issues another token). So `op post`/`op patch` (`work-item-management set`, `work-item-management comment`), OpenBao
-logins, and auth's token exchanges are never resent once sent, nor on a 5xx.
-Redirect policy is each client's own: auth, OpenBao and OpenProject calls never follow one.
+whatever the method, and a later one only for GET, HEAD, OPTIONS, PUT or DELETE. So OpenBao
+logins and auth's token exchanges are never resent once sent, nor on a 5xx.
+Redirect policy is each client's own: auth and OpenBao calls never follow one.
 
 `home-token` (auth-client's `HomeToken`) gets a five-minute token OpenBao signs for a home service, with no call to this service, and reuses it from `home-token-<role>.json` beside `machine-token.json` until a minute before it expires; `IsHomeDevice` recognizes one, and its `device` claim names the machine, because its `sub` is an OpenBao entity UUID.
 
@@ -116,13 +113,9 @@ genesis (`genesis setup ssh <pc>`), not by romaine-auth or ix: ix doesn't config
 the hexadecimal SHA-256 of sorted-key JSON containing the request fields other than
 `assertion`. `audience=tailscale` returns a five-minute federation token, subject `machine:<device name>`, for the romaine.life tailnet's trust credential (the one exact `api.tailscale.com/...` entry in `FEDERATION_AUDIENCE_ALLOWLIST`): the machine trades it at Tailscale for a tagged, pre-approved join, so a home PC rejoins the tailnet with no browser sign-in and no stored key (AUT-10).
 
-auth has no OpenProject audience: OpenProject answers at home only, so
-`romaine-auth token --audience openproject` and `romaine-auth op` read the machine's own
-OpenProject client from ix's secrets (`devices/<device>/openproject/client_id` and
-`client_secret`, through auth-client, which ix gives its secrets at its start) and sign in to
-OpenProject directly. homesvc's `machine-account` (genesis's `genesis_homesvc` since 2026-12-19)
-provisions those clients, a distinct OpenProject administrator account per machine
-(Nelson's current permission choice).
+romaine-auth reaches no OpenProject: `token --audience openproject` and `op get|post|patch
+/api/v3/...` went (SES-1020; kb absorbed-systems-during-genesis): ix's work items are its own
+records, which `work-item-management` changes.
 
 Revocation stops new exchanges. Already-issued credentials expire naturally: fifteen
 minutes for first-party machine tokens and ten for SSH certificates. Old clients omitting the audience are refused so they cannot select machine subjects as personal trees. Legacy device-as-human tokens must be

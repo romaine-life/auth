@@ -1,8 +1,8 @@
 # What romaine-auth builds against (pipeline-templates suites/c/uses.mjs): a world component as
 # <owner/repo>, an outside library by its name on the world's list (ix/ix release/outside.pin).
 ix/base
-# The machine's key, its assertions and token exchange, the credential files, OpenBao and
-# OpenProject as the machine.
+# The machine's key, its assertions and token exchange, the credential files, and OpenBao as
+# the machine.
 ix/auth-client
 # version answers with the release.
 ix/buildinfo
