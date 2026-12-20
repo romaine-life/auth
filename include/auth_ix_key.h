@@ -34,7 +34,8 @@
 #include <base.h>
 #include <stdint.h>
 
-// The chip's lock (platform/chip.h's calls), which a test stands in for: sign nullptr, the PC's.
+// The chip's lock (authclient_chip.h's calls, its busy answers waited out), which a test stands in for: sign nullptr,
+// the PC's.
 struct auth_ix_key_chip {
     enum status (*lock)(str name, str secret, struct buf *out, struct error *err);
     enum status (*unlock)(str name, str locked, uint8_t *secret, size_t *len, struct error *err);

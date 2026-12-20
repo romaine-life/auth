@@ -55,7 +55,7 @@ repository reaches no other tool. The machine key is the Windows TPM key; there 
 plaintext key fallback, and on Linux and macOS a command that needs the key answers that
 machine authentication is available on Windows only (auth-client keeps no Linux or
 macOS key store: nothing at home calls one). The TPM takes one command at a time and turns the
-rest away while busy, so a busy answer is retried for up to ten seconds (AUT-5). `user-login` stores personal credentials in `user-token.json`;
+rest away while busy, so a busy answer is waited out for up to 30 seconds (AUT-5; auth-client's `authclient_chip.h`, through ix/retry). `user-login` stores personal credentials in `user-token.json`;
 machine refresh uses `machine-token.json`. Neither reads the old mixed
 `auth-token.json`, and machine renewal never updates a human credential.
 

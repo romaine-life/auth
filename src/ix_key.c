@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include <authclient_chip.h>
 #include <base/codec.h>
 #include <language.h>
 #include <mbedtls/platform_util.h>
@@ -155,13 +156,13 @@ static void ix_key_now(struct auth_ix_key *k, uint64_t generation, str public_ke
 
 STATUS static enum status ix_key_lock(const struct auth_ix_key *k, str secret, struct buf *out, struct error *err) {
     return k->of.chip != nullptr ? k->of.chip->lock(k->of.chip_key, secret, out, err)
-                                 : platform_chip_lock(k->of.chip_key, secret, out, err);
+                                 : authclient_chip_lock(k->of.chip_key, secret, out, err);
 }
 
 STATUS static enum status ix_key_unlock(const struct auth_ix_key *k, str locked, uint8_t secret[PLATFORM_CHIP_SECRET_MOST],
                                  size_t *len, struct error *err) {
     return k->of.chip != nullptr ? k->of.chip->unlock(k->of.chip_key, locked, secret, len, err)
-                                 : platform_chip_unlock(k->of.chip_key, locked, secret, len, err);
+                                 : authclient_chip_unlock(k->of.chip_key, locked, secret, len, err);
 }
 
 static psa_key_attributes_t ix_key_pair(psa_key_usage_t usage) {
@@ -358,7 +359,7 @@ STATUS static enum status ix_family_sign(struct auth_ix_key *k, str public_key, 
     uint8_t signature[IX_KEY_SIGNATURE];
     enum status s = k->of.chip != nullptr && k->of.chip->sign != nullptr
                         ? k->of.chip->sign(k->of.device_key, k->of.device_make, d.bytes, signature, err)
-                        : platform_chip_sign(k->of.device_key, k->of.device_make, d.bytes, signature, err);
+                        : authclient_chip_sign(k->of.device_key, k->of.device_make, d.bytes, signature, err);
     if (s == status_ok) {
         buf_clear(&k->family);
         buf_put(&k->family, buf_str(&text));
