@@ -754,6 +754,10 @@ STATUS static enum status ix_known_again(struct auth_ix_key *k, const struct aut
     if (it->founded == 0) {
         error_set(err, "its line isn't the one of generation %" PRIu64 " known here, and when that one began was never shown here",
                   it->generation);
+    } else if (it->founded > now) { // not cut to now: an older ix's line would then count as later
+        error_set(err, "that PC's line known here began at %" PRId64 " (Unix seconds), which is still to come, as its clock was wrong "
+                       "then: no other counts as later until then, or until this PC's ix-known.save is moved away",
+                  it->founded);
     } else if (line->founded <= it->founded) {
         error_set(err, "its line began at %" PRId64 " (Unix seconds), and that PC's known here at %" PRId64 ": it is an older ix",
                   line->founded, it->founded);
@@ -840,6 +844,11 @@ STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct aut
         ix_whole_ask(k, pc, false);
         if (generation != it->generation || founded != it->founded) {
             s = ix_known_keep(k, saved, pc, generation, public_key, founded, err);
+        }
+        if (s != status_ok && generation == it->generation) { // the ix known already: when its line began is learnt another time
+            const struct platform_log_field fields[] = {{STR("pc"), pc, true}, {STR("why"), error_text(err), true}};
+            platform_log_fields(logline_level_warn, STR("when a PC's line of ixes began isn't kept"), fields, 2);
+            s = status_ok;
         }
     } else if (ix_family_check(k, pc, shown, claim, &line, &no_line) == status_ok) {
         s = ix_known_again(k, saved, it, &line, err);
