@@ -9,7 +9,10 @@
 #include <language.h>
 #include <mbedtls/platform_util.h>
 #include <netclient.h>
-#include <platform.h>
+#include <platform/chip.h>
+#include <platform/core.h>
+#include <platform/file.h>
+#include <platform/thread.h>
 #include <psa/crypto.h>
 #include <save.h>
 

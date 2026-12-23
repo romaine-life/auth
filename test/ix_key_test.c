@@ -4,7 +4,7 @@
 #include <string.h>
 
 #include <auth_ix_key.h>
-#include <platform.h>
+#include <platform/file.h>
 #include <save/kit.h>
 #include <test_harness.h>
 
