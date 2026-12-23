@@ -7,6 +7,7 @@ message Known {
   string pc = 1;
   uint64 generation = 2;
   string public_key = 3;
+  int64 founded = 4; // when the first ix of its line was, Unix seconds; 0: its line wasn't shown whole yet
 }
 
 message Save {

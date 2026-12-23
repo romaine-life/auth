@@ -99,14 +99,19 @@ uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 // moved on since shows the statements that lead from the generation known to its own, each signed by the key
 // before, and is then known by the new one. An older generation is refused.
 //
+// A PC that lost its disk founds an ix anew, whose statements lead from none known. It is known again by its lineage's
+// birth's sign, which that PC's chip alone can make, when its line was founded after the one known: an older ix of that
+// PC's has as good a sign, and is refused. When a line was founded is kept as it is first shown whole.
+//
 // An ix of another PC becomes known by its lineage's birth's sign on that PC (above), or by the hub's word: the hub
 // says which ixes it knows, over a connection on which it has proven itself, and each keeps the others. A word of an
-// older generation than is known changes nothing. No ix makes another on a PC over the link: a birth is genesis's
+// older generation than is known changes nothing, nor does one of a PC that has a device key here, which shows its line itself. No ix makes another on a PC over the link: a birth is genesis's
 // (kb bootstrap-is-a-fresh-birth-generations-from-inside). An ix that founded itself, of no lineage, is known to nobody.
 
 // The ixes this one knows, a line each: "<PC> <generation> <public key>", appended.
 STATUS enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct error *err);
-// What the ix that made this one said so, kept, but for this ix itself and any generation that isn't past the one known.
+// What the ix that made this one said so, kept, but for this ix itself, a PC that has a device key here, and any generation
+// that isn't past the one known.
 // told is called for each that is new here. Fails on a word that doesn't read, with nothing of it kept.
 STATUS enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(void *ctx, str pc, uint64_t generation),
                                       void *ctx, struct error *err);

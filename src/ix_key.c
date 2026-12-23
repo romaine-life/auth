@@ -38,6 +38,7 @@ struct auth_ix_key {
     struct buf unborn_locked;
     struct save_file known; // the ixes it knows
     bool known_open;
+    struct buf whole; // the PCs known here that are asked for their whole line next, each ended by a line feed
     // What auth_ix_key_generation says, under a lock of its own: the other is held while the chip works.
     struct platform_mutex now_lock;
     uint64_t now;
@@ -50,7 +51,18 @@ struct ix_key_said {
     str pc, version, public_key, signature;
     str signed_text;
     uint64_t generation;
+    int64_t when; // Unix seconds
 };
+
+static bool ix_key_number(str word, uint64_t *out) {
+    *out = 0;
+    bool digits = word.len > 0 && word.len < 19; // which any count of hand-overs is
+    for (size_t i = 0; i < word.len && digits; i++) {
+        digits = word.ptr[i] >= '0' && word.ptr[i] <= '9';
+        *out = *out * 10 + (uint64_t)(word.ptr[i] - '0');
+    }
+    return digits;
+}
 
 static bool ix_key_read(str statement, struct ix_key_said *out) {
     str words[IX_KEY_WORDS];
@@ -71,11 +83,9 @@ static bool ix_key_read(str statement, struct ix_key_said *out) {
                                 .public_key = words[4],
                                 .signature = words[6],
                                 .signed_text = str_slice(statement, 0, statement.len - words[6].len - 1)};
-    bool digits = words[2].len < 19; // which any count of hand-overs is
-    for (size_t i = 0; i < words[2].len && digits; i++) {
-        digits = words[2].ptr[i] >= '0' && words[2].ptr[i] <= '9';
-        out->generation = out->generation * 10 + (uint64_t)(words[2].ptr[i] - '0');
-    }
+    uint64_t when = 0;
+    bool digits = ix_key_number(words[2], &out->generation);
+    out->when = ix_key_number(words[5], &when) ? (int64_t)when : 0;
     return str_eq(words[0], STR("ix-key")) && digits && out->generation > 0;
 }
 
@@ -289,6 +299,7 @@ struct auth_ix_key *auth_ix_key_new(const struct auth_ix_key_of *of) {
     buf_init(&k->family, alloc_heap());
     buf_init(&k->unborn_public, alloc_heap());
     buf_init(&k->unborn_locked, alloc_heap());
+    buf_init(&k->whole, alloc_heap());
     return k;
 }
 
@@ -301,6 +312,7 @@ void auth_ix_key_free(struct auth_ix_key *k) {
     if (k->known_open) {
         save_close(&k->known);
     }
+    buf_drop(&k->whole);
     buf_drop(&k->family);
     buf_drop(&k->lineage);
     buf_drop(&k->before);
@@ -555,9 +567,9 @@ static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_known_
     return nullptr;
 }
 
-// pc's ix is known as that from now on, in the save and on the disk; with generation 0, none of that PC is.
+// pc's ix is known as that from now on, in the save and on the disk.
 STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
-                                        uint64_t generation, str public_key, struct error *err) {
+                                        uint64_t generation, str public_key, int64_t founded, struct error *err) {
     size_t most = saved->ixes.len + 1;
     struct auth_ix_known_known *items = ALLOC_ZEROED(alloc_heap(), struct auth_ix_known_known, most);
     size_t n = 0;
@@ -566,9 +578,7 @@ STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth
             items[n++] = saved->ixes.items[i];
         }
     }
-    if (generation != 0) {
-        items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key};
-    }
+    items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key, .founded = founded};
     const struct auth_ix_known_save save = {.ixes = {.items = items, .len = n}};
     enum status s = save_write(&k->known, &auth_ix_known_save_desc, &save, err);
     if (s == status_ok) {
@@ -578,6 +588,40 @@ STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth
     return s;
 }
 
+// Whether pc is among those asked for their whole line; next: whether it is from now on.
+static bool ix_whole_asked(const struct auth_ix_key *k, str pc) {
+    for (str left = buf_str(&k->whole); left.len > 0;) {
+        if (str_eq(str_cut(&left, STR("\n")), pc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ix_whole_ask(struct auth_ix_key *k, str pc, bool next) {
+    struct buf others;
+    buf_init(&others, alloc_heap());
+    for (str left = buf_str(&k->whole); left.len > 0;) {
+        str one = str_cut(&left, STR("\n"));
+        if (!str_eq(one, pc)) {
+            buf_format(&others, "%.*s\n", (int)one.len, one.ptr);
+        }
+    }
+    if (next) {
+        buf_format(&others, "%.*s\n", (int)pc.len, pc.ptr);
+    }
+    buf_clear(&k->whole);
+    buf_put(&k->whole, buf_str(&others));
+    buf_drop(&others);
+}
+
+// Whether this ix may be known, and know another, by a birth's sign.
+static bool ix_family_has(const struct auth_ix_key *k) {
+    return k->key != 0 && k->family.len > 0 && k->of.device_public != nullptr;
+}
+
+// The generation from which pc shows its line. One whose whole line is wanted is asked as if none of that PC were known,
+// which has it show its birth's sign and every statement since.
 static uint64_t ix_who_knows(void *ctx, str pc) {
     struct auth_ix_key *k = ctx;
     struct auth_ix_known_save *saved = nullptr;
@@ -586,7 +630,7 @@ static uint64_t ix_who_knows(void *ctx, str pc) {
     platform_mutex_lock(&k->lock);
     if (ix_known_read(k, &saved, &ignored) == status_ok) {
         const struct auth_ix_known_known *it = ix_known_of(saved, pc);
-        generation = it != nullptr ? it->generation : 0;
+        generation = it == nullptr || (ix_family_has(k) && (it->founded == 0 || ix_whole_asked(k, pc))) ? 0 : it->generation;
         lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
     }
     platform_mutex_unlock(&k->lock);
@@ -649,13 +693,17 @@ static bool ix_key_follow(str left, str pc, uint64_t *generation, str *public_ke
     return true;
 }
 
-STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
-                                        uint64_t generation, str public_key, struct error *err);
+// A whole line shown: the ix at its end, and when its first was, which that ix's own statement says.
+struct ix_line {
+    uint64_t generation;
+    str public_key;
+    int64_t founded;
+};
 
-// An ix of a PC none of whose is known here: known by its lineage's birth's sign on that PC, and the statements from
-// the key that vouches for to its own.
-STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
-                                          str shown, str claim, struct error *err) {
+// Whether what is shown is a line whole and proven: its lineage's birth's sign on that PC by the PC's device key, and the
+// statements from the key that vouches for to its own.
+STATUS static enum status ix_family_check(const struct auth_ix_key *k, str pc, str shown, str claim, struct ix_line *out,
+                                          struct error *err) {
     str left = shown;
     str proof = str_cut(&left, STR("\n"));
     str family = left;
@@ -678,6 +726,9 @@ STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct au
     uint64_t generation = 0;
     str public_key = first;
     size_t space = str_find(proof, STR(" "));
+    struct ix_key_said founder = {};
+    str founding = statements;
+    (void)ix_key_read(str_cut(&founding, STR("\n")), &founder);
     struct buf text;
     buf_init(&text, alloc_heap());
     bool is = ix_key_follow(statements, pc, &generation, &public_key) && generation > 0 && space < proof.len;
@@ -690,45 +741,114 @@ STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct au
         error_set(err, "it didn't prove it has the key its lineage's birth's sign leads to");
         return status_failed;
     }
-    return ix_known_keep(k, saved, pc, generation, public_key, err);
+    *out = (struct ix_line){.generation = generation, .public_key = public_key, .founded = founder.when};
+    return status_ok;
 }
 
-STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc, str shown,
-                                         str claim, struct error *err) {
-    const struct auth_ix_known_known *it = ix_known_of(saved, pc);
-    if (it == nullptr) {
-        return ix_family_check(k, saved, pc, shown, claim, err);
+// A whole line of pc's that doesn't lead on from the ix known here: that PC came back with nothing of its own, its disk lost,
+// and is known again by its chip, which signs for no other PC (kb ix-trust-chain-of-life). Only by a line founded after
+// the one known, or an older ix of that PC's, whose sign is as good, would come back in its place.
+STATUS static enum status ix_known_again(struct auth_ix_key *k, const struct auth_ix_known_save *saved,
+                                         const struct auth_ix_known_known *it, const struct ix_line *line, struct error *err) {
+    const int64_t now = platform_unix_ms() / 1000;
+    if (it->founded == 0) {
+        error_set(err, "its line isn't the one of generation %" PRIu64 " known here, and when that one began was never shown here",
+                  it->generation);
+    } else if (line->founded <= it->founded) {
+        error_set(err, "its line began at %" PRId64 " (Unix seconds), and that PC's known here at %" PRId64 ": it is an older ix",
+                  line->founded, it->founded);
+    } else if (line->founded > now + 24LL * 60 * 60) {
+        error_set(err, "its line began at %" PRId64 " (Unix seconds), more than a day from now: that PC's clock was wrong then",
+                  line->founded);
+    } else {
+        enum status s = ix_known_keep(k, saved, it->pc, line->generation, line->public_key, line->founded, err);
+        if (s == status_ok) {
+            const struct platform_log_field fields[] = {{STR("pc"), it->pc, true}};
+            platform_log_fields(logline_level_warn, STR("a PC's ix came back with a new key, known by that PC's chip"), fields, 1);
+        }
+        return s;
     }
+    return status_failed;
+}
+
+// The statements in shown past generation, without its birth's sign, appended.
+static void ix_key_since(str shown, uint64_t generation, struct buf *out) {
+    while (shown.len > 0) {
+        str line = str_cut(&shown, STR("\n"));
+        struct ix_key_said said;
+        if (!str_starts_with(line, STR("ix-family ")) && (!ix_key_read(line, &said) || said.generation > generation)) {
+            buf_format(out, "%.*s\n", (int)line.len, line.ptr);
+        }
+    }
+}
+
+// Whether what is shown leads on from the ix known, and is that one's own: the generation and the key it has now.
+STATUS static enum status ix_known_leads(const struct auth_ix_known_known *it, str shown, str claim, uint64_t *now, str *key,
+                                         struct error *err) {
     str left = shown;
     str proof = str_cut(&left, STR("\n"));
     size_t space = str_find(proof, STR(" "));
     uint64_t says = 0;
-    for (size_t i = 0; i < space && i < 19; i++) {
-        says = says * 10 + (uint64_t)(proof.ptr[i] - '0');
-    }
-    if (says < it->generation) {
+    if (!ix_key_number(str_slice(proof, 0, space), &says) || says < it->generation) {
         error_set(err, "it is an older ix, generation %" PRIu64 ": that PC's is known as generation %" PRIu64, says,
                   it->generation);
         return status_failed;
     }
-    uint64_t generation = it->generation;
-    str public_key = it->public_key;
-    if (!ix_key_follow(left, pc, &generation, &public_key) || generation != says) {
+    *now = it->generation;
+    *key = it->public_key;
+    if (!ix_key_follow(left, it->pc, now, key) || *now != says) {
         error_set(err, "its statements don't lead from generation %" PRIu64 ", known here, to its own, %" PRIu64,
                   it->generation, says);
         return status_failed;
     }
     struct buf text;
     buf_init(&text, alloc_heap());
-    ix_key_proof(generation, claim, &text);
+    ix_key_proof(says, claim, &text);
     bool is = space < proof.len &&
-              ix_key_signed_by(buf_str(&text), str_slice(proof, space + 1, proof.len - space - 1), public_key);
+              ix_key_signed_by(buf_str(&text), str_slice(proof, space + 1, proof.len - space - 1), *key);
     buf_drop(&text);
     if (!is) {
         error_set(err, "it didn't prove it has the key of that PC's ix");
         return status_failed;
     }
-    return generation == it->generation ? status_ok : ix_known_keep(k, saved, pc, generation, public_key, err);
+    return status_ok;
+}
+
+STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc, str shown,
+                                         str claim, struct error *err) {
+    const struct auth_ix_known_known *it = ix_known_of(saved, pc);
+    struct ix_line line = {};
+    if (it == nullptr) {
+        enum status s = ix_family_check(k, pc, shown, claim, &line, err);
+        return s == status_ok ? ix_known_keep(k, saved, pc, line.generation, line.public_key, line.founded, err) : s;
+    }
+    str rest = shown;
+    str proof = str_cut(&rest, STR("\n"));
+    struct buf since;
+    buf_init(&since, alloc_heap());
+    buf_format(&since, "%.*s\n", (int)proof.len, proof.ptr);
+    ix_key_since(rest, it->generation, &since);
+    uint64_t generation = 0;
+    str public_key = {};
+    struct error no_line = {};
+    enum status s = ix_known_leads(it, buf_str(&since), claim, &generation, &public_key, err);
+    if (s == status_ok) {
+        int64_t founded = it->founded;
+        if (founded == 0 && ix_family_check(k, pc, shown, claim, &line, &no_line) == status_ok) {
+            founded = line.founded;
+        }
+        ix_whole_ask(k, pc, false);
+        if (generation != it->generation || founded != it->founded) {
+            s = ix_known_keep(k, saved, pc, generation, public_key, founded, err);
+        }
+    } else if (ix_family_check(k, pc, shown, claim, &line, &no_line) == status_ok) {
+        s = ix_known_again(k, saved, it, &line, err);
+        ix_whole_ask(k, pc, false);
+    } else {
+        ix_whole_ask(k, pc, true);
+    }
+    buf_drop(&since);
+    return s;
 }
 
 STATUS static enum status ix_who_check(void *ctx, str pc, str shown, str claim, struct error *err) {
@@ -797,14 +917,19 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     for (str left = said; left.len > 0 && s == status_ok;) {
         (void)ix_known_line(str_cut(&left, STR("\n")), &pc, &generation, &public_key);
         struct auth_ix_known_save *saved = nullptr;
-        if (str_eq(pc, k->of.pc)) {
+        // A PC with a device key here shows its line itself, and what another PC heard of it may be from before it came back.
+        struct buf device;
+        buf_init(&device, alloc_heap());
+        bool itself = ix_family_device(k, pc, &device);
+        buf_drop(&device);
+        if (itself || str_eq(pc, k->of.pc)) {
             continue;
         }
         s = ix_known_read(k, &saved, err);
         if (s == status_ok) {
             const struct auth_ix_known_known *it = ix_known_of(saved, pc);
             if (it == nullptr || it->generation < generation) {
-                s = ix_known_keep(k, saved, pc, generation, public_key, err);
+                s = ix_known_keep(k, saved, pc, generation, public_key, 0, err);
                 if (s == status_ok) {
                     told(ctx, pc, generation);
                 }
@@ -820,7 +945,7 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
 static bool ix_who_family(void *ctx) {
     struct auth_ix_key *k = ctx;
     platform_mutex_lock(&k->lock);
-    bool is = k->key != 0 && k->family.len > 0 && k->of.device_public != nullptr;
+    bool is = ix_family_has(k);
     platform_mutex_unlock(&k->lock);
     return is;
 }
