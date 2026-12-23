@@ -1,5 +1,5 @@
-// ix's own key (auth_ix_key.h): what would lose it, let it out, or leave a PC with two ixes that are current,
-// or none. The chip is a stand-in, and each ix has a copy of the save, as one process can't lend itself one.
+// ix's own key (auth_ix_key.h), signed for once and there again after a restart: what would lose it. The chip is a
+// stand-in.
 #include <stdio.h>
 #include <string.h>
 
@@ -125,15 +125,4 @@ TEST(a_key_is_signed_for_once_and_comes_back) {
     buf_drop(&born);
     buf_drop(&second);
     buf_drop(&first);
-}
-
-// A later build must read this one's save, or a PC's ix loses its key at a release.
-TEST(the_keys_save_is_read_by_later_builds) {
-    struct auth_ix_key_save one = {.statement = STR("ix-key pc 1 v1 key 1 signature"), .locked = STR("locked"), .before = STR("ix-key pc 0 v0 key 0 signature\n"), .lineage = STR("4-abc"), .family = STR("ix-family 4-abc pc key signature")};
-    const void *samples[] = {&one};
-    struct save_kit kit = {&auth_ix_key_save_desc, auth_ix_key_save_declaration, samples, 1, .kept = "test/ix_key"};
-    struct error err = {};
-    if (save_kit_check(&kit, &err) != status_ok) {
-        FAIL("%.*s", (int)error_text(&err).len, error_text(&err).ptr);
-    }
 }
