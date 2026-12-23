@@ -231,7 +231,8 @@ static bool family_takes(struct auth_ix_key *here, struct auth_ix_key *there, co
     return is;
 }
 
-// The ix after there, in a copy of its save. there keeps what it was, as from a copy of its disk: it is opened again.
+// The ix after there, in a copy of its save, made while nothing has it open: an ix locks its own. there keeps what it was, as
+// from a copy of its disk: it is opened again.
 static struct auth_ix_key *family_next(struct auth_ix_key **there, const char *pc, const char *from, const char *to) {
     char path[64];
     struct error err = {};
@@ -239,10 +240,12 @@ static struct auth_ix_key *family_next(struct auth_ix_key **there, const char *p
     buf_init(&bytes, alloc_heap());
     buf_init(&born, alloc_heap());
     buf_init(&statement, alloc_heap());
+    auth_ix_key_free(*there);
     (void)snprintf(path, sizeof path, "out/%s-key.save", from);
     family_must(platform_file_read(str_from(path), &bytes, &err) == status_ok);
     (void)snprintf(path, sizeof path, "out/%s-key.save", to);
     family_must(platform_file_replace(str_from(path), buf_str(&bytes), &err) == status_ok);
+    *there = family_ix(pc, pc, from, false);
     struct auth_ix_key *next = family_new(pc, pc, to);
     bool saved = false;
     family_must(auth_ix_key_born(next, &born, &err) == status_ok);
@@ -274,6 +277,7 @@ TEST(a_pc_that_lost_its_disk_is_known_again_by_its_chip) {
     struct auth_ix_key *first = family_ix("two", "two", "two-a", true);
     CHECK(family_takes(one, first, "two"));
     struct auth_ix_key *second = family_next(&first, "two", "two-a", "two-b");
+    CHECK(family_wrong == 0);
     CHECK(family_takes(one, second, "two") && family_takes(one, second, "two"));
     CHECK(!family_takes(one, first, "two") && !family_takes(one, first, "two") && family_takes(one, second, "two"));
     struct buf word;
@@ -295,7 +299,6 @@ TEST(a_pc_that_lost_its_disk_is_known_again_by_its_chip) {
     CHECK(family_takes(one, on, "two") && !family_takes(one, back, "two"));
 
     // One that says it is that PC, by another chip, is never it.
-    platform_retry_pause_ms(1100);
     struct auth_ix_key *other = family_ix("two", "other", "two-e", true);
     CHECK(!family_takes(one, other, "two") && !family_takes(one, other, "two") && !family_takes(one, other, "two"));
     CHECK(family_takes(one, on, "two"));
@@ -311,6 +314,7 @@ TEST(a_pc_known_from_before_shows_its_line_once) {
     (void)platform_dir_create_all(STR("out"), &err);
     struct auth_ix_key *first = family_ix("two", "two", "two-a", true);
     struct auth_ix_key *second = family_next(&first, "two", "two-a", "two-b");
+    CHECK(family_wrong == 0);
     (void)platform_file_remove(STR("out/one-known.save"), &err);
     struct save_file file;
     bool held = false;
