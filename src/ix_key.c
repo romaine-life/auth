@@ -548,35 +548,46 @@ STATUS static enum status ix_known_read(struct auth_ix_key *k, struct auth_ix_kn
     return status_ok;
 }
 
+// Whether it still stands for its PC: not once that PC has another device key, as one whose disk was lost has with its new ix.
+static bool ix_known_stands(const struct auth_ix_key *k, const struct auth_ix_known_known *it) {
+    struct buf device;
+    buf_init(&device, alloc_heap());
+    bool stands = it->device.len == 0 || !ix_family_device(k, it->pc, &device) || str_eq(buf_str(&device), it->device);
+    buf_drop(&device);
+    return stands;
+}
+
 // The one of pc in saved, or nullptr.
-static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_known_save *saved, str pc) {
+static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc) {
     for (size_t i = 0; i < saved->ixes.len; i++) {
         if (str_eq(saved->ixes.items[i].pc, pc)) {
-            return &saved->ixes.items[i];
+            return ix_known_stands(k, &saved->ixes.items[i]) ? &saved->ixes.items[i] : nullptr;
         }
     }
     return nullptr;
 }
 
-// pc's ix is known as that from now on, in the save and on the disk; with generation 0, none of that PC is.
+// pc's ix is known as that from now on, in the save and on the disk.
 STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
                                         uint64_t generation, str public_key, struct error *err) {
     size_t most = saved->ixes.len + 1;
     struct auth_ix_known_known *items = ALLOC_ZEROED(alloc_heap(), struct auth_ix_known_known, most);
+    struct buf device;
+    buf_init(&device, alloc_heap());
+    (void)ix_family_device(k, pc, &device);
     size_t n = 0;
     for (size_t i = 0; i < saved->ixes.len; i++) {
         if (!str_eq(saved->ixes.items[i].pc, pc)) {
             items[n++] = saved->ixes.items[i];
         }
     }
-    if (generation != 0) {
-        items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key};
-    }
+    items[n++] = (struct auth_ix_known_known){.pc = pc, .generation = generation, .public_key = public_key, .device = buf_str(&device)};
     const struct auth_ix_known_save save = {.ixes = {.items = items, .len = n}};
     enum status s = save_write(&k->known, &auth_ix_known_save_desc, &save, err);
     if (s == status_ok) {
         s = save_flush(&k->known, err);
     }
+    buf_drop(&device);
     ALLOC_DROP(alloc_heap(), items, most);
     return s;
 }
@@ -588,7 +599,7 @@ static uint64_t ix_who_knows(void *ctx, str pc) {
     uint64_t generation = 0;
     platform_mutex_lock(&k->lock);
     if (ix_known_read(k, &saved, &ignored) == status_ok) {
-        const struct auth_ix_known_known *it = ix_known_of(saved, pc);
+        const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
         generation = it != nullptr ? it->generation : 0;
         lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
     }
@@ -698,7 +709,7 @@ STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct au
 
 STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc, str shown,
                                          str claim, struct error *err) {
-    const struct auth_ix_known_known *it = ix_known_of(saved, pc);
+    const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
     if (it == nullptr) {
         return ix_family_check(k, saved, pc, shown, claim, err);
     }
@@ -754,8 +765,10 @@ enum status auth_ix_known_say(struct auth_ix_key *k, struct buf *out, struct err
     if (s == status_ok) {
         for (size_t i = 0; i < saved->ixes.len; i++) {
             const struct auth_ix_known_known *it = &saved->ixes.items[i];
-            buf_format(out, "%.*s %" PRIu64 " %.*s\n", (int)it->pc.len, it->pc.ptr, it->generation, (int)it->public_key.len,
-                       it->public_key.ptr);
+            if (ix_known_stands(k, it)) {
+                buf_format(out, "%.*s %" PRIu64 " %.*s\n", (int)it->pc.len, it->pc.ptr, it->generation, (int)it->public_key.len,
+                           it->public_key.ptr);
+            }
         }
         lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
     }
@@ -800,12 +813,17 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     for (str left = said; left.len > 0 && s == status_ok;) {
         (void)ix_known_line(str_cut(&left, STR("\n")), &pc, &generation, &public_key);
         struct auth_ix_known_save *saved = nullptr;
-        if (str_eq(pc, k->of.pc)) {
+        // A PC with a device key shows its line itself; what another PC says of it may be of before its disk was lost.
+        struct buf device;
+        buf_init(&device, alloc_heap());
+        bool itself = ix_family_device(k, pc, &device);
+        buf_drop(&device);
+        if (itself || str_eq(pc, k->of.pc)) {
             continue;
         }
         s = ix_known_read(k, &saved, err);
         if (s == status_ok) {
-            const struct auth_ix_known_known *it = ix_known_of(saved, pc);
+            const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
             if (it == nullptr || it->generation < generation) {
                 s = ix_known_keep(k, saved, pc, generation, public_key, err);
                 if (s == status_ok) {
