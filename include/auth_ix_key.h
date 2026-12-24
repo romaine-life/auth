@@ -54,7 +54,7 @@ struct auth_ix_key_of {
     // knows no ix by one.
     str lineage;
     // The PC's device key in the chip, by which a key founded here is vouched for (romaine-device), and whether it is
-    // made when there is none (a test world's own; the PC's is made by its sign-in alone).
+    // made when there is none (on Linux the first ix may come before the PC's sign-in, which takes the key that is there).
     str device_key;
     bool device_make;
     // pc's device key's public half, appended: X then Y as base64url (house_pcs.h's device_key), or the point
