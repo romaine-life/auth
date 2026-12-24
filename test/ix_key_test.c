@@ -60,8 +60,20 @@ static uint64_t key_generation(struct auth_ix_key *k, struct buf *public_key) {
     return auth_ix_key_generation(k, public_key);
 }
 
+// Its files lie in the temp folder, which a build has in memory: written beside the source they wait for the disk with all that is
+// written there, for seconds.
+static void in_temp(void) {
+    struct buf temp;
+    struct error err;
+    buf_init(&temp, alloc_heap());
+    platform_temp_dir(&temp);
+    CHECK(platform_set_current_dir(buf_str(&temp), &err) == status_ok);
+    buf_drop(&temp);
+}
+
 TEST(a_key_is_signed_for_once_and_comes_back) {
     struct error err = {};
+    in_temp();
     (void)platform_dir_create_all(STR("out"), &err);
     (void)platform_file_remove(STR(KEY_SAVE), &err);
     struct buf first, second, born, statement;
