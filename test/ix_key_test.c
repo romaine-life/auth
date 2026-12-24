@@ -131,7 +131,7 @@ TEST(a_key_is_signed_for_once_and_comes_back) {
 // ---- a PC that lost its disk: a new chip key, and a first ix of its own
 
 static psa_key_id_t device_keys[3]; // PC one's, and two's before and after
-static size_t device_two;           // which of them the list has as two's
+static size_t device_two;           // which of them the list has as two's; 3 is none
 
 static psa_key_id_t device_of(size_t i) {
     psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
@@ -153,6 +153,9 @@ STATUS static enum status device_sign(str name, bool make, const uint8_t digest[
 
 static bool device_public(void *ctx, str pc, struct buf *out) {
     (void)ctx;
+    if (str_eq(pc, STR("two")) && device_two == 3) {
+        return false;
+    }
     uint8_t point[65];
     size_t len = 0;
     bool got = psa_export_public_key(device_of(str_eq(pc, STR("one")) ? 0 : device_two), point, sizeof point, &len) == PSA_SUCCESS;
@@ -214,6 +217,14 @@ TEST(a_pc_that_lost_its_disk_is_known_again) {
     CHECK(!device_takes(one, two));
     CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
     CHECK(device_takes(one, back));
+
+    // Out of the house, its key gone from the list: none of two's is known, nor by a word from before.
+    device_two = 3;
+    CHECK(!device_takes(one, back) && !device_takes(one, two));
+    CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
+    CHECK(!device_takes(one, two));
+    buf_clear(&word);
+    CHECK(auth_ix_known_say(one, &word, &err) == status_ok && word.len == 0);
     auth_ix_key_free(back);
     auth_ix_key_free(two);
     auth_ix_key_free(one);

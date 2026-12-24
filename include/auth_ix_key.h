@@ -101,6 +101,7 @@ uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 //
 // Each is known together with its PC's device key. A PC that lost its disk comes back with a new one, which a release
 // lists (house_pcs.h), and a first ix of its own: from then on none of that PC is known, and the new one becomes so as below.
+// None is known either of a PC whose device key the list has no more, as one that left the house, whatever another PC says.
 //
 // An ix of another PC becomes known by its lineage's birth's sign on that PC (above), or by the hub's word: the hub
 // says which ixes it knows, over a connection on which it has proven itself, and each keeps the others. A word of an
