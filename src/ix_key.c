@@ -548,28 +548,21 @@ STATUS static enum status ix_known_read(struct auth_ix_key *k, struct auth_ix_kn
     return status_ok;
 }
 
-// Whether it still stands for its PC: only while that PC's device key is the one it was known with. Not once it has another, as
-// one whose disk was lost has with its new ix, nor once it has none, as one that left the house. One known before its PC had a
-// device key here is known anew by its birth's sign.
+// Whether it still stands for its PC: with a list of device keys, only while that PC's is the one it was known with. Not once it
+// has another, as one whose disk was lost has with its new ix, nor while it has none, as one that left the house.
 static bool ix_known_stands(const struct auth_ix_key *k, const struct auth_ix_known_known *it) {
     struct buf device;
     buf_init(&device, alloc_heap());
-    (void)ix_family_device(k, it->pc, &device);
-    bool stands = str_eq(buf_str(&device), it->device);
+    bool stands = k->of.device_public == nullptr || (ix_family_device(k, it->pc, &device) && str_eq(buf_str(&device), it->device));
     buf_drop(&device);
     return stands;
 }
 
-// The one of pc in saved, or nullptr. *fell, where asked for: there is one, and it stands for its PC no more.
-static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc,
-                                                     bool *fell) {
+// The one of pc in saved, or nullptr.
+static const struct auth_ix_known_known *ix_known_of(const struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc) {
     for (size_t i = 0; i < saved->ixes.len; i++) {
         if (str_eq(saved->ixes.items[i].pc, pc)) {
-            bool stands = ix_known_stands(k, &saved->ixes.items[i]);
-            if (fell != nullptr) {
-                *fell = !stands;
-            }
-            return stands ? &saved->ixes.items[i] : nullptr;
+            return ix_known_stands(k, &saved->ixes.items[i]) ? &saved->ixes.items[i] : nullptr;
         }
     }
     return nullptr;
@@ -607,7 +600,7 @@ static uint64_t ix_who_knows(void *ctx, str pc) {
     uint64_t generation = 0;
     platform_mutex_lock(&k->lock);
     if (ix_known_read(k, &saved, &ignored) == status_ok) {
-        const struct auth_ix_known_known *it = ix_known_of(k, saved, pc, nullptr);
+        const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
         generation = it != nullptr ? it->generation : 0;
         lang_free(alloc_heap(), &auth_ix_known_save_desc, saved);
     }
@@ -717,7 +710,7 @@ STATUS static enum status ix_family_check(struct auth_ix_key *k, const struct au
 
 STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct auth_ix_known_save *saved, str pc, str shown,
                                          str claim, struct error *err) {
-    const struct auth_ix_known_known *it = ix_known_of(k, saved, pc, nullptr);
+    const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
     if (it == nullptr) {
         return ix_family_check(k, saved, pc, shown, claim, err);
     }
@@ -821,20 +814,15 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
     for (str left = said; left.len > 0 && s == status_ok;) {
         (void)ix_known_line(str_cut(&left, STR("\n")), &pc, &generation, &public_key);
         struct auth_ix_known_save *saved = nullptr;
-        // A PC with a device key shows its line itself; what another PC says of it may be of before its disk was lost.
-        struct buf device;
-        buf_init(&device, alloc_heap());
-        bool itself = ix_family_device(k, pc, &device);
-        buf_drop(&device);
-        if (itself || str_eq(pc, k->of.pc)) {
+        // With a list of device keys a PC in it shows its line itself, and no other is known: what another PC says may be of
+        // before one's disk was lost, or before it left the house.
+        if (k->of.device_public != nullptr || str_eq(pc, k->of.pc)) {
             continue;
         }
         s = ix_known_read(k, &saved, err);
         if (s == status_ok) {
-            // One that fell is no other PC's to say: that one's list may be of before its PC left the house.
-            bool fell = false;
-            const struct auth_ix_known_known *it = ix_known_of(k, saved, pc, &fell);
-            if (!fell && (it == nullptr || it->generation < generation)) {
+            const struct auth_ix_known_known *it = ix_known_of(k, saved, pc);
+            if (it == nullptr || it->generation < generation) {
                 s = ix_known_keep(k, saved, pc, generation, public_key, err);
                 if (s == status_ok) {
                     told(ctx, pc, generation);

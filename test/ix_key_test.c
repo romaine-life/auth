@@ -177,16 +177,22 @@ static bool device_public(void *ctx, str pc, struct buf *out) {
 
 static const struct auth_ix_key_chip device_chip = {.lock = key_lock, .unlock = key_unlock, .sign = device_sign};
 
+// A new ix of pc, whose saves are save and known, the one as it lies there; with a list of device keys, or none.
+static struct auth_ix_key *device_ix_on(const char *pc, const char *device, const char *save, const char *known, bool list) {
+    struct error err = {};
+    (void)platform_file_remove(str_from(save), &err);
+    struct auth_ix_key *k = auth_ix_key_new(&(struct auth_ix_key_of){
+        .save = str_from(save), .known = str_from(known), .chip_key = STR("ours"), .pc = str_from(pc), .version = STR("v1"),
+        .chip = &device_chip, .lineage = STR("l"), .device_key = str_from(device), .device_public = list ? device_public : nullptr});
+    bool founded = false;
+    return auth_ix_key_start(k, &founded, &err) == status_ok && founded ? k : nullptr;
+}
+
 // An ix of pc in a new home, whose saves are save and known.
 static struct auth_ix_key *device_ix(const char *pc, const char *device, const char *save, const char *known) {
     struct error err = {};
-    (void)platform_file_remove(str_from(save), &err);
     (void)platform_file_remove(str_from(known), &err);
-    struct auth_ix_key *k = auth_ix_key_new(&(struct auth_ix_key_of){
-        .save = str_from(save), .known = str_from(known), .chip_key = STR("ours"), .pc = str_from(pc), .version = STR("v1"),
-        .chip = &device_chip, .lineage = STR("l"), .device_key = str_from(device), .device_public = device_public});
-    bool founded = false;
-    return auth_ix_key_start(k, &founded, &err) == status_ok && founded ? k : nullptr;
+    return device_ix_on(pc, device, save, known, true);
 }
 
 // Whether here takes the ix there for two's, as on one connection.
@@ -209,6 +215,7 @@ static void device_told(void *ctx, str pc, uint64_t generation) {
 }
 
 TEST(a_pc_that_lost_its_disk_is_known_again) {
+    in_temp();
     struct error err = {};
     (void)platform_dir_create_all(STR("out"), &err);
     struct buf word;
@@ -230,13 +237,25 @@ TEST(a_pc_that_lost_its_disk_is_known_again) {
     CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
     CHECK(device_takes(one, back));
 
-    // Out of the house, its key gone from the list: none of two's is known, nor by a word from before.
+    // Out of the house, its key gone from the list: none of two's is known, nor by a word from before, nor by an entry without
+    // a device key, as builds before kept.
     device_two = 3;
     CHECK(!device_takes(one, back) && !device_takes(one, two));
     CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
     CHECK(!device_takes(one, two));
     buf_clear(&word);
     CHECK(auth_ix_known_say(one, &word, &err) == status_ok && word.len == 0);
+    device_two = 1;
+    CHECK(device_takes(one, two) && auth_ix_known_say(one, &word, &err) == status_ok);
+    (void)platform_file_remove(STR("out/ix-known-six.save"), &err);
+    struct auth_ix_key *before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", false);
+    CHECK(before != nullptr && auth_ix_known_hear(before, buf_str(&word), device_told, &told, &err) == status_ok && told == 1);
+    CHECK(device_takes(before, two));
+    auth_ix_key_free(before);
+    device_two = 3;
+    before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", true);
+    CHECK(before != nullptr && !device_takes(before, two));
+    auth_ix_key_free(before);
     auth_ix_key_free(back);
     auth_ix_key_free(two);
     auth_ix_key_free(one);
