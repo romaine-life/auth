@@ -5,6 +5,7 @@
 
 #include <auth_ix_key.h>
 #include <platform/file.h>
+#include <psa/crypto.h>
 #include <save/kit.h>
 #include <test_harness.h>
 
@@ -137,4 +138,126 @@ TEST(a_key_is_signed_for_once_and_comes_back) {
     buf_drop(&born);
     buf_drop(&second);
     buf_drop(&first);
+}
+
+// ---- a PC that lost its disk: a new chip key, and a first ix of its own
+
+static psa_key_id_t device_keys[3]; // PC one's, and two's before and after
+static size_t device_two;           // which of them the list has as two's; 3 is none
+
+static psa_key_id_t device_of(size_t i) {
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attrs, 256);
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_HASH);
+    psa_set_key_algorithm(&attrs, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+    return device_keys[i] != 0 || psa_generate_key(&attrs, &device_keys[i]) == PSA_SUCCESS ? device_keys[i] : 0;
+}
+
+STATUS static enum status device_sign(str name, bool make, const uint8_t digest[32], uint8_t signature[64], struct error *err) {
+    (void)make, (void)err;
+    size_t len = 0;
+    return psa_sign_hash(device_of((size_t)(name.ptr[0] - '0')), PSA_ALG_ECDSA(PSA_ALG_SHA_256), digest, 32, signature, 64, &len) ==
+                   PSA_SUCCESS
+               ? status_ok
+               : status_failed;
+}
+
+static bool device_public(void *ctx, str pc, struct buf *out) {
+    (void)ctx;
+    if (str_eq(pc, STR("two")) && device_two == 3) {
+        return false;
+    }
+    uint8_t point[65];
+    size_t len = 0;
+    bool got = psa_export_public_key(device_of(str_eq(pc, STR("one")) ? 0 : device_two), point, sizeof point, &len) == PSA_SUCCESS;
+    buf_put(out, (str){(const char *)point, len});
+    return got;
+}
+
+static const struct auth_ix_key_chip device_chip = {.lock = key_lock, .unlock = key_unlock, .sign = device_sign};
+
+// A new ix of pc, whose saves are save and known, the one as it lies there; with a list of device keys, or none.
+static struct auth_ix_key *device_ix_on(const char *pc, const char *device, const char *save, const char *known, bool list) {
+    struct error err = {};
+    (void)platform_file_remove(str_from(save), &err);
+    struct auth_ix_key *k = auth_ix_key_new(&(struct auth_ix_key_of){
+        .save = str_from(save), .known = str_from(known), .chip_key = STR("ours"), .pc = str_from(pc), .version = STR("v1"),
+        .chip = &device_chip, .lineage = STR("l"), .device_key = str_from(device), .device_public = list ? device_public : nullptr});
+    bool founded = false;
+    return auth_ix_key_start(k, &founded, &err) == status_ok && founded ? k : nullptr;
+}
+
+// An ix of pc in a new home, whose saves are save and known.
+static struct auth_ix_key *device_ix(const char *pc, const char *device, const char *save, const char *known) {
+    struct error err = {};
+    (void)platform_file_remove(str_from(known), &err);
+    return device_ix_on(pc, device, save, known, true);
+}
+
+// Whether here takes the ix there for two's, as on one connection.
+static bool device_takes(struct auth_ix_key *here, struct auth_ix_key *there) {
+    struct authclient_link_who a, b;
+    struct error err = {};
+    struct buf shown;
+    buf_init(&shown, alloc_heap());
+    auth_ix_key_who(here, &a);
+    auth_ix_key_who(there, &b);
+    bool is = b.show(b.ctx, a.knows(a.ctx, STR("two")), STR("a claim"), &shown, &err) == status_ok &&
+              a.check(a.ctx, STR("two"), buf_str(&shown), STR("a claim"), &err) == status_ok;
+    buf_drop(&shown);
+    return is;
+}
+
+static void device_told(void *ctx, str pc, uint64_t generation) {
+    (void)pc, (void)generation;
+    ++*(int *)ctx;
+}
+
+TEST(a_pc_that_lost_its_disk_is_known_again) {
+    in_temp();
+    struct error err = {};
+    (void)platform_dir_create_all(STR("out"), &err);
+    struct buf word;
+    buf_init(&word, alloc_heap());
+    int told = 0;
+    device_two = 1;
+    struct auth_ix_key *one = device_ix("one", "0", "out/ix-key-three.save", "out/ix-known-three.save");
+    struct auth_ix_key *two = device_ix("two", "1", "out/ix-key-four.save", "out/ix-known-four.save");
+    CHECK(one != nullptr && two != nullptr);
+    CHECK(device_takes(one, two) && device_takes(one, two));
+    CHECK(auth_ix_known_say(one, &word, &err) == status_ok && str_starts_with(buf_str(&word), STR("two 1 ")));
+
+    // Back with a new chip key: nobody until the list has it, then two's; the one before is none from there on.
+    struct auth_ix_key *back = device_ix("two", "2", "out/ix-key-five.save", "out/ix-known-five.save");
+    CHECK(back != nullptr && !device_takes(one, back) && device_takes(one, two));
+    device_two = 2;
+    CHECK(device_takes(one, back) && device_takes(one, back));
+    CHECK(!device_takes(one, two));
+    CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
+    CHECK(device_takes(one, back));
+
+    // Out of the house, its key gone from the list: none of two's is known, nor by a word from before, nor by an entry without
+    // a device key, as builds before kept.
+    device_two = 3;
+    CHECK(!device_takes(one, back) && !device_takes(one, two));
+    CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
+    CHECK(!device_takes(one, two));
+    buf_clear(&word);
+    CHECK(auth_ix_known_say(one, &word, &err) == status_ok && word.len == 0);
+    device_two = 1;
+    CHECK(device_takes(one, two) && auth_ix_known_say(one, &word, &err) == status_ok);
+    (void)platform_file_remove(STR("out/ix-known-six.save"), &err);
+    struct auth_ix_key *before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", false);
+    CHECK(before != nullptr && auth_ix_known_hear(before, buf_str(&word), device_told, &told, &err) == status_ok && told == 1);
+    CHECK(device_takes(before, two));
+    auth_ix_key_free(before);
+    device_two = 3;
+    before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", true);
+    CHECK(before != nullptr && !device_takes(before, two));
+    auth_ix_key_free(before);
+    auth_ix_key_free(back);
+    auth_ix_key_free(two);
+    auth_ix_key_free(one);
+    buf_drop(&word);
 }
