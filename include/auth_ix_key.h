@@ -17,9 +17,10 @@
 // is vouched for by the PC's device key in the security chip as well, the birth's sign, the same for every generation
 // on that PC (kb ix-trust-chain-of-life). That is one line, kept in the save beside the statement:
 //
-//     ix-family <lineage> <PC> <generation 1's public key> <signature>
+//     ix-family <lineage> <PC> <generation 1's public key> <when, Unix milliseconds> <signature>
 //
-// the signature the device key's (ECDSA P-256, r and s as base64url) over SHA-256 of what comes before its space. An ix
+// the signature the device key's (ECDSA P-256, r and s as base64url) over SHA-256 of what comes before its space; those
+// signed before 12-25 have no time, and are older than any that has. An ix
 // that knows no ix of a PC knows one that shows such a line of its own lineage, signed by that PC's device key, and
 // statements that lead from that key to its own. So the PCs' first ixes of a lineage know each other with nothing
 // sent in, and an ix of another lineage is known by none of them.
@@ -99,8 +100,11 @@ uint64_t auth_ix_key_generation(struct auth_ix_key *k, struct buf *public_key);
 // moved on since shows the statements that lead from the generation known to its own, each signed by the key
 // before, and is then known by the new one. An older generation is refused.
 //
-// Each is known together with its PC's device key. A PC that lost its disk comes back with a new one, which a release
-// lists (house_pcs.h), and a first ix of its own: from then on none of that PC is known, and the new one becomes so as below.
+// Each is known together with its PC's device key. A PC that lost its disk comes back with a first ix of its own, and
+// - with the same device key, whose file was laid back (ix/roles has it in the nightly copies): it is older than the one known,
+//   or doesn't come from it, so it is refused once, and asked at its next connection for all it came from. Its birth's sign is by
+//   the PC's device key and later than the one known by: it is that PC's from then on, and the one before is none;
+// - with a new one, which a release lists (house_pcs.h): from then on none of that PC is known, and the new one becomes so as below.
 // None is known either of a PC with no device key in the list, as one that left the house.
 //
 // An ix of another PC becomes known by its lineage's birth's sign on that PC (above), or by the hub's word: the hub

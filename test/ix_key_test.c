@@ -237,6 +237,33 @@ TEST(a_pc_that_lost_its_disk_is_known_again) {
     CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
     CHECK(device_takes(one, back));
 
+    // Back with the same chip key, whose file the nightly copies have, while a later generation is known than its own: refused once,
+    // then two's by the later birth that key signed. The one before is none from there on, however often it asks, and the new
+    // one is known all the while.
+    struct buf born, statement;
+    buf_init(&born, alloc_heap());
+    buf_init(&statement, alloc_heap());
+    struct auth_ix_key *next = auth_ix_key_new(&(struct auth_ix_key_of){
+        .save = STR("out/ix-key-seven.save"), .known = STR("out/ix-known-five.save"), .chip_key = STR("ours"), .pc = STR("two"),
+        .version = STR("v2"), .chip = &device_chip, .lineage = STR("l"), .device_key = STR("2"), .device_public = device_public});
+    bool saved = false;
+    CHECK(platform_file_read(STR("out/ix-key-five.save"), &born, &err) == status_ok &&
+          platform_file_replace(STR("out/ix-key-seven.save"), buf_str(&born), &err) == status_ok);
+    buf_clear(&born);
+    CHECK(auth_ix_key_born(next, &born, &err) == status_ok &&
+          auth_ix_key_sign(back, buf_str(&born), STR("v2"), &statement, &err) == status_ok &&
+          auth_ix_key_take(next, buf_str(&statement), &saved, &err) == status_ok && saved && device_takes(one, next));
+    struct auth_ix_key *same = device_ix("two", "2", "out/ix-key-eight.save", "out/ix-known-eight.save");
+    CHECK(same != nullptr && !device_takes(one, same) && device_takes(one, same) && device_takes(one, same));
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(!device_takes(one, next));
+    }
+    CHECK(device_takes(one, same));
+    auth_ix_key_free(same);
+    auth_ix_key_free(next);
+    buf_drop(&statement);
+    buf_drop(&born);
+
     // Out of the house, its key gone from the list: none of two's is known, nor by a word from before, nor by an entry without
     // a device key, as builds before kept.
     device_two = 3;
