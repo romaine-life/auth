@@ -157,9 +157,48 @@ static void ix_key_now(struct auth_ix_key *k, uint64_t generation, str public_ke
     platform_mutex_unlock(&k->now_lock);
 }
 
+// secret locked with half, the public half of the chip's key as platform_chip_public writes it, the way the chip does it:
+// RSA-OAEP with SHA-256. Whether it is.
+static bool ix_key_lock_half(str half, str secret, struct buf *out) {
+    enum : size_t { modulus_at = 27, modulus_len = 256 }; // after its head and its exponent, 65537
+    if (half.len != modulus_at + modulus_len || !str_eq(str_slice(half, 24, 3), STR("\x01\x00\x01"))) {
+        return false;
+    }
+    uint8_t der[270] = {0x30, 0x82, 0x01, 0x0A, 0x02, 0x82, 0x01, 0x01, 0x00}; // an RSAPublicKey: both of them, as integers
+    memcpy(&der[9], &half.ptr[modulus_at], modulus_len);
+    memcpy(&der[9 + modulus_len], (const uint8_t[]){0x02, 0x03, 0x01, 0x00, 0x01}, 5);
+    const psa_algorithm_t oaep = PSA_ALG_RSA_OAEP(PSA_ALG_SHA_256);
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_RSA_PUBLIC_KEY);
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attrs, oaep);
+    psa_key_id_t id = 0;
+    uint8_t locked[modulus_len];
+    size_t len = 0;
+    bool is = psa_import_key(&attrs, der, sizeof der, &id) == PSA_SUCCESS &&
+              psa_asymmetric_encrypt(id, oaep, (const uint8_t *)secret.ptr, secret.len, nullptr, 0, locked, sizeof locked,
+                                     &len) == PSA_SUCCESS &&
+              len == sizeof locked;
+    (void)psa_destroy_key(id);
+    if (is) {
+        buf_put(out, (str){(const char *)locked, len});
+    }
+    return is;
+}
+
+// A key made as ix moves is locked while the person's keys are held, and the chip may be busy with others' calls for a second:
+// it isn't asked for what its key's public half can do. It is where there is no key yet, or its public half isn't to be had.
 STATUS static enum status ix_key_lock(const struct auth_ix_key *k, str secret, struct buf *out, struct error *err) {
-    return k->of.chip != nullptr ? k->of.chip->lock(k->of.chip_key, secret, out, err)
-                                 : authclient_chip_lock(k->of.chip_key, secret, out, err);
+    if (k->of.chip != nullptr) {
+        return k->of.chip->lock(k->of.chip_key, secret, out, err);
+    }
+    struct buf half;
+    buf_init(&half, alloc_heap());
+    struct error untold;
+    bool is = authclient_chip_public(k->of.chip_key, &half, &untold) == status_ok &&
+              ix_key_lock_half(buf_str(&half), secret, out);
+    buf_drop(&half);
+    return is ? status_ok : authclient_chip_lock(k->of.chip_key, secret, out, err);
 }
 
 STATUS static enum status ix_key_unlock(const struct auth_ix_key *k, str locked, uint8_t secret[PLATFORM_CHIP_SECRET_MOST],
