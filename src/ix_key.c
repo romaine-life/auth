@@ -644,6 +644,11 @@ STATUS static enum status ix_known_keep(struct auth_ix_key *k, const struct auth
     return s;
 }
 
+// Whether this ix has a birth's sign of its lineage to show, and takes another's.
+static bool ix_family_is(const struct auth_ix_key *k) {
+    return k->key != 0 && k->family.len > 0 && k->of.device_public != nullptr;
+}
+
 // Whether pc's ix is to show all it came from at its next connection.
 static bool ix_whole(const struct auth_ix_key *k, str pc) {
     bool is = false;
@@ -796,6 +801,10 @@ STATUS static enum status ix_later_check(struct auth_ix_key *k, const struct aut
                   it->generation);
         return status_failed;
     }
+    struct ix_key_said said;
+    for (str next = left; ix_key_read(str_cut(&next, STR("\n")), &said) && said.generation <= it->generation;) {
+        left = next; // asked for all it came from, it shows those up to the one known too
+    }
     uint64_t generation = it->generation;
     str public_key = it->public_key;
     bool through = false;
@@ -826,8 +835,9 @@ STATUS static enum status ix_known_check(struct auth_ix_key *k, const struct aut
     }
     const enum status s = it == nullptr || family.len > 0 ? ix_family_check(k, saved, pc, it, shown, family, claim, err)
                                                           : ix_later_check(k, saved, pc, it, shown, claim, err);
-    // Every other time only: one that has no birth's sign to show proves itself by what is known of it alone.
-    ix_whole_is(k, pc, s != status_ok && it != nullptr && !ix_whole(k, pc));
+    // Every other time only: all of it may be more than a connection takes (authclient_link.h). And only by an ix that takes a birth's
+    // sign: one that says it knows none, and can't be shown any, is asked no further.
+    ix_whole_is(k, pc, s != status_ok && it != nullptr && ix_family_is(k) && !ix_whole(k, pc));
     return s;
 }
 
@@ -924,7 +934,7 @@ enum status auth_ix_known_hear(struct auth_ix_key *k, str said, void (*told)(voi
 static bool ix_who_family(void *ctx) {
     struct auth_ix_key *k = ctx;
     platform_mutex_lock(&k->lock);
-    bool is = k->key != 0 && k->family.len > 0 && k->of.device_public != nullptr;
+    const bool is = ix_family_is(k);
     platform_mutex_unlock(&k->lock);
     return is;
 }
