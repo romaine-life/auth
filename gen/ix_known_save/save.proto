@@ -8,6 +8,7 @@ message Known {
   uint64 generation = 2;
   string public_key = 3;
   string device = 4; // the PC's device key it was known by; empty: that PC had none here
+  uint64 born = 5;   // when that key signed the birth it came from, Unix milliseconds; 0: the sign says no time
 }
 
 message Save {

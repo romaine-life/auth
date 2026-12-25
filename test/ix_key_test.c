@@ -195,6 +195,8 @@ static struct auth_ix_key *device_ix(const char *pc, const char *device, const c
     return device_ix_on(pc, device, save, known, true);
 }
 
+static bool device_signless; // there shows no birth's sign, as one of before they were
+
 // Whether here takes the ix there for two's, as on one connection.
 static bool device_takes(struct auth_ix_key *here, struct auth_ix_key *there) {
     struct authclient_link_who a, b;
@@ -203,8 +205,9 @@ static bool device_takes(struct auth_ix_key *here, struct auth_ix_key *there) {
     buf_init(&shown, alloc_heap());
     auth_ix_key_who(here, &a);
     auth_ix_key_who(there, &b);
-    bool is = b.show(b.ctx, a.knows(a.ctx, STR("two")), STR("a claim"), &shown, &err) == status_ok &&
-              a.check(a.ctx, STR("two"), buf_str(&shown), STR("a claim"), &err) == status_ok;
+    bool is = b.show(b.ctx, a.knows(a.ctx, STR("two")), STR("a claim"), &shown, &err) == status_ok;
+    shown.len = device_signless ? str_find(buf_str(&shown), STR("ix-family ")) : shown.len;
+    is = is && a.check(a.ctx, STR("two"), buf_str(&shown), STR("a claim"), &err) == status_ok;
     buf_drop(&shown);
     return is;
 }
@@ -237,6 +240,38 @@ TEST(a_pc_that_lost_its_disk_is_known_again) {
     CHECK(auth_ix_known_hear(one, buf_str(&word), device_told, &told, &err) == status_ok && told == 0);
     CHECK(device_takes(one, back));
 
+    // Back with the same chip key, whose file the nightly copies have, while a later generation is known than its own: refused once,
+    // then two's by the later birth that key signed. The one before is none from there on, however often it asks, and the new
+    // one is known all the while.
+    struct buf born, statement;
+    buf_init(&born, alloc_heap());
+    buf_init(&statement, alloc_heap());
+    struct auth_ix_key *next = auth_ix_key_new(&(struct auth_ix_key_of){
+        .save = STR("out/ix-key-seven.save"), .known = STR("out/ix-known-five.save"), .chip_key = STR("ours"), .pc = STR("two"),
+        .version = STR("v2"), .chip = &device_chip, .lineage = STR("l"), .device_key = STR("2"), .device_public = device_public});
+    bool saved = false;
+    CHECK(platform_file_read(STR("out/ix-key-five.save"), &born, &err) == status_ok &&
+          platform_file_replace(STR("out/ix-key-seven.save"), buf_str(&born), &err) == status_ok);
+    buf_clear(&born);
+    CHECK(auth_ix_key_born(next, &born, &err) == status_ok &&
+          auth_ix_key_sign(back, buf_str(&born), STR("v2"), &statement, &err) == status_ok &&
+          auth_ix_key_take(next, buf_str(&statement), &saved, &err) == status_ok && saved && device_takes(one, next));
+    // What fails in its name before each of its own attempts keeps it out neither with its birth's sign nor without.
+    device_signless = true;
+    CHECK(!device_takes(one, two) && device_takes(one, next) && !device_takes(one, two));
+    device_signless = false;
+    CHECK(device_takes(one, next));
+    struct auth_ix_key *same = device_ix("two", "2", "out/ix-key-eight.save", "out/ix-known-eight.save");
+    CHECK(same != nullptr && !device_takes(one, same) && device_takes(one, same) && device_takes(one, same));
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(!device_takes(one, next));
+    }
+    CHECK(device_takes(one, same));
+    auth_ix_key_free(same);
+    auth_ix_key_free(next);
+    buf_drop(&statement);
+    buf_drop(&born);
+
     // Out of the house, its key gone from the list: none of two's is known, nor by a word from before, nor by an entry without
     // a device key, as builds before kept.
     device_two = 3;
@@ -250,7 +285,7 @@ TEST(a_pc_that_lost_its_disk_is_known_again) {
     (void)platform_file_remove(STR("out/ix-known-six.save"), &err);
     struct auth_ix_key *before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", false);
     CHECK(before != nullptr && auth_ix_known_hear(before, buf_str(&word), device_told, &told, &err) == status_ok && told == 1);
-    CHECK(device_takes(before, two));
+    CHECK(device_takes(before, two) && !device_takes(before, back) && device_takes(before, two)); // it takes no birth's sign: no lock-out
     auth_ix_key_free(before);
     device_two = 3;
     before = device_ix_on("one", "0", "out/ix-key-six.save", "out/ix-known-six.save", true);
