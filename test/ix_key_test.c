@@ -6,7 +6,6 @@
 #include <auth_ix_key.h>
 #include <platform/file.h>
 #include <psa/crypto.h>
-#include <save/kit.h>
 #include <test_harness.h>
 
 #include "ix_key_save/save.h"
